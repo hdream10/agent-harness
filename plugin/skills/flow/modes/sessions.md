@@ -22,4 +22,5 @@ codex exec -C <worktree> --sandbox workspace-write --json \
 ```
 
 - Расход токенов — в событиях `turn.completed` потока JSON.
-- Продолжить ту же сессию: `codex exec resume <SESSION_ID> "<замечания>"`.
+- Продолжить ту же сессию: `codex exec resume <SESSION_ID> -c 'sandbox_mode="workspace-write"' "<замечания>"`. Без этой настройки продолженная сессия откроется только на чтение.
+- Папка `.git` в такой сессии закрыта на запись: коммит делаешь ты после приёмки, а не дочерняя сессия.
