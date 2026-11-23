@@ -125,7 +125,9 @@ function main(argv) {
     return 1;
   }
   const state = atRoot ? repoState(cwd) : null;
-  if (state) fs.writeFileSync(path.join(harnessDir(state), 'verified'), `${state.hash}\n`);
+  const stampDir = state ? harnessDir(state) : null;
+  if (stampDir) fs.writeFileSync(path.join(stampDir, 'verified'), `${state.hash}\n`);
+  else if (state) console.log('verify: отметку о проверке записать некуда (всё закрыто на запись). Если хук завершения спросит ещё раз, покажи этот результат.');
   console.log(`verify: ПРОЙДЕН (${total} из ${total})${atRoot ? '' : ' — частичная проверка пакета, финальный verify запускается из корня репозитория'}`);
   return 0;
 }

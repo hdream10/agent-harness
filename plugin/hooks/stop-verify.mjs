@@ -3,9 +3,7 @@
 // session and the current state has not passed verify, the agent is sent back once.
 // The second stop always passes, so an agent that stops to ask a question is not trapped.
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { changedSince, harnessDir, onlyDocs, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
+import { changedSince, onlyDocs, readState, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
 
 function allow() {
   process.stdout.write('{}');
@@ -19,14 +17,12 @@ try {
   const state = repoState(cwd);
   if (!state || state.head === 'none') allow();
 
-  const dir = harnessDir(state);
-  const snapshot = path.join(dir, `session-${String(event.session_id || '').replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
-  if (!fs.existsSync(snapshot)) allow();
-  const start = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+  const [snapshot] = readState(state, `session-${String(event.session_id || '').replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
+  if (!snapshot) allow();
+  const start = JSON.parse(snapshot);
   if (start.hash === state.hash) allow();
 
-  const verifiedFile = path.join(dir, 'verified');
-  if (fs.existsSync(verifiedFile) && fs.readFileSync(verifiedFile, 'utf8').trim() === state.hash) allow();
+  if (readState(state, 'verified').some((stamp) => stamp.trim() === state.hash)) allow();
 
   const changed = changedSince(state, start.head, cwd);
   if (!changed.length || onlyDocs(changed)) allow();

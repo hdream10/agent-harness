@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -135,10 +136,39 @@ export function onlyDocs(files) {
   return files.length > 0 && files.every((file) => DOC_FILE.test(file));
 }
 
+// Folders for the state the hooks and verify keep between calls: `.git/harness` first.
+// A sandbox may keep `.git` read-only (Codex workspace-write does), so each repository
+// also has a folder in the temp dir. `/tmp` goes before os.tmpdir(): a sandboxed command
+// and the hook that reads its result may be given different TMPDIR values.
+export function stateDirs(state) {
+  const key = crypto.createHash('sha256').update(state.gitDir).digest('hex').slice(0, 16);
+  const user = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  const roots = process.platform === 'win32' ? [os.tmpdir()] : ['/tmp', os.tmpdir()];
+  return [path.join(state.gitDir, 'harness'), ...[...new Set(roots)].map((root) => path.join(root, `harness-${user}`, key))];
+}
+
+// The first state folder this process can really write to, or null.
 export function harnessDir(state) {
-  const dir = path.join(state.gitDir, 'harness');
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
+  for (const dir of stateDirs(state)) {
+    const probe = path.join(dir, `.probe-${process.pid}`);
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(probe, '');
+      fs.rmSync(probe);
+      return dir;
+    } catch {
+      // read-only here: try the next one
+    }
+  }
+  return null;
+}
+
+// Contents of a state file from every folder that has it.
+export function readState(state, name) {
+  return stateDirs(state)
+    .map((dir) => path.join(dir, name))
+    .filter((file) => fs.existsSync(file))
+    .map((file) => fs.readFileSync(file, 'utf8'));
 }
 
 export function verifyCommand() {

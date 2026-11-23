@@ -7,6 +7,7 @@ import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, write } from './helpers.mjs';
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
 import { claudeSettingsPath, gitHooksStatus, installGitHooks, setClaudeAttribution, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
+import { repoState, stateDirs } from '../plugin/scripts/lib.mjs';
 
 after(cleanup);
 
@@ -262,6 +263,29 @@ describe('session start, verify and the stop hook', () => {
     assert.deepEqual(stop(repo, 's1'), {});
     write(repo, 'src/a.js', 'module.exports = 3;\n');
     assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  test('verify works when .git is read-only, as in the Codex sandbox', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    const [stateDir, ...fallbacks] = stateDirs(repoState(repo));
+    fs.chmodSync(stateDir, 0o555);
+    try {
+      // The sandboxed command and the hook get different TMPDIR values, as in Codex.
+      const run = runScript('scripts/verify.mjs', [], { cwd: repo, env: { TMPDIR: newDir('sandbox-tmp') } });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      assert.match(run.stdout, /verify: ПРОЙДЕН \(2 из 2\)/);
+      assert.ok(!fs.existsSync(path.join(stateDir, 'verified')));
+      assert.deepEqual(stop(repo, 's1'), {});
+      write(repo, 'broken', '');
+      const failed = runScript('scripts/verify.mjs', [], { cwd: repo });
+      assert.equal(failed.status, 1);
+      assert.ok(failed.stdout.includes(`полный вывод: ${path.join(fallbacks[0], 'verify-test.log')}`), failed.stdout);
+    } finally {
+      fs.chmodSync(stateDir, 0o755);
+      for (const dir of fallbacks) fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('a failing verify reports the failure and leaves the block in place', () => {
