@@ -127,7 +127,10 @@ const BYPASS_KEY = /^(harness\.|core\.hookspath|hook\.)/i;
 
 function checkBypass(raw, gitCalls) {
   if (/\bHARNESS_ALLOW\s*=/.test(raw)) return 'команда снимает запрет harness через HARNESS_ALLOW';
+  // GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT and friends swap the config the git hooks are wired in.
+  if (/\bGIT_CONFIG_[A-Z0-9_]+\s*=/.test(raw)) return 'команда подменяет конфиг git через переменные GIT_CONFIG_*';
   for (const call of gitCalls) {
+    if (call.sub === 'send-pack') return 'git send-pack отправляет коммиты мимо хука pre-push';
     if (call.configs.some((entry) => BYPASS_KEY.test(entry))) return 'команда подменяет настройки хуков git (-c)';
     if (call.sub === 'config' && call.args.some((arg) => BYPASS_KEY.test(arg))) return 'команда меняет настройки хуков git или правила harness';
     if (['commit', 'push', 'merge', 'cherry-pick', 'rebase', 'am'].includes(call.sub)) {

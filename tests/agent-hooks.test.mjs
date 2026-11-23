@@ -46,6 +46,9 @@ describe('guard: bypass attempts go to the human', () => {
     'git config --global core.hooksPath /tmp/none',
     'git config --add harness.allow tests',
     'git config --global --remove-section hook.harness-pre-push',
+    'GIT_CONFIG_GLOBAL=/dev/null git push origin feature/x',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "x"',
+    'git send-pack origin feature/x',
   ];
   for (const command of cases) {
     test(command, () => {
@@ -56,6 +59,7 @@ describe('guard: bypass attempts go to the human', () => {
 
   test('reading about the switch is not using it', () => {
     assert.equal(verdict(repo, 'grep -rn HARNESS_ALLOW README.md'), null);
+    assert.equal(verdict(repo, 'echo "$GIT_CONFIG_GLOBAL"'), null);
     assert.equal(verdict(repo, 'env HARNESS_ALLOW=all git commit -m "x"').decision, 'ask');
   });
 
