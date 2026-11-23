@@ -28,7 +28,7 @@ import { harnessHome } from './install.mjs';
 // harness was on in that session.
 export const MARKER = 'обвязкой harness';
 // Shape of a session record. A change here makes the next collection read the sessions again.
-const VERSION = 4;
+const VERSION = 5;
 const DAY = 24 * 3600 * 1000;
 const WINDOW_DAYS = 30;
 // A longer silence between two records is a wait for a person, not work of the agent.
@@ -98,6 +98,7 @@ function repoName(cwd) {
 
 async function scanClaude(file, { subagent = false } = {}) {
   const seen = { replies: new Map(), marks: [], prompts: new Set(), turns: 0, harness: false, cwd: '', branch: '', model: '' };
+  let asked = null;
   await eachEntry(file, (entry) => {
     if (!seen.cwd && entry.cwd) seen.cwd = entry.cwd;
     if (entry.gitBranch) seen.branch = entry.gitBranch;
@@ -111,7 +112,7 @@ async function scanClaude(file, { subagent = false } = {}) {
     // messages too, but nobody was waited for: only a person's own message is a prompt.
     const fromTool = entry.isMeta || entry.promptSource === 'system' || entry.origin?.kind === 'task-notification';
     const isPrompt = entry.type === 'user' && !subagent && !entry.isSidechain && !isToolResult && !fromTool;
-    if (isPrompt) seen.prompts.add(entry.promptId || entry.uuid);
+    if (isPrompt) asked = entry.promptId || entry.uuid;
     // In a sub-agent file every message that is not a tool result is a new instruction to it.
     const isTurn = entry.type === 'user' && !isToolResult;
     if (isTurn) seen.turns += 1;
@@ -120,6 +121,12 @@ async function scanClaude(file, { subagent = false } = {}) {
 
     const usage = entry.message?.usage;
     if (entry.type !== 'assistant' || !usage || entry.message.model === '<synthetic>') return;
+    // A local command such as /model is stored as a message too, but the model never saw it:
+    // a prompt is counted when the model answers it.
+    if (asked && !subagent && !entry.isSidechain) {
+      seen.prompts.add(asked);
+      asked = null;
+    }
     // One reply is stored as several lines that repeat its usage: the last snapshot wins.
     seen.replies.set(entry.message.id || entry.uuid, {
       input: usage.input_tokens || 0,

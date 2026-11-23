@@ -104,6 +104,18 @@ describe('journal: a Claude Code session', () => {
     assert.equal(record.active_ms, 330_000);
   });
 
+  test('a local command the model never answered is not a prompt', async () => {
+    const file = path.join(newDir('claude'), '-work-shop', `${SID}.jsonl`);
+    writeLines(file, [
+      prompt(0, 'model', 'p1', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      prompt(5, '<command-name>/model</command-name>', 'p2'),
+      prompt(5, '<local-command-stdout>Set model</local-command-stdout>', 'p2'),
+      prompt(60, 'сделай фичу', 'p3', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      reply(70, 'm1', usage(1, 0, 0, 1)),
+    ]);
+    assert.equal((await claudeRecord(file)).prompts, 1);
+  });
+
   test('a silent gap longer than a quarter of an hour is not agent time either', async () => {
     const file = path.join(newDir('claude'), '-work-shop', `${SID}.jsonl`);
     writeLines(file, [prompt(0, 'запусти', 'p1'), reply(10, 'm1', usage(1, 0, 0, 1)), toolResult(7210, 'p1'), reply(7220, 'm2', usage(1, 0, 0, 1))]);
@@ -563,6 +575,16 @@ describe('journal: task notes', () => {
     }
     assert.equal(renderNotes(rollup(records), readNotes(box.env), { since: 0, repo: 'other' }).includes('Промокоды'), false);
     assert.match(renderNotes([], [], { since: 0 }), /разборов нет/);
+  });
+
+  test('the rules keep exploring out of the main session', () => {
+    // seen on the first real task: forty shell calls and 150k tokens of context before the flow was even loaded
+    const core = fs.readFileSync(path.join(plugin, 'hooks', 'core-rules.md'), 'utf8');
+    assert.match(core, /без разведки/);
+    assert.match(core, /не больше пяти обращений к коду/);
+    const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
+    assert.match(flow, /Код под задачу сам не исследуешь/);
+    assert.match(flow, /Одним ходом запусти разведку \(`harness:scout`\) и отправь пересказ/);
   });
 
   test('the flow tells the orchestrator to write the note and gives the template', () => {
