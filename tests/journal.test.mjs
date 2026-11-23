@@ -782,6 +782,18 @@ describe('journal: task notes', () => {
     assert.match(flow, /Режим, файл которого ты не читал, не включён/);
   });
 
+  test('the rules make the agent install dependencies itself and never hand it to the user', () => {
+    const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
+    assert.match(flow, /\*\*Зависимости\.\*\* После обновления ветки и в свежей рабочей копии поставь зависимости: `node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/verify\.mjs" --install`/);
+    assert.match(flow, /упавшая установка выглядит успешной/);
+    assert.match(flow, /Окружение — не повод звать/);
+    assert.match(flow, /Команду, которую можешь выполнить сам, пользователю не выдаёшь/);
+    const core = fs.readFileSync(path.join(plugin, 'hooks', 'core-rules.md'), 'utf8');
+    assert.match(core, /\{\{VERIFY\}\} --install/);
+    const verify = fs.readFileSync(path.join(plugin, 'skills', 'verify', 'SKILL.md'), 'utf8');
+    assert.match(verify, /Просить пользователя поставить зависимости нельзя/);
+  });
+
   test('the flow tells the orchestrator to write the note and gives the template', () => {
     const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
     assert.match(flow, /templates\/retro\.md/);

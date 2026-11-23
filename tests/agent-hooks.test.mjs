@@ -332,6 +332,102 @@ describe('session start, verify and the stop hook', () => {
     assert.equal(stop(repo, 's1').decision, 'block');
   });
 
+  // Seen on the first real task: the install was started through "| tail" in the background,
+  // failed unnoticed, the final check fell on the setup and the user was asked to install.
+  describe('dependencies are put in place by the agent', () => {
+    const install = (repo, ...args) => runScript('scripts/verify.mjs', ['--install', ...args], { cwd: repo });
+    const record = (repo, text) => {
+      fs.mkdirSync(path.join(repo, '.git/harness'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.git/harness/verify'), text);
+    };
+
+    test('the install command follows the lockfile', () => {
+      const command = (files) => {
+        const repo = project();
+        for (const [name, content] of Object.entries(files)) write(repo, name, content);
+        return install(repo, '--list').stdout.trim();
+      };
+      assert.equal(command({}), 'install: npm install');
+      assert.equal(command({ 'package-lock.json': '{}' }), 'install: npm ci');
+      assert.equal(command({ 'yarn.lock': '' }), 'install: yarn install --frozen-lockfile');
+      assert.equal(command({ 'yarn.lock': '', '.yarnrc.yml': 'nodeLinker: node-modules\n' }), 'install: yarn install --immutable');
+      assert.equal(command({ 'yarn.lock': '', 'package.json': JSON.stringify({ name: 'x', packageManager: 'yarn@4.5.0' }) }), 'install: yarn install --immutable');
+      assert.equal(command({ 'yarn.lock': '', 'package.json': JSON.stringify({ name: 'x', packageManager: 'yarn@1.22.22' }) }), 'install: yarn install --frozen-lockfile');
+      assert.equal(command({ 'pnpm-lock.yaml': '' }), 'install: pnpm install --frozen-lockfile');
+      assert.equal(command({ 'bun.lock': '' }), 'install: bun install --frozen-lockfile');
+    });
+
+    test('a project of another stack records its install command', () => {
+      const bare = newRepo();
+      const unknown = install(bare);
+      assert.equal(unknown.status, 2);
+      assert.match(unknown.stdout, /install: <команда>/);
+      record(bare, 'install: make deps\nunit: make test\n');
+      assert.equal(install(bare, '--list').stdout.trim(), 'install: make deps');
+    });
+
+    test('the result is the command\'s own exit code, and an install is not a check', () => {
+      const repo = project();
+      start(repo, 's1');
+      write(repo, 'src/a.js', 'module.exports = 1;\n');
+      record(repo, 'install: node -e "process.exit(0)"\nunit: node -e "process.exit(0)"\n');
+      const ok = install(repo);
+      assert.equal(ok.status, 0, ok.stdout);
+      assert.match(ok.stdout, /✓ install/);
+      assert.match(ok.stdout, /зависимости установлены/);
+      // installing proves nothing about the code
+      assert.equal(stop(repo, 's1').decision, 'block');
+
+      record(repo, 'install: sh -c "echo postinstall crashed; exit 3"\nunit: node -e "process.exit(0)"\n');
+      const failed = install(repo);
+      assert.equal(failed.status, 1);
+      assert.match(failed.stdout, /✗ install .*код 3/);
+      assert.match(failed.stdout, /postinstall crashed/);
+      assert.match(failed.stdout, /зависимости НЕ установлены/);
+      // the broken install command is not one of the checks
+      const check = runScript('scripts/verify.mjs', [], { cwd: repo });
+      assert.equal(check.status, 0, check.stdout);
+      assert.match(check.stdout, /ПРОЙДЕН \(1 из 1\)/);
+    });
+
+    test('a recorded install alone leaves the checks to the project', () => {
+      const repo = project();
+      record(repo, 'install: make deps\n');
+      const list = runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
+      assert.match(list, /lint: npm run lint/);
+      assert.doesNotMatch(list, /install/);
+    });
+
+    test('a check that fell on the setup says so and names the command', () => {
+      const withTest = (script, extra = {}) => {
+        const repo = newRepo();
+        write(repo, 'package.json', JSON.stringify({ name: 'x', scripts: { test: script }, ...extra }));
+        return repo;
+      };
+      const out = (repo) => runScript('scripts/verify.mjs', [], { cwd: repo }).stdout;
+
+      const missing = out(withTest('node -e "require(\'left-pad\')"'));
+      assert.match(missing, /НЕ ПРОЙДЕН \(0 из 1\)/);
+      assert.match(missing, /возможно, дело в окружении, а не в коде — ошибка похожа на неполную установку/);
+      assert.match(missing, /verify\.mjs" --install/);
+      assert.match(missing, /Пользователя об этом не спрашивай/);
+
+      const absent = out(withTest('node -e "process.exit(1)"', { dependencies: { react: '^19.0.0' } }));
+      assert.match(absent, /зависимости не установлены: нет node_modules/);
+
+      const stale = withTest('node -e "process.exit(1)"', { dependencies: { react: '^19.0.0' } });
+      write(stale, 'package-lock.json', '{}');
+      write(stale, 'node_modules/.package-lock.json', '{}');
+      const later = new Date(Date.now() + 60_000);
+      fs.utimesSync(path.join(stale, 'package-lock.json'), later, later);
+      assert.match(out(stale), /package-lock\.json новее установленных зависимостей/);
+
+      // a plain failure of the code gets no such hint
+      const code = withTest('node -e "process.exit(1)"');
+      assert.doesNotMatch(out(code), /окружени/);
+    });
+  });
+
   // Seen on the first real task: the orchestrator was sent back at every wait for its
   // agents, fifteen times, and the first time before anyone had touched the code.
   test('a session that waits for its agents is not sent back', () => {

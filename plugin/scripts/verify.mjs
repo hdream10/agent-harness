@@ -5,17 +5,19 @@
 //   node verify.mjs            run every step, print a short result, exit 1 on any failure
 //   node verify.mjs --list     show which commands would run and where they come from
 //   node verify.mjs --cwd DIR  run for a package directory (partial check, no stamp)
+//   node verify.mjs --install  put the dependencies in place exactly as the lockfile says
 //
 // Commands come from <git-common-dir>/harness/verify when that file exists
 // (one per line, optional "label: " prefix, "#" comments), otherwise from the
-// lint / typecheck / test scripts of package.json.
+// lint / typecheck / test scripts of package.json. A recorded "install: " line is the
+// command for --install and is not a check.
 // On success at the repository root the current state is stamped as verified;
 // the Stop hook reads that stamp.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { harnessDir, repoInfo, repoState } from './lib.mjs';
+import { harnessDir, repoInfo, repoState, verifyCommand } from './lib.mjs';
 
 const TYPE_SCRIPTS = ['typecheck', 'type-check', 'types', 'check-types', 'check:types', 'tsc'];
 const LOCKFILES = [
@@ -25,6 +27,11 @@ const LOCKFILES = [
   ['bun.lockb', 'bun'],
   ['package-lock.json', 'npm'],
 ];
+const INSTALL = { pnpm: 'pnpm install --frozen-lockfile', yarn: 'yarn install --frozen-lockfile', bun: 'bun install --frozen-lockfile', npm: 'npm ci' };
+// What each package manager leaves behind when an install has finished.
+const INSTALLED = ['node_modules/.yarn-integrity', 'node_modules/.yarn-state.yml', 'node_modules/.package-lock.json', 'node_modules/.modules.yaml'];
+// Output of a check that never reached the code: the dependencies are missing or incomplete.
+const BROKEN_SETUP = /Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND|does not provide an export named|command not found|: not found$|Couldn't find the node_modules state file/m;
 
 function recordedCommands(info) {
   if (!info) return null;
@@ -39,27 +46,58 @@ function recordedCommands(info) {
       const match = /^([A-Za-z0-9_-]+):\s+(.+)$/.exec(line);
       return match ? { label: match[1], command: match[2] } : { label: `step-${index + 1}`, command: line };
     });
-  return steps.length ? { steps, source: file } : null;
+  if (!steps.length) return null;
+  return { steps: steps.filter((step) => step.label !== 'install'), source: file, install: steps.find((step) => step.label === 'install')?.command };
 }
 
-function packageManager(dir, top) {
+// The nearest lockfile from the directory up to the repository root.
+function lockfile(dir, top) {
   for (let current = dir; ; current = path.dirname(current)) {
-    for (const [lockfile, pm] of LOCKFILES) {
-      if (fs.existsSync(path.join(current, lockfile))) return pm;
+    for (const [name, pm] of LOCKFILES) {
+      if (fs.existsSync(path.join(current, name))) return { pm, file: path.join(current, name) };
     }
-    if (current === top || current === path.dirname(current)) return 'npm';
+    if (current === top || current === path.dirname(current)) return null;
   }
+}
+
+const packageManager = (dir, top) => lockfile(dir, top)?.pm || 'npm';
+
+function readManifest(dir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function installCommand(dir, top) {
+  if (!fs.existsSync(path.join(dir, 'package.json'))) return null;
+  const lock = lockfile(dir, top || dir);
+  if (!lock) return 'npm install';
+  const root = path.dirname(lock.file);
+  const modern = fs.existsSync(path.join(root, '.yarnrc.yml')) || /^yarn@(?:[2-9]|\d\d)/.test(readManifest(root)?.packageManager || '');
+  return lock.pm === 'yarn' && modern ? 'yarn install --immutable' : INSTALL[lock.pm];
+}
+
+// Why failed checks may be about the setup and not about the code, strongest evidence first.
+function setupTrouble(dir, top, outputs) {
+  const lock = lockfile(dir, top || dir);
+  const root = lock ? path.dirname(lock.file) : dir;
+  const manifest = readManifest(root);
+  const wants = manifest && ['dependencies', 'devDependencies'].some((field) => Object.keys(manifest[field] || {}).length);
+  if (wants && !fs.existsSync(path.join(root, 'node_modules')) && !fs.existsSync(path.join(root, '.pnp.cjs'))) return 'зависимости не установлены: нет node_modules';
+  const marker = INSTALLED.map((name) => path.join(root, name)).find((file) => fs.existsSync(file));
+  if (lock && marker && fs.statSync(lock.file).mtimeMs > fs.statSync(marker).mtimeMs) return `${path.basename(lock.file)} новее установленных зависимостей`;
+  const line = outputs.join('\n').split('\n').find((text) => BROKEN_SETUP.test(text));
+  return line ? `ошибка похожа на неполную установку зависимостей («${line.trim().slice(0, 160)}»)` : null;
 }
 
 function detectedCommands(dir, top) {
   const manifestPath = path.join(dir, 'package.json');
   if (!fs.existsSync(manifestPath)) return null;
-  let scripts = {};
-  try {
-    scripts = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).scripts || {};
-  } catch {
-    return null;
-  }
+  const manifest = readManifest(dir);
+  if (!manifest) return null;
+  const scripts = manifest.scripts || {};
   const pm = packageManager(dir, top || dir);
   const steps = [];
   if (scripts.lint) steps.push({ label: 'lint', command: `${pm} run lint` });
@@ -80,24 +118,12 @@ function main(argv) {
   const info = repoInfo(cwd);
   const atRoot = !info || path.resolve(info.top) === cwd;
   const recorded = atRoot ? recordedCommands(info) : null;
-  const plan = recorded || detectedCommands(cwd, info?.top);
-
-  if (!plan) {
-    const target = info ? path.join(info.commonDir, 'harness', 'verify') : '<репозиторий>/.git/harness/verify';
-    console.log('verify: не нашёл команд проверки (нет package.json со скриптами lint / typecheck / test).');
-    console.log(`Возьми команды из правил проекта и запиши по одной на строку в ${target}, например:`);
-    console.log('  lint: make lint\n  types: make typecheck\n  test: make test');
-    return 2;
-  }
-  if (argv.includes('--list')) {
-    console.log(`verify: команды из ${plan.source}`);
-    for (const step of plan.steps) console.log(`  ${step.label}: ${step.command}`);
-    return 0;
-  }
-
+  const plan = recorded?.steps.length ? recorded : detectedCommands(cwd, info?.top);
+  const target = info ? path.join(info.commonDir, 'harness', 'verify') : '<репозиторий>/.git/harness/verify';
   const logDir = info ? harnessDir(info) : null;
-  let failed = 0;
-  for (const step of plan.steps) {
+
+  // One step: the command itself decides the result, nothing is piped or cut on the way.
+  const run = (step) => {
     const started = Date.now();
     const res = spawnSync('sh', ['-c', `${step.command} 2>&1`], {
       cwd,
@@ -112,16 +138,59 @@ function main(argv) {
     if (res.status === 0) {
       console.log(`✓ ${step.label} — ${step.command} (${seconds} с)`);
     } else {
-      failed += 1;
       console.log(`✗ ${step.label} — ${step.command} (код ${res.status ?? 'нет'}, ${seconds} с)`);
       console.log(tail(output, 40).replace(/^/gm, '    '));
       if (logFile) console.log(`    полный вывод: ${logFile}`);
     }
+    return { ok: res.status === 0, output };
+  };
+
+  if (argv.includes('--install')) {
+    const command = recorded?.install || installCommand(cwd, info?.top);
+    if (!command) {
+      console.log('verify: не знаю, как ставить зависимости этого проекта (нет package.json).');
+      console.log(`Возьми команду из правил проекта и запиши её строкой «install: <команда>» в ${target}`);
+      return 2;
+    }
+    if (argv.includes('--list')) {
+      console.log(`  install: ${command}`);
+      return 0;
+    }
+    if (run({ label: 'install', command }).ok) {
+      console.log('verify: зависимости установлены');
+      return 0;
+    }
+    console.log('verify: зависимости НЕ установлены. Прочитай полный вывод, устрани причину и повтори: это подготовка рабочего места, её делаешь ты, а не пользователь.');
+    console.log('Команда ставит строго по lock-файлу. Если ты сам менял версии в манифесте, обнови lock-файл обычной установкой менеджера пакетов.');
+    return 1;
+  }
+
+  if (!plan) {
+    console.log('verify: не нашёл команд проверки (нет package.json со скриптами lint / typecheck / test).');
+    console.log(`Возьми команды из правил проекта и запиши по одной на строку в ${target}, например:`);
+    console.log('  lint: make lint\n  types: make typecheck\n  test: make test');
+    return 2;
+  }
+  if (argv.includes('--list')) {
+    console.log(`verify: команды из ${plan.source}`);
+    for (const step of plan.steps) console.log(`  ${step.label}: ${step.command}`);
+    return 0;
+  }
+
+  const broken = [];
+  for (const step of plan.steps) {
+    const result = run(step);
+    if (!result.ok) broken.push(result.output);
   }
 
   const total = plan.steps.length;
-  if (failed) {
-    console.log(`verify: НЕ ПРОЙДЕН (${total - failed} из ${total})`);
+  if (broken.length) {
+    console.log(`verify: НЕ ПРОЙДЕН (${total - broken.length} из ${total})`);
+    const trouble = setupTrouble(cwd, info?.top, broken);
+    if (trouble) {
+      console.log(`verify: возможно, дело в окружении, а не в коде — ${trouble}.`);
+      console.log(`Если ошибка не в файлах, которые ты менял, поставь зависимости сам: ${verifyCommand()} --install — и запусти проверку снова. Пользователя об этом не спрашивай.`);
+    }
     return 1;
   }
   const state = atRoot ? repoState(cwd) : null;
