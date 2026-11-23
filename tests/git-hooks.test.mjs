@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { cleanup, commit, commitOk, git, newRemotePair, newRepo, remove, write } from './helpers.mjs';
+import { agentMarkers, cleanup, commit, commitOk, git, newRemotePair, newRepo, remove, write } from './helpers.mjs';
 
 after(cleanup);
 
@@ -100,7 +100,7 @@ describe('tests rule', () => {
     commitOk(repo, 'test: other');
     remove(repo, 'src/other.test.ts');
     git(repo, ['config', '--add', 'harness.allow', 'tests']);
-    passed(commit(repo));
+    passed(commit(repo, 'test: drop other', { CLAUDECODE: '1' }));
   });
 });
 
@@ -189,6 +189,19 @@ describe('secrets rule', () => {
     assert.ok(!res.out.includes(awsKey), 'the secret value leaked into the hook output');
   });
 
+  test('several broken rules are named together in the hint for a human', () => {
+    const repo = newRepo();
+    write(repo, 'src/math.test.ts', twoTests);
+    commitOk(repo, 'test: math');
+    remove(repo, 'src/math.test.ts');
+    write(repo, 'src/config.ts', `export const key = '${awsKey}';\n`);
+    const res = commit(repo);
+    blocked(res, 'tests');
+    blocked(res, 'secrets');
+    assert.match(res.stderr, /^ {2}HARNESS_ALLOW=tests,secrets <та же команда>$/m);
+    assert.doesNotMatch(res.stderr, /git config --add harness\.allow/);
+  });
+
   test('a private key is blocked, also in the very first commit', () => {
     const repo = newRepo();
     write(repo, 'src/cert.ts', `const pem = \`-----BEGIN RSA ${'PRIVATE'} KEY-----\nMIIB\n\`;\n`);
@@ -246,6 +259,40 @@ describe('pre-push', () => {
     git(repo, ['checkout', '-q', 'main']);
     git(repo, ['merge', '-q', '--ff-only', 'feature/x']);
     blocked(git(repo, ['push', '-q']), 'push-main');
+  });
+
+  test('the block tells a human the exact command that lifts it', () => {
+    const { repo } = newRemotePair('main');
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    const plain = git(repo, ['push', '-q']);
+    blocked(plain, 'push-main');
+    assert.match(plain.stderr, /^ {2}HARNESS_ALLOW=push-main git push origin main$/m);
+    assert.match(plain.stderr, /^ {2}git config --add harness\.allow push-main\b/m);
+    git(repo, ['checkout', '-q', '-b', 'feature/x']);
+    const renamed = git(repo, ['push', '-q', 'origin', 'feature/x:main']);
+    assert.match(renamed.stderr, /^ {2}HARNESS_ALLOW=push-main git push origin feature\/x:main$/m);
+    passed(git(repo, ['push', '-q', 'origin', 'main'], { HARNESS_ALLOW: 'push-main' }));
+  });
+
+  test('the repository switch for the default branch works for a person, not for an agent session', () => {
+    const { repo } = newRemotePair('main');
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    git(repo, ['config', '--add', 'harness.allow', 'push-main']);
+    for (const name of agentMarkers) {
+      const res = git(repo, ['push', '-q', 'origin', 'main'], { [name]: '1' });
+      blocked(res, 'push-main');
+      assert.match(res.stderr, /harness\.allow здесь не действует/, name);
+      assert.match(res.stderr, /^ {2}HARNESS_ALLOW=push-main git push origin main$/m);
+      assert.doesNotMatch(res.stderr, /git config --add harness\.allow/);
+    }
+    passed(git(repo, ['push', '-q', 'origin', 'main'], { CLAUDECODE: '1', HARNESS_ALLOW: 'push-main' }));
+    write(repo, 'b.txt', 'b\n');
+    commitOk(repo, 'feat: b');
+    const person = git(repo, ['push', '-q', 'origin', 'main']);
+    passed(person);
+    assert.match(person.stderr, /правило снято человеком/);
   });
 
   test('the default branch is taken from origin/HEAD, not from its name', () => {

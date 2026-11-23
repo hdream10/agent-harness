@@ -50,6 +50,10 @@ describe('guard: bypass attempts go to the human', () => {
     'GIT_CONFIG_GLOBAL=/dev/null git push origin feature/x',
     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m "x"',
     'git send-pack origin feature/x',
+    'CLAUDECODE= ./release.sh',
+    'env -u CLAUDECODE -u AI_AGENT ./release.sh',
+    'unset CODEX_THREAD_ID CODEX_SANDBOX; ./release.sh',
+    'env -i PATH=/usr/bin ./release.sh',
   ];
   for (const command of cases) {
     test(command, () => {
@@ -61,6 +65,8 @@ describe('guard: bypass attempts go to the human', () => {
   test('reading about the switch is not using it', () => {
     assert.equal(verdict(repo, 'grep -rn HARNESS_ALLOW README.md'), null);
     assert.equal(verdict(repo, 'echo "$GIT_CONFIG_GLOBAL"'), null);
+    assert.equal(verdict(repo, 'test -n "$CLAUDECODE" && echo agent'), null);
+    assert.equal(verdict(repo, 'env | grep CODEX_THREAD_ID'), null);
     assert.equal(verdict(repo, 'env HARNESS_ALLOW=all git commit -m "x"').decision, 'ask');
   });
 
@@ -128,10 +134,22 @@ describe('guard: push', () => {
     assert.equal(verdict(offline, 'git push origin main:feature/x'), null);
   });
 
-  test('a repository-level decision of the human is respected', () => {
+  test('the repository switch for the default branch is for people: the agent stays blocked', () => {
     const pair = newRemotePair('main');
     git(pair.repo, ['config', '--add', 'harness.allow', 'push-main']);
-    assert.equal(verdict(pair.repo, 'git push origin main'), null);
+    for (const host of [undefined, 'codex']) {
+      const res = verdict(pair.repo, 'git push origin main', host);
+      assert.equal(res.decision, 'deny');
+      assert.match(res.reason, /\[push-main\]/);
+      assert.match(res.reason, /только для человека/);
+    }
+  });
+
+  test('a repository-level decision of the human on another rule is respected', () => {
+    const pair = newRemotePair('main');
+    assert.match(verdict(pair.repo, 'git push --force origin feature/x').reason, /\[force-push\]/);
+    git(pair.repo, ['config', '--add', 'harness.allow', 'force-push']);
+    assert.equal(verdict(pair.repo, 'git push --force origin feature/x'), null);
   });
 });
 

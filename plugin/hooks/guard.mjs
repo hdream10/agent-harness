@@ -125,8 +125,20 @@ function parseGit(words, cwd) {
 
 const BYPASS_KEY = /^(harness\.|core\.hookspath|hook\.)/i;
 
+// The git hooks tell an agent session from a person by these variables (see harness_agent_session).
+const AGENT_MARKER = '(?:AI_AGENT|CLAUDECODE|CODEX_SANDBOX|CODEX_THREAD_ID)';
+const HIDES_AGENT = new RegExp(
+  [
+    `\\b${AGENT_MARKER}=`,
+    `\\bunset\\b[^;&|\\n]*\\b${AGENT_MARKER}\\b`,
+    `\\benv\\b[^;&|\\n]*\\s-u\\s*${AGENT_MARKER}\\b`,
+    '\\benv\\s+(?:-i\\b|--ignore-environment\\b|-\\s)',
+  ].join('|'),
+);
+
 function checkBypass(raw, gitCalls) {
   if (/\bHARNESS_ALLOW\s*=/.test(raw)) return 'команда снимает запрет harness через HARNESS_ALLOW';
+  if (HIDES_AGENT.test(raw)) return 'команда скрывает от git-хуков, что её запустил агент';
   // GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT and friends swap the config the git hooks are wired in.
   if (/\bGIT_CONFIG_[A-Z0-9_]+\s*=/.test(raw)) return 'команда подменяет конфиг git через переменные GIT_CONFIG_*';
   for (const call of gitCalls) {
@@ -175,9 +187,11 @@ function checkPush(call) {
       : [current];
   if (everyBranch) targets.push(mains[0]);
   const main = targets.find((target) => mains.includes(target));
-  if (main && !isAllowed('push-main', call.cwd)) {
+  if (main) {
     const what = remove ? 'Удаление основной ветки' : 'Push в основную ветку';
-    return { rule: 'push-main', reason: `${what} ${remote}/${main} запрещён. Отправь рабочую ветку и открой MR.` };
+    // The repository switch for this rule is for people: the agent keeps to working branches.
+    const lifted = isAllowed('push-main', call.cwd) ? ' Настройка harness.allow push-main действует только для человека.' : '';
+    return { rule: 'push-main', reason: `${what} ${remote}/${main} запрещён.${lifted} Отправь рабочую ветку и открой MR.` };
   }
   return null;
 }

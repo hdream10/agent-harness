@@ -21,7 +21,9 @@ export const baseEnv = {
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
 };
-delete baseEnv.HARNESS_ALLOW;
+// The tests act as a person at a terminal: markers of an agent session change what the hooks allow.
+export const agentMarkers = ['AI_AGENT', 'CLAUDECODE', 'CODEX_SANDBOX', 'CODEX_THREAD_ID'];
+for (const name of ['HARNESS_ALLOW', ...agentMarkers]) delete baseEnv[name];
 // In-process calls (guard, installer helpers) must see the same isolated git config.
 Object.assign(process.env, { HOME: fakeHome, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' });
 delete process.env.HARNESS_ALLOW;

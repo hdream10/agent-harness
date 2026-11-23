@@ -8,6 +8,7 @@ _pp_remote=${1:-origin}
 # Take the ref list first: git commands below may read stdin and swallow it.
 _pp_updates=$(cat)
 _pp_default=$(harness_default_branch "$_pp_remote")
+_pp_hint=
 _pp_has_tracking=$(git for-each-ref --count=1 "refs/remotes/$_pp_remote/" 2>/dev/null)
 
 _pp_is_zero() {
@@ -34,9 +35,17 @@ while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
         [ "$_pp_branch" = "$(git config --get init.defaultBranch 2>/dev/null)" ] && _pp_main=yes
       fi
       if [ "$_pp_main" = yes ]; then
+        _pp_src=${_pp_local_ref#refs/heads/}
+        [ "$_pp_src" = "$_pp_branch" ] || _pp_src="$_pp_src:$_pp_branch"
+        _pp_hint="git push $_pp_remote $_pp_src"
+        _pp_note=
+        if harness_agent_session && harness_config_allows push-main; then
+          _pp_note="Настройка harness.allow здесь не действует: команда запущена из сессии агента."
+        fi
         harness_block push-main \
           "Push в основную ветку $_pp_remote/$_pp_branch запрещён." \
-          "Отправь рабочую ветку и открой MR."
+          "Отправь рабочую ветку и открой MR." \
+          ${_pp_note:+"$_pp_note"}
       fi
       ;;
   esac
@@ -68,4 +77,6 @@ done <<EOF
 $_pp_updates
 EOF
 
-harness_finish
+# The exact command is known only when the default branch is the single problem.
+[ "$HARNESS_BLOCKED" = push-main ] || _pp_hint=
+harness_finish "$_pp_hint"

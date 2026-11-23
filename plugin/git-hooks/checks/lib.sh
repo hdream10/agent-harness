@@ -7,6 +7,7 @@ LC_ALL=C
 export LC_ALL
 
 HARNESS_FAILED=0
+HARNESS_BLOCKED=
 HARNESS_CHECKS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 HARNESS_PATTERNS_DIR="$HARNESS_CHECKS_DIR/../patterns"
 HARNESS_EMPTY_TREE=$(git hash-object -t tree /dev/null)
@@ -15,11 +16,29 @@ HARNESS_EMPTY_TREE=$(git hash-object -t tree /dev/null)
 # A rule is lifted by a human, either for one command (HARNESS_ALLOW=rule,rule)
 # or for a repository (git config --add harness.allow rule).
 
+# Claude Code and Codex mark the shells they start with these variables.
+harness_agent_session() {
+  [ -n "${AI_AGENT:-}${CLAUDECODE:-}${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}" ]
+}
+
+_harness_listed() {
+  tr ', ' '\n\n' | grep -qxF -e all -e "$1"
+}
+
+harness_config_allows() {
+  git config --get-all harness.allow 2>/dev/null | _harness_listed "$1"
+}
+
 harness_allowed() {
-  {
-    printf '%s\n' "${HARNESS_ALLOW:-}"
-    git config --get-all harness.allow 2>/dev/null
-  } | tr ', ' '\n\n' | grep -qxF -e all -e "$1"
+  if printf '%s\n' "${HARNESS_ALLOW:-}" | _harness_listed "$1"; then
+    return 0
+  fi
+  # The repository switch for the default branch is for people: in an agent session
+  # every push there stays a separate decision of the human.
+  if [ "$1" = push-main ] && harness_agent_session; then
+    return 1
+  fi
+  harness_config_allows "$1"
 }
 
 # harness_block <rule> <line>...
@@ -31,6 +50,10 @@ harness_block() {
     return 0
   fi
   HARNESS_FAILED=1
+  case " $HARNESS_BLOCKED " in
+    *" $_hb_rule "*) ;;
+    *) HARNESS_BLOCKED="${HARNESS_BLOCKED:+$HARNESS_BLOCKED }$_hb_rule" ;;
+  esac
   {
     printf '\nharness: ЗАПРЕТ [%s]\n' "$_hb_rule"
     for _hb_line in "$@"; do
@@ -39,11 +62,18 @@ harness_block() {
   } >&2
 }
 
+# harness_finish [<command>]: ends the hook. After a block it prints what a human runs
+# to lift the rules; <command> is the exact command to repeat, when the hook knows it.
 harness_finish() {
   [ "$HARNESS_FAILED" -eq 0 ] && return 0
   {
     printf '\nharness: операция остановлена. Устрани причину и повтори.\n'
-    printf 'Снять правило может только человек: HARNESS_ALLOW=<правило> перед командой.\n'
+    printf 'Если это твоё решение, а не агента, сними правило сам:\n'
+    printf '  HARNESS_ALLOW=%s %s\n' "$(printf '%s' "$HARNESS_BLOCKED" | tr ' ' ',')" "${1:-<та же команда>}"
+    if [ "$HARNESS_BLOCKED" = push-main ] && ! harness_agent_session; then
+      printf '  git config --add harness.allow push-main   # для этого репозитория: тебе можно, агенту по-прежнему нет\n'
+    fi
+    printf 'Агенту это запрещено.\n'
   } >&2
   return 1
 }
