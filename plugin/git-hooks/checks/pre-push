@@ -1,6 +1,7 @@
 #!/bin/sh
-# harness pre-push: an agent session does not push to the remote's default branch and
-# does not force push; nobody publishes commits with AI signatures.
+# harness pre-push: an agent session does not push to the remote's default branch, does not
+# force push and deletes nothing on the remote; nobody publishes commits with AI signatures.
+# Local branches are the agent's own business: only the remote is guarded here.
 # Usage (git hook protocol): pre-push <remote> <url>, ref updates on stdin.
 . "$(dirname -- "$0")/lib.sh"
 
@@ -22,11 +23,11 @@ _pp_is_zero() {
 
 while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
   [ -n "$_pp_remote_ref" ] || continue
+  _pp_main=no
 
   case "$_pp_agent:$_pp_remote_ref" in
     yes:refs/heads/*)
       _pp_branch=${_pp_remote_ref#refs/heads/}
-      _pp_main=no
       if [ -n "$_pp_default" ]; then
         [ "$_pp_branch" = "$_pp_default" ] && _pp_main=yes
       else
@@ -46,6 +47,13 @@ while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
       fi
       ;;
   esac
+
+  # The default branch has its own message above.
+  if [ "$_pp_agent" = yes ] && [ "$_pp_main" = no ] && _pp_is_zero "$_pp_local_sha"; then
+    harness_block force-push \
+      "Удаление $_pp_remote_ref на удалённом репозитории из сессии агента запрещено." \
+      "Локально удаляй что угодно. Ветку или тег на удалённом репозитории убирает человек."
+  fi
 
   if [ "$_pp_agent" = yes ] && ! _pp_is_zero "$_pp_local_sha" && ! _pp_is_zero "$_pp_remote_sha"; then
     # git hands over a non-fast-forward update only when it was forced

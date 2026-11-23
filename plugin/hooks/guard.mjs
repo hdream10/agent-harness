@@ -164,12 +164,14 @@ function checkPush(call) {
   for (let i = 0; i < call.args.length; i += 1) {
     const arg = call.args[i];
     if (arg === '--force' || arg === '--mirror' || arg.startsWith('--force-with-lease') || arg === '--force-if-includes' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)) force = true;
-    else if (arg === '--delete' || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(arg)) remove = true;
+    else if (arg === '--delete' || arg === '--prune' || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(arg)) remove = true;
     else if (PUSH_OPTS_WITH_VALUE.has(arg)) i += 1;
     else if (!arg.startsWith('-')) positional.push(arg);
   }
   const [remote = 'origin', ...refspecs] = positional;
   if (refspecs.some((spec) => spec.startsWith('+'))) force = true;
+  // ":branch" pushes nothing into the branch, which deletes it
+  if (refspecs.some((spec) => spec.startsWith(':'))) remove = true;
   if (force && !isAllowed('force-push', call.cwd)) {
     return { rule: 'force-push', reason: 'Force push запрещён: он перезаписывает чужую историю. Добавь новый коммит вместо переписывания или позови человека.' };
   }
@@ -191,6 +193,9 @@ function checkPush(call) {
     const what = remove ? 'Удаление основной ветки' : 'Push в основную ветку';
     // No repository switch lifts this one: a person pushes there freely, the agent never does.
     return { rule: 'push-main', reason: `${what} ${remote}/${main} запрещён. Отправь рабочую ветку и открой MR.` };
+  }
+  if (remove && !isAllowed('force-push', call.cwd)) {
+    return { rule: 'force-push', reason: 'Удаление веток и тегов на удалённом репозитории запрещено. Локально удаляй что угодно, на удалённом это делает человек.' };
   }
   return null;
 }

@@ -129,7 +129,7 @@ node agent-harness/plugin/scripts/install.mjs --status
 | Правило | Что останавливает |
 | --- | --- |
 | `push-main` | Push агента в основную ветку. Она берётся из `origin/HEAD`, а не из имени |
-| `force-push` | Любой force push агента |
+| `force-push` | Force push агента и удаление им веток и тегов на удалённом репозитории |
 | `tests` | Уменьшение числа тестов, новые `skip` / `only` |
 | `ai-signature` | Co-Authored-By и другие подписи ИИ в коммитах и MR |
 | `deps` | Новая зависимость в `package.json` без записанной причины |

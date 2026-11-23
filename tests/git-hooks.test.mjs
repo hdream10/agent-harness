@@ -365,13 +365,34 @@ describe('pre-push', () => {
     blocked(git(repo, ['push', '-q', 'origin', 'feature/x'], agent), 'ai-signature');
   });
 
-  test('deleting a working branch on the remote passes', () => {
+  test('an agent session deletes nothing on the remote, a person does', () => {
     const { repo } = newRemotePair('main');
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
     passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
-    passed(git(repo, ['push', '-q', 'origin', '--delete', 'feature/x'], agent));
+    passed(git(repo, ['tag', 'v1']));
+    passed(git(repo, ['push', '-q', 'origin', 'v1'], agent));
+    const refused = git(repo, ['push', '-q', 'origin', '--delete', 'feature/x'], agent);
+    blocked(refused, 'force-push');
+    assert.match(refused.stderr, /Удаление refs\/heads\/feature\/x/);
+    blocked(git(repo, ['push', '-q', 'origin', ':feature/x'], agent), 'force-push');
+    blocked(git(repo, ['push', '-q', 'origin', '--delete', 'v1'], agent), 'force-push');
+    // the branch is still there, and a person removes it with a plain command
+    assert.ok(git(repo, ['ls-remote', '--heads', 'origin', 'feature/x']).stdout.includes('feature/x'));
+    passed(git(repo, ['push', '-q', 'origin', '--delete', 'feature/x']));
+    passed(git(repo, ['push', '-q', 'origin', '--delete', 'v1']));
+  });
+
+  test('locally an agent session rewrites and deletes branches freely', () => {
+    const { repo } = newRemotePair('main');
+    git(repo, ['checkout', '-q', '-b', 'feature/x']);
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    passed(git(repo, ['reset', '-q', '--hard', 'HEAD~1'], agent));
+    passed(git(repo, ['branch', '-m', 'feature/y'], agent));
+    passed(git(repo, ['checkout', '-q', 'main'], agent));
+    passed(git(repo, ['branch', '-D', 'feature/y'], agent));
   });
 });
 

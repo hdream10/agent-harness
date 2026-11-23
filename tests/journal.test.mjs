@@ -587,15 +587,21 @@ describe('journal: task notes', () => {
     assert.match(flow, /Одним ходом запусти разведку \(`harness:scout`\) и отправь пересказ/);
   });
 
-  test('the flow says who brings branches up to date and what is never discarded', () => {
+  test('the flow makes the orchestrator bring branches up to date on its own', () => {
     const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
-    assert.match(flow, /### Свежесть веток/);
-    assert.match(flow, /git merge --ff-only/);
-    assert.match(flow, /`git reset --hard`, `git clean`, `git restore` и `git checkout -- <файл>` допустимы только для правок, которые сделаны в этой задаче/);
-    assert.match(flow, /не удаляются и не переименовываются/);
-    // the numbered start steps stay in order after the insertion
     const start = flow.slice(flow.indexOf('## 1. Старт'), flow.indexOf('### Свежесть веток'));
     assert.deepEqual(start.match(/^\d+\./gm), ['1.', '2.', '3.', '4.', '5.', '6.']);
+    const fresh = flow.slice(flow.indexOf('### Свежесть веток'), flow.indexOf('## 2. Режимы'));
+    // the source of fresh code is found by the agent, a fork included
+    for (const piece of ['git remote -v', 'upstream', 'isFork', 'git ls-remote --symref', 'git merge --ff-only', 'git rebase', '--autostash', 'harness:developer']) {
+      assert.ok(fresh.includes(piece), `no "${piece}" in the freshness section`);
+    }
+    // it is done without questions; the one limit is that nobody's work is lost
+    assert.match(fresh, /спрашивать его об этом не нужно/);
+    // locally the agent is free, the remote is never damaged
+    assert.match(fresh, /Локально можно всё/);
+    assert.match(fresh, /Удалённый репозиторий не ломается/);
+    assert.equal(/[Вв]опрос пользователю/.test(fresh), false);
   });
 
   test('the flow tells the orchestrator to write the note and gives the template', () => {

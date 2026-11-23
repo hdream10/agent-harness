@@ -91,6 +91,9 @@ describe('guard: push', () => {
     ['git push --force-with-lease origin feature/x', 'force-push'],
     ['git push origin +feature/x', 'force-push'],
     ['sh -c "git push --force origin feature/x"', 'force-push'],
+    ['git push origin --delete feature/x', 'force-push'],
+    ['git push origin :feature/x', 'force-push'],
+    ['git push --prune origin', 'force-push'],
   ];
   for (const [command, rule] of denied) {
     test(`denied: ${command}`, () => {
