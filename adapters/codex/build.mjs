@@ -224,7 +224,24 @@ export function userTarget(env = process.env) {
     hooksFile: path.join(codex, 'hooks.json'),
     rulesFile: path.join(codex, 'AGENTS.md'),
     runtime: path.join(env.HARNESS_HOME || path.join(home, '.harness'), 'codex'),
+    // The usage journal reads the sessions of every profile listed here.
+    codexHome: codex,
+    homesFile: path.join(env.HARNESS_HOME || path.join(home, '.harness'), 'journal', 'codex-homes.json'),
   };
+}
+
+function listProfile(target, listed) {
+  if (!target.homesFile) return;
+  let homes = [];
+  try {
+    homes = JSON.parse(fs.readFileSync(target.homesFile, 'utf8'));
+  } catch {
+    // no list yet
+  }
+  const home = path.resolve(target.codexHome);
+  const next = (Array.isArray(homes) ? homes : []).filter((entry) => entry !== home);
+  if (listed) next.push(home);
+  writeFile(target.homesFile, `${JSON.stringify(next, null, 2)}\n`);
 }
 
 export function projectTarget(dir) {
@@ -245,6 +262,7 @@ export function install(target) {
   buildAgents(target, skillBodies, models);
   mergeHooks(target);
   managedBlock(target.rulesFile, BEGIN, END, rulesBlock(target));
+  listProfile(target, true);
   return { roles: ROLES.filter((name) => !MAIN_SESSION_ROLES.has(name)), skills: SKILLS };
 }
 
@@ -258,6 +276,7 @@ export function uninstall(target) {
   if (fs.existsSync(target.hooksFile)) mergeHooks(target, true);
   if (fs.existsSync(target.rulesFile)) managedBlock(target.rulesFile, BEGIN, END, null);
   fs.rmSync(target.runtime, { recursive: true, force: true });
+  listProfile(target, false);
 }
 
 function main(argv) {

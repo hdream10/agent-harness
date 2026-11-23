@@ -24,6 +24,9 @@ export const baseEnv = {
 // The tests act as a person at a terminal: markers of an agent session change what the hooks allow.
 export const agentMarkers = ['AI_AGENT', 'CLAUDECODE', 'CODEX_SANDBOX', 'CODEX_THREAD_ID'];
 for (const name of ['HARNESS_ALLOW', ...agentMarkers]) delete baseEnv[name];
+// The usage journal must not read the real sessions of whoever runs the tests.
+for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'HARNESS_HOME']) delete baseEnv[name];
+baseEnv.HARNESS_JOURNAL = 'off';
 // In-process calls (guard, installer helpers) must see the same isolated git config.
 Object.assign(process.env, { HOME: fakeHome, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' });
 delete process.env.HARNESS_ALLOW;

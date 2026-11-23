@@ -1,0 +1,321 @@
+// The usage journal is built from the session records Claude Code and Codex keep on disk.
+// The fixtures repeat the real record shapes (Claude Code 2.1, Codex 0.170).
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { after, describe, test } from 'node:test';
+import { baseEnv, cleanup, newDir, newRepo } from './helpers.mjs';
+import { MARKER, claudeRecord, codexRecord, collect, render, rollup } from '../plugin/scripts/journal.mjs';
+import { install, uninstall, userTarget } from '../adapters/codex/build.mjs';
+
+after(cleanup);
+
+const plugin = path.resolve('plugin');
+const at = (sec) => new Date(Date.UTC(2026, 10, 20, 10, 0, sec)).toISOString();
+const writeLines = (file, entries) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`);
+};
+const rules = `# harness\n\nТы работаешь с ${MARKER}. Это весь её постоянный слой.`;
+
+// --- Claude Code ---------------------------------------------------------------------
+
+const SID = '11111111-2222-3333-4444-555555555555';
+const common = { cwd: '/work/shop', sessionId: SID, version: '2.1.330', gitBranch: 'feat/x' };
+const prompt = (sec, text, promptId, extra = {}) => ({ parentUuid: null, isSidechain: false, promptId, type: 'user', message: { role: 'user', content: text }, uuid: `u${sec}`, timestamp: at(sec), ...common, ...extra });
+const toolResult = (sec, promptId) => ({ parentUuid: 'x', isSidechain: false, promptId, type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }] }, uuid: `r${sec}`, timestamp: at(sec), ...common });
+const reply = (sec, id, usage, extra = {}) => ({ parentUuid: 'x', isSidechain: false, message: { id, model: 'claude-fable-5-2', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage }, requestId: `req-${id}`, type: 'assistant', uuid: `a${sec}-${id}`, timestamp: at(sec), ...common, ...extra });
+const startHook = (sec) => ({ parentUuid: null, isSidechain: false, type: 'attachment', attachment: { type: 'hook_success', hookName: 'SessionStart:startup', hookEvent: 'SessionStart', stdout: JSON.stringify({ hookSpecificOutput: { additionalContext: rules } }), command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs"' }, uuid: `h${sec}`, timestamp: at(sec), ...common });
+const usage = (input, cacheWrite, cacheRead, output) => ({ input_tokens: input, cache_creation_input_tokens: cacheWrite, cache_read_input_tokens: cacheRead, output_tokens: output });
+
+function claudeSession(projects, { withHook = true } = {}) {
+  const file = path.join(projects, '-work-shop', `${SID}.jsonl`);
+  writeLines(file, [
+    { type: 'mode', mode: 'default', sessionId: SID },
+    ...(withHook ? [startHook(0)] : []),
+    prompt(0, 'добавь промокоды', 'p1'),
+    // one API message is written as several lines, each with a usage snapshot
+    reply(10, 'm1', usage(100, 1000, 2000, 5)),
+    reply(10, 'm1', usage(100, 1000, 2000, 50)),
+    toolResult(20, 'p1'),
+    reply(30, 'm2', usage(10, 0, 3000, 20)),
+    prompt(3630, 'теперь тесты', 'p2'),
+    reply(3640, 'm3', usage(5, 0, 4000, 30)),
+  ]);
+  const sub = path.join(projects, '-work-shop', SID, 'subagents');
+  writeLines(path.join(sub, 'agent-a1.jsonl'), [
+    { ...prompt(12, 'карточка', 'p1'), isSidechain: true, agentId: 'a1' },
+    { ...reply(18, 's1', usage(7, 0, 500, 40)), isSidechain: true, agentId: 'a1' },
+  ]);
+  fs.writeFileSync(path.join(sub, 'agent-a1.meta.json'), JSON.stringify({ agentType: 'harness:developer', description: 'Код' }));
+  return file;
+}
+
+describe('journal: a Claude Code session', () => {
+  test('tokens are counted once per API message and split by role', async () => {
+    const record = await claudeRecord(claudeSession(newDir('claude')));
+    assert.deepEqual(record.tokens, { input: 122, cache_write: 1000, cache_read: 9500, output: 140 });
+    assert.deepEqual(record.agents, { developer: { runs: 1, tokens: { input: 7, cache_write: 0, cache_read: 500, output: 40 } } });
+    assert.equal(record.tool, 'claude');
+    assert.equal(record.session, SID);
+    assert.equal(record.repo, 'shop');
+    assert.equal(record.branch, 'feat/x');
+    assert.equal(record.model, 'claude-fable-5-2');
+    assert.equal(record.prompts, 2);
+  });
+
+  test('waiting for the next prompt is not agent time', async () => {
+    const record = await claudeRecord(claudeSession(newDir('claude')));
+    assert.equal(record.started, at(0));
+    assert.equal(record.ended, at(3640));
+    assert.equal(record.active_ms, 40_000);
+  });
+
+  test('a silent gap longer than a quarter of an hour is not agent time either', async () => {
+    const file = path.join(newDir('claude'), '-work-shop', `${SID}.jsonl`);
+    writeLines(file, [prompt(0, 'запусти', 'p1'), reply(10, 'm1', usage(1, 0, 0, 1)), toolResult(7210, 'p1'), reply(7220, 'm2', usage(1, 0, 0, 1))]);
+    assert.equal((await claudeRecord(file)).active_ms, 20_000);
+  });
+
+  test('the harness is recognised by its session start hook, not by a mention in the talk', async () => {
+    assert.equal((await claudeRecord(claudeSession(newDir('claude')))).harness, true);
+    const projects = newDir('claude');
+    const file = claudeSession(projects, { withHook: false });
+    fs.appendFileSync(file, `${JSON.stringify(prompt(3700, `что такое ${MARKER}?`, 'p3'))}\n`);
+    assert.equal((await claudeRecord(file)).harness, false);
+  });
+
+  test('a session without a single model reply gives no record', async () => {
+    const file = path.join(newDir('claude'), '-work-shop', `${SID}.jsonl`);
+    writeLines(file, [{ type: 'mode', mode: 'default', sessionId: SID }, prompt(0, 'привет', 'p1')]);
+    assert.equal(await claudeRecord(file), null);
+  });
+});
+
+// --- Codex -----------------------------------------------------------------------------
+
+const row = (sec, type, payload) => ({ timestamp: at(sec), type, payload });
+const tokenCount = (sec, input, cached, output, percent) =>
+  row(sec, 'event_msg', {
+    type: 'token_count',
+    info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, cache_write_input_tokens: 0, output_tokens: output, total_tokens: input + output } },
+    rate_limits: { limit_id: 'codex', primary: { used_percent: percent, window_minutes: 10080, resets_at: 1795679795 }, secondary: null },
+  });
+const instructions = (sec, text) => row(sec, 'response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] });
+
+function codexRoot(home, { withRules = true } = {}) {
+  const file = path.join(home, 'sessions', '2026', '11', '20', 'rollout-2026-11-20T10-00-00-root-1.jsonl');
+  writeLines(file, [
+    row(0, 'session_meta', { id: 'root-1', cwd: '/work/shop', cli_version: '0.170.0', originator: 'codex_exec', source: 'exec', git: { branch: 'main' } }),
+    row(0, 'event_msg', { type: 'task_started', turn_id: 't1' }),
+    instructions(0, withRules ? `<!-- harness:begin (generated, do not edit) -->\n${rules}` : 'Правила профиля.'),
+    row(1, 'turn_context', { turn_id: 't1', cwd: '/work/shop', model: 'gpt-6.2-astra' }),
+    instructions(2, `расскажи, что такое ${MARKER}`),
+    tokenCount(20, 1000, 800, 50, 77),
+    tokenCount(60, 3000, 2500, 120, 78),
+    row(61, 'event_msg', { type: 'task_complete', turn_id: 't1', duration_ms: 60_000 }),
+    row(100, 'event_msg', { type: 'task_started', turn_id: 't2' }),
+    row(105, 'event_msg', { type: 'turn_aborted', turn_id: 't2', duration_ms: 5_000 }),
+  ]);
+  return file;
+}
+
+function codexChild(home) {
+  const file = path.join(home, 'sessions', '2026', '11', '20', 'rollout-2026-11-20T10-00-30-child-1.jsonl');
+  writeLines(file, [
+    row(30, 'session_meta', {
+      id: 'child-1',
+      parent_thread_id: 'root-1',
+      cwd: '/work/shop',
+      source: { subagent: { thread_spawn: { parent_thread_id: 'root-1', depth: 1, agent_role: 'harness-reviewer' } } },
+      agent_role: 'harness-reviewer',
+    }),
+    row(30, 'event_msg', { type: 'task_started', turn_id: 'c1' }),
+    row(31, 'turn_context', { turn_id: 'c1', model: 'gpt-6.2-astra' }),
+    tokenCount(50, 500, 400, 30, 79),
+    row(51, 'event_msg', { type: 'task_complete', turn_id: 'c1', duration_ms: 20_000 }),
+  ]);
+  return file;
+}
+
+describe('journal: a Codex thread', () => {
+  test('tokens, agent time and the limit come from the thread record', async () => {
+    const home = newDir('codex');
+    const record = await codexRecord(codexRoot(home), home);
+    assert.deepEqual(record.tokens, { input: 500, cache_write: 0, cache_read: 2500, output: 120 });
+    assert.deepEqual(record.limit, { start: 77, end: 78, window_min: 10080 });
+    assert.equal(record.active_ms, 65_000);
+    assert.equal(record.prompts, 2);
+    assert.equal(record.tool, 'codex');
+    assert.equal(record.session, 'root-1');
+    assert.equal(record.parent, null);
+    assert.equal(record.repo, 'shop');
+    assert.equal(record.branch, 'main');
+    assert.equal(record.model, 'gpt-6.2-astra');
+  });
+
+  test('a sub-agent thread keeps its parent and its role', async () => {
+    const home = newDir('codex');
+    const record = await codexRecord(codexChild(home), home);
+    assert.equal(record.parent, 'root-1');
+    assert.equal(record.role, 'reviewer');
+  });
+
+  test('the harness is recognised in the starting instructions only', async () => {
+    const home = newDir('codex');
+    assert.equal((await codexRecord(codexRoot(home), home)).harness, true);
+    assert.equal((await codexRecord(codexRoot(home, { withRules: false }), home)).harness, false);
+  });
+});
+
+// --- collecting --------------------------------------------------------------------------
+
+function machine() {
+  const home = newDir('machine');
+  const env = { HOME: home, HARNESS_HOME: path.join(home, '.harness') };
+  const sessions = path.join(env.HARNESS_HOME, 'journal', 'sessions');
+  return { home, env, sessions, stored: () => (fs.existsSync(sessions) ? fs.readdirSync(sessions).sort() : []) };
+}
+
+describe('journal: collecting', () => {
+  test('one record per session; an unchanged session is not read again', async () => {
+    const box = machine();
+    const transcript = claudeSession(path.join(box.home, '.claude', 'projects'));
+    codexRoot(path.join(box.home, '.codex'));
+    assert.equal((await collect({ env: box.env })).updated, 2);
+    assert.deepEqual(box.stored(), [`claude-${SID}.json`, 'codex-rollout-2026-11-20T10-00-00-root-1.json']);
+    assert.equal((await collect({ env: box.env })).updated, 0);
+
+    fs.appendFileSync(transcript, `${JSON.stringify(reply(3650, 'm4', usage(1, 0, 0, 1000)))}\n`);
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(transcript, later, later);
+    assert.equal((await collect({ env: box.env })).updated, 1);
+    const record = JSON.parse(fs.readFileSync(path.join(box.sessions, `claude-${SID}.json`), 'utf8'));
+    assert.equal(record.tokens.output, 1140);
+  });
+
+  test('a sub-agent that is still writing refreshes its session', async () => {
+    const box = machine();
+    const projects = path.join(box.home, '.claude', 'projects');
+    claudeSession(projects);
+    await collect({ env: box.env });
+    const sub = path.join(projects, '-work-shop', SID, 'subagents', 'agent-a1.jsonl');
+    fs.appendFileSync(sub, `${JSON.stringify({ ...reply(19, 's2', usage(1, 0, 0, 60)), isSidechain: true })}\n`);
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(sub, later, later);
+    assert.equal((await collect({ env: box.env })).updated, 1);
+  });
+
+  test('sessions older than the window are left alone', async () => {
+    const box = machine();
+    const transcript = claudeSession(path.join(box.home, '.claude', 'projects'));
+    const old = new Date(Date.now() - 60 * 24 * 3600 * 1000);
+    fs.utimesSync(transcript, old, old);
+    for (const name of fs.readdirSync(path.join(path.dirname(transcript), SID, 'subagents'))) {
+      fs.utimesSync(path.join(path.dirname(transcript), SID, 'subagents', name), old, old);
+    }
+    assert.equal((await collect({ env: box.env })).updated, 0);
+    assert.deepEqual(box.stored(), []);
+  });
+
+  test('Codex profiles the adapter was installed into are read too', async () => {
+    const box = machine();
+    const work = path.join(box.home, '.codex-work');
+    install(userTarget({ ...box.env, CODEX_HOME: work }));
+    codexRoot(work);
+    assert.equal((await collect({ env: box.env })).updated, 1);
+    uninstall(userTarget({ ...box.env, CODEX_HOME: work }));
+    codexChild(work);
+    assert.equal((await collect({ env: box.env })).updated, 0);
+  });
+
+  test('a broken record of one session does not stop the others', async () => {
+    const box = machine();
+    claudeSession(path.join(box.home, '.claude', 'projects'));
+    fs.writeFileSync(path.join(box.home, '.claude', 'projects', '-work-shop', 'broken.jsonl'), '{not json\n\n{"type":"assistant"}\n');
+    assert.equal((await collect({ env: box.env })).updated, 1);
+  });
+});
+
+// --- summary -----------------------------------------------------------------------------
+
+describe('journal: summary', () => {
+  test('Codex sub-agent threads are folded into the session that started them', async () => {
+    const home = newDir('codex');
+    const sessions = rollup([await codexRecord(codexRoot(home), home), await codexRecord(codexChild(home), home)]);
+    assert.equal(sessions.length, 1);
+    const [session] = sessions;
+    assert.deepEqual(session.tokens, { input: 600, cache_write: 0, cache_read: 2900, output: 150 });
+    assert.deepEqual(session.agents, { reviewer: { runs: 1, tokens: { input: 100, cache_write: 0, cache_read: 400, output: 30 } } });
+    assert.deepEqual(session.limit, { start: 77, end: 79, window_min: 10080 });
+    assert.equal(session.active_ms, 65_000);
+  });
+
+  test('a sub-agent thread whose parent is not in the journal still counts', async () => {
+    const home = newDir('codex');
+    const sessions = rollup([await codexRecord(codexChild(home), home)]);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].tokens.output, 30);
+  });
+
+  test('the report shows tools, roles, repositories and the Codex limit', async () => {
+    const home = newDir('codex');
+    const records = [
+      await claudeRecord(claudeSession(newDir('claude'))),
+      await codexRecord(codexRoot(home), home),
+      await codexRecord(codexChild(home), home),
+    ];
+    const text = render(rollup(records), { since: Date.UTC(2026, 10, 1) });
+    for (const piece of ['claude', 'codex', 'shop', 'developer', 'reviewer', '77% → 79%', 'сессий: 2']) {
+      assert.ok(text.includes(piece), `no "${piece}" in:\n${text}`);
+    }
+    assert.ok(!text.includes('добавь промокоды'), 'a prompt leaked into the report');
+    assert.equal(render(rollup(records), { since: Date.UTC(2027, 0, 1) }).includes('shop'), false);
+  });
+});
+
+// --- wiring ------------------------------------------------------------------------------
+
+describe('journal: wiring', () => {
+  test('the marker is a phrase of the always-on rules', () => {
+    assert.ok(fs.readFileSync(path.join(plugin, 'hooks', 'core-rules.md'), 'utf8').includes(MARKER));
+  });
+
+  test('the record keeps numbers and places, never prompts', async () => {
+    const record = await claudeRecord(claudeSession(newDir('claude')));
+    assert.ok(!JSON.stringify(record).includes('промокоды'));
+  });
+
+  test('a session start refreshes the journal in the background, unless switched off', async () => {
+    const box = machine();
+    claudeSession(path.join(box.home, '.claude', 'projects'));
+    const repo = newRepo();
+    const start = (extra) =>
+      spawnSync('node', [path.join(plugin, 'hooks', 'session-start.mjs')], {
+        cwd: repo,
+        input: JSON.stringify({ session_id: 's1', cwd: repo }),
+        env: { ...baseEnv, ...box.env, ...extra },
+        encoding: 'utf8',
+      });
+    assert.equal(start({ HARNESS_JOURNAL: 'off' }).status, 0);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.deepEqual(box.stored(), []);
+
+    assert.equal(start({ HARNESS_JOURNAL: '' }).status, 0);
+    const deadline = Date.now() + 15_000;
+    while (!box.stored().length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(box.stored(), [`claude-${SID}.json`]);
+  });
+
+  test('the command prints a summary for the asked period', () => {
+    const box = machine();
+    claudeSession(path.join(box.home, '.claude', 'projects'));
+    const res = spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), '--since', '2026-11-01'], { env: { ...baseEnv, ...box.env }, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /shop/);
+    assert.match(res.stdout, /developer/);
+    const json = spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), '--since', '2026-11-01', '--json'], { env: { ...baseEnv, ...box.env }, encoding: 'utf8' });
+    assert.equal(JSON.parse(json.stdout.trim().split('\n')[0]).session, SID);
+  });
+});

@@ -49,7 +49,7 @@ describe('generated files', () => {
   });
 
   test('skills are renamed, complete and keep their supporting files', () => {
-    assert.deepEqual(fs.readdirSync(target.skills).sort(), ['harness-docs-sync', 'harness-external-review', 'harness-flow', 'harness-review', 'harness-testing', 'harness-verify']);
+    assert.deepEqual(fs.readdirSync(target.skills).sort(), ['harness-docs-sync', 'harness-external-review', 'harness-flow', 'harness-journal', 'harness-review', 'harness-testing', 'harness-verify']);
     assert.match(read(path.join(target.skills, 'harness-flow', 'SKILL.md')), /^---\nname: harness-flow\ndescription: .+\n---\n/);
     for (const file of ['flows/bugfix.md', 'modes/cross-package.md', 'templates/report.md']) {
       assert.ok(fs.existsSync(path.join(target.skills, 'harness-flow', file)), file);
