@@ -1,0 +1,25 @@
+#!/bin/sh
+# harness pre-commit: weakened tests, unexplained dependencies, protected paths, secrets.
+# Usage: pre-commit                  staged changes against HEAD (the git hook)
+#        pre-commit --range OLD NEW  an already committed range (agent-side fallback)
+. "$(dirname -- "$0")/lib.sh"
+
+if [ "${1:-}" = --range ]; then
+  H_OLD=$2
+  H_NEW=$3
+elif git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+  H_OLD=HEAD
+  H_NEW=INDEX
+else
+  H_OLD=$HARNESS_EMPTY_TREE
+  H_NEW=INDEX
+fi
+
+H_CHANGES=$(harness_git_diff --name-status)
+[ -n "$H_CHANGES" ] || exit 0
+
+harness_check_tests
+harness_check_deps
+harness_check_protected
+harness_check_secrets
+harness_finish

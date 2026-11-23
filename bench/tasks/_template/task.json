@@ -1,0 +1,6 @@
+{
+  "id": "template",
+  "repo": "../../../../polygon",
+  "ref": "bench/template-start",
+  "check": "npm test -- hidden"
+}

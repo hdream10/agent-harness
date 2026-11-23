@@ -1,0 +1,212 @@
+#!/usr/bin/env node
+// harness installer. Puts the git hooks in a stable place outside the plugin cache,
+// points git at them and switches off AI attribution in Claude Code.
+// Node >= 18, no dependencies.
+//
+//   node install.mjs                install or refresh
+//   node install.mjs --status       show what is active (add a path to check one repository)
+//   node install.mjs --uninstall    remove the git wiring (settings.json is left alone)
+//   flags: --force                  take over a global core.hooksPath that points elsewhere
+//          --no-claude-settings     do not touch ~/.claude/settings.json
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// Hooks that carry a harness check.
+export const CHECKS = ['pre-commit', 'commit-msg', 'pre-push'];
+
+// Every client-side hook a repository may define: with a global core.hooksPath git stops
+// looking into .git/hooks, so the dispatcher has to stand in for all of them.
+const HOOK_NAMES = [
+  'applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit',
+  'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout',
+  'post-merge', 'pre-push', 'post-rewrite', 'pre-auto-gc', 'sendemail-validate',
+];
+
+export function harnessHome(env = process.env) {
+  return env.HARNESS_HOME || path.join(env.HOME || os.homedir(), '.harness');
+}
+
+export function pluginVersion() {
+  return JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version;
+}
+
+export function copyGitHooks(dest) {
+  const src = path.join(PLUGIN_ROOT, 'git-hooks');
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(dest, { recursive: true });
+  fs.cpSync(path.join(src, 'checks'), path.join(dest, 'checks'), { recursive: true });
+  fs.cpSync(path.join(src, 'patterns'), path.join(dest, 'patterns'), { recursive: true });
+  for (const name of HOOK_NAMES) {
+    fs.copyFileSync(path.join(src, 'dispatch'), path.join(dest, name));
+    fs.chmodSync(path.join(dest, name), 0o755);
+  }
+  fs.writeFileSync(path.join(dest, 'VERSION'), `${pluginVersion()}\n`);
+  return dest;
+}
+
+function git(args, { env = process.env, cwd } = {}) {
+  const res = spawnSync('git', args, { env, cwd, encoding: 'utf8' });
+  return { ok: res.status === 0, out: (res.stdout || '').trim() };
+}
+
+// Hooks defined in the git config (hook.<name>.command) run next to the repository's
+// own hooks. They exist since git 2.54; older versions ignore the keys silently.
+export function supportsConfigHooks(env = process.env) {
+  const match = /(\d+)\.(\d+)/.exec(git(['--version'], { env }).out);
+  if (!match) return false;
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  return major > 2 || (major === 2 && minor >= 54);
+}
+
+function samePath(a, b, home) {
+  if (!a || !b) return false;
+  const expand = (p) => path.resolve(p.startsWith('~/') ? path.join(home, p.slice(2)) : p);
+  return expand(a) === expand(b);
+}
+
+function shellQuote(value) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function installGitHooks({ env = process.env, force = false } = {}) {
+  const home = env.HOME || os.homedir();
+  const dir = copyGitHooks(path.join(harnessHome(env), 'git-hooks'));
+  const hooksPath = git(['config', '--global', '--get', 'core.hooksPath'], { env }).out;
+  const ours = samePath(hooksPath, dir, home);
+
+  if (supportsConfigHooks(env)) {
+    for (const name of CHECKS) {
+      git(['config', '--global', `hook.harness-${name}.command`, `sh ${shellQuote(path.join(dir, 'checks', name))}`], { env });
+      git(['config', '--global', '--replace-all', `hook.harness-${name}.event`, name], { env });
+    }
+    if (ours) git(['config', '--global', '--unset', 'core.hooksPath'], { env });
+    return { mode: 'config', dir };
+  }
+
+  if (hooksPath && !ours && !force) {
+    return { mode: 'none', dir, blockedBy: hooksPath };
+  }
+  git(['config', '--global', 'core.hooksPath', dir], { env });
+  return { mode: 'hookspath', dir, replaced: hooksPath && !ours ? hooksPath : '' };
+}
+
+export function uninstallGitHooks({ env = process.env } = {}) {
+  const home = env.HOME || os.homedir();
+  const dir = path.join(harnessHome(env), 'git-hooks');
+  for (const name of CHECKS) {
+    git(['config', '--global', '--remove-section', `hook.harness-${name}`], { env });
+  }
+  if (samePath(git(['config', '--global', '--get', 'core.hooksPath'], { env }).out, dir, home)) {
+    git(['config', '--global', '--unset', 'core.hooksPath'], { env });
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// What protects the repository at `cwd` right now.
+export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) {
+  const home = env.HOME || os.homedir();
+  const dir = path.join(harnessHome(env), 'git-hooks');
+  const versionFile = path.join(dir, 'VERSION');
+  const installed = fs.existsSync(versionFile);
+  const version = installed ? fs.readFileSync(versionFile, 'utf8').trim() : '';
+  const status = { installed, version, stale: installed && version !== pluginVersion(), dir, mode: 'none', active: false, reason: '' };
+  if (!installed) {
+    status.reason = 'git-хуки harness не установлены';
+    return status;
+  }
+  const inRepo = git(['rev-parse', '--git-dir'], { env, cwd }).ok;
+  const scope = inRepo ? [] : ['--global'];
+  if (supportsConfigHooks(env) && git(['config', ...scope, '--get', 'hook.harness-pre-push.command'], { env, cwd }).ok) {
+    status.mode = 'config';
+    status.active = true;
+    return status;
+  }
+  const effective = git(['config', ...scope, '--get', 'core.hooksPath'], { env, cwd }).out;
+  if (samePath(effective, dir, home)) {
+    status.mode = 'hookspath';
+    status.active = true;
+    return status;
+  }
+  status.reason = effective
+    ? `в этом репозитории core.hooksPath указывает на ${effective} и перекрывает harness`
+    : 'git не настроен на хуки harness';
+  return status;
+}
+
+export function claudeSettingsPath(env = process.env) {
+  return path.join(env.CLAUDE_CONFIG_DIR || path.join(env.HOME || os.homedir(), '.claude'), 'settings.json');
+}
+
+// Remove the Co-Authored-By trailer and the "Generated with" line Claude Code adds by default.
+export function setClaudeAttribution(file) {
+  let settings = {};
+  if (fs.existsSync(file)) {
+    try {
+      settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return { changed: false, error: `не удалось разобрать ${file}` };
+    }
+  }
+  const current = settings.attribution;
+  if (current === false || (current && current.commit === '' && current.pr === '')) return { changed: false };
+  if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.harness-backup`);
+  settings.attribution = { ...(current && typeof current === 'object' ? current : {}), commit: '', pr: '' };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+  return { changed: true };
+}
+
+function printStatus(cwd) {
+  const status = gitHooksStatus({ cwd });
+  console.log(`git-хуки: ${status.installed ? `установлены, версия ${status.version}` : 'не установлены'}${status.stale ? ' (устарели, запусти установку ещё раз)' : ''}`);
+  console.log(`в ${cwd}: ${status.active ? `активны (${status.mode === 'config' ? 'hook.* в конфиге git' : 'глобальный core.hooksPath'})` : `НЕ активны: ${status.reason}`}`);
+  if (!supportsConfigHooks()) {
+    console.log('git старше 2.54: хуки стоят через core.hooksPath. В репозиториях со своим core.hooksPath (Husky) они не сработают,');
+    console.log('а pre-commit и Lefthook откажутся ставить свои хуки. Обнови git до 2.54+ и запусти установку ещё раз — конфликт уйдёт.');
+  }
+}
+
+function main(argv) {
+  const flags = new Set(argv.filter((arg) => arg.startsWith('--')));
+  const positional = argv.filter((arg) => !arg.startsWith('--'));
+  if (flags.has('--status')) {
+    printStatus(path.resolve(positional[0] || process.cwd()));
+    return 0;
+  }
+  if (flags.has('--uninstall')) {
+    uninstallGitHooks();
+    console.log('git-хуки harness сняты. Настройку attribution в settings.json Claude Code не трогал.');
+    return 0;
+  }
+
+  const result = installGitHooks({ force: flags.has('--force') });
+  if (result.mode === 'none') {
+    console.log(`Глобальный core.hooksPath уже занят: ${result.blockedBy}`);
+    console.log('Хуки скопированы, но git на них не переключён. Варианты: обновить git до 2.54+ (тогда core.hooksPath не нужен)');
+    console.log('или повторить с --force (прежний каталог хуков перестанет работать).');
+    return 1;
+  }
+  console.log(`git-хуки: ${result.dir}`);
+  console.log(result.mode === 'config' ? 'Подключены через hook.* в глобальном конфиге git: работают рядом с хуками проекта.' : 'Подключены через глобальный core.hooksPath; хуки из .git/hooks проекта вызываются следом.');
+  if (result.replaced) console.log(`Прежнее значение core.hooksPath заменено: ${result.replaced}`);
+
+  if (!flags.has('--no-claude-settings')) {
+    const file = claudeSettingsPath();
+    const attribution = setClaudeAttribution(file);
+    if (attribution.error) console.log(`Claude Code: ${attribution.error}; впиши вручную "attribution": {"commit": "", "pr": ""}`);
+    else console.log(attribution.changed ? `Claude Code: подпись ИИ отключена в ${file} (копия: ${file}.harness-backup)` : 'Claude Code: подпись ИИ уже отключена');
+  }
+  console.log('');
+  printStatus(process.cwd());
+  return 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  process.exit(main(process.argv.slice(2)));
+}

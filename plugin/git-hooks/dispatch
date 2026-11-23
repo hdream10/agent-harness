@@ -1,0 +1,36 @@
+#!/bin/sh
+# harness dispatcher, used when the hooks are installed through a global core.hooksPath.
+# The installer copies this file under every client-side hook name. It runs the harness
+# check for that hook (if there is one) and then the repository's own .git/hooks/<name>,
+# which a global core.hooksPath would otherwise hide.
+
+_d_hook=$(basename -- "$0")
+_d_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+_d_check="$_d_dir/checks/$_d_hook"
+_d_local="$(git rev-parse --git-common-dir 2>/dev/null)/hooks/$_d_hook"
+_d_stdin=
+
+case "$_d_hook" in
+  pre-push | post-rewrite)
+    _d_stdin=$(mktemp "${TMPDIR:-/tmp}/harness-hook.XXXXXX") || exit 1
+    trap 'rm -f "$_d_stdin"' EXIT
+    cat >"$_d_stdin"
+    ;;
+esac
+
+_d_run() {
+  if [ -n "$_d_stdin" ]; then
+    "$@" <"$_d_stdin"
+  else
+    "$@"
+  fi
+}
+
+if [ -f "$_d_check" ]; then
+  _d_run sh "$_d_check" "$@" || exit $?
+fi
+
+if [ -x "$_d_local" ] && [ "$(CDPATH='' cd -- "$(dirname -- "$_d_local")" 2>/dev/null && pwd -P)" != "$(CDPATH='' cd -- "$_d_dir" && pwd -P)" ]; then
+  _d_run "$_d_local" "$@" || exit $?
+fi
+exit 0

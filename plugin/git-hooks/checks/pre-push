@@ -1,0 +1,71 @@
+#!/bin/sh
+# harness pre-push: no push to the remote's default branch, no force push,
+# no AI signatures in the commits being published.
+# Usage (git hook protocol): pre-push <remote> <url>, ref updates on stdin.
+. "$(dirname -- "$0")/lib.sh"
+
+_pp_remote=${1:-origin}
+# Take the ref list first: git commands below may read stdin and swallow it.
+_pp_updates=$(cat)
+_pp_default=$(harness_default_branch "$_pp_remote")
+_pp_has_tracking=$(git for-each-ref --count=1 "refs/remotes/$_pp_remote/" 2>/dev/null)
+
+_pp_is_zero() {
+  case "$1" in
+    *[!0]*) return 1 ;;
+  esac
+  return 0
+}
+
+while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
+  [ -n "$_pp_remote_ref" ] || continue
+
+  case "$_pp_remote_ref" in
+    refs/heads/*)
+      _pp_branch=${_pp_remote_ref#refs/heads/}
+      _pp_main=no
+      if [ -n "$_pp_default" ]; then
+        [ "$_pp_branch" = "$_pp_default" ] && _pp_main=yes
+      else
+        # The remote did not say which branch is the default one: fall back to the usual names.
+        case "$_pp_branch" in
+          main | master | trunk) _pp_main=yes ;;
+        esac
+        [ "$_pp_branch" = "$(git config --get init.defaultBranch 2>/dev/null)" ] && _pp_main=yes
+      fi
+      if [ "$_pp_main" = yes ]; then
+        harness_block push-main \
+          "Push в основную ветку $_pp_remote/$_pp_branch запрещён." \
+          "Отправь рабочую ветку и открой MR."
+      fi
+      ;;
+  esac
+
+  if ! _pp_is_zero "$_pp_local_sha" && ! _pp_is_zero "$_pp_remote_sha"; then
+    # git hands over a non-fast-forward update only when it was forced
+    if ! git cat-file -e "$_pp_remote_sha^{commit}" 2>/dev/null ||
+      ! git merge-base --is-ancestor "$_pp_remote_sha" "$_pp_local_sha" 2>/dev/null; then
+      harness_block force-push \
+        "Force push в $_pp_remote_ref запрещён: он перезаписывает чужую историю." \
+        "Добавь новый коммит вместо переписывания или позови человека."
+    fi
+  fi
+
+  if ! _pp_is_zero "$_pp_local_sha" && [ -n "$_pp_has_tracking" ]; then
+    _pp_signed=
+    for _pp_sha in $(git rev-list --max-count=500 "$_pp_local_sha" --not --remotes="$_pp_remote" 2>/dev/null); do
+      if git log -1 --format=%B "$_pp_sha" | harness_ai_signature >/dev/null; then
+        _pp_signed="$_pp_signed $(git rev-parse --short "$_pp_sha")"
+      fi
+    done
+    if [ -n "$_pp_signed" ]; then
+      harness_block ai-signature \
+        "В отправляемых коммитах есть подпись ИИ:$_pp_signed" \
+        "Перепиши сообщения этих коммитов без Co-Authored-By и упоминаний ИИ."
+    fi
+  fi
+done <<EOF
+$_pp_updates
+EOF
+
+harness_finish

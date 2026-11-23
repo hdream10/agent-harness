@@ -1,0 +1,16 @@
+#!/bin/sh
+# harness commit-msg: no AI authorship signatures in commit messages.
+# Usage: commit-msg <message-file>
+. "$(dirname -- "$0")/lib.sh"
+
+[ -f "${1:-}" ] || exit 0
+
+# Drop what git itself strips: the verbose diff below the scissors line and comment lines.
+_cm_hits=$(sed -e '/^# -\{24\} >8 -\{24\}$/,$d' -e '/^#/d' "$1" | harness_ai_signature)
+if [ -n "$_cm_hits" ]; then
+  harness_block ai-signature \
+    "В сообщении коммита есть подпись ИИ:" \
+    "$_cm_hits" \
+    "Убери Co-Authored-By и любые упоминания ИИ как автора и повтори коммит."
+fi
+harness_finish

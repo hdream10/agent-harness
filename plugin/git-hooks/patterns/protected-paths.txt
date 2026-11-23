@@ -1,0 +1,80 @@
+# Paths an agent must not change without a human: CI, quality gates, deploy, secrets.
+# One shell glob per line ("*" also matches "/"). A leading "!" marks an exception.
+# Extend per machine or per repository: git config --add harness.protected '<glob>'
+
+# CI
+.github/workflows/*
+.github/actions/*
+.gitlab-ci.yml
+*/.gitlab-ci.yml
+.gitlab-ci/*
+.gitlab/ci/*
+.circleci/*
+Jenkinsfile*
+*/Jenkinsfile*
+azure-pipelines*.yml
+bitbucket-pipelines.yml
+.buildkite/*
+.drone.yml
+.travis.yml
+.woodpecker*
+.teamcity/*
+
+# project quality gates
+.husky/*
+lefthook.yml
+.lefthook.yml
+.pre-commit-config.yaml
+
+# deploy and release
+deploy/*
+*/deploy/*
+deployment/*
+*/deployment/*
+k8s/*
+*/k8s/*
+kubernetes/*
+*/kubernetes/*
+helm/*
+*/helm/*
+terraform/*
+*/terraform/*
+*.tf
+*.tfvars
+ansible/*
+*/ansible/*
+fastlane/*
+*/fastlane/*
+.releaserc*
+release.config.*
+.goreleaser*
+
+# secrets
+.env
+.env.*
+*/.env
+*/.env.*
+!.env.example
+!*/.env.example
+!.env.sample
+!*/.env.sample
+!.env.template
+!*/.env.template
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+id_rsa*
+*/id_rsa*
+id_ed25519*
+*/id_ed25519*
+.npmrc
+*/.npmrc
+.netrc
+credentials.json
+*/credentials.json
+secrets.*
+*/secrets.*
+*.secret

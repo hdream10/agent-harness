@@ -1,0 +1,346 @@
+#!/usr/bin/env node
+// PreToolUse guard for Claude Code and Codex (same stdin/stdout contract in both).
+// An early, readable stop in front of the git hooks: the git hooks stay the real
+// enforcement, this layer catches the attempt before work is wasted and covers
+// the things git never sees (bypass flags, MR bodies, package installs).
+//
+//   node guard.mjs                 Claude Code: "ask" hands the decision to the human
+//   node guard.mjs --host codex    Codex has no "ask": such calls are denied
+//
+// Any internal error lets the call through: a broken guard must not brick the session.
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, protectedMatcher, readStdinJson, repoInfo } from '../scripts/lib.mjs';
+
+// --- shell command parsing ------------------------------------------------------
+
+// Splits a command line into simple commands (arrays of words). Quotes are honoured,
+// heredoc bodies are skipped, command substitutions stay opaque inside their word.
+export function splitCommands(input) {
+  const commands = [];
+  let words = [];
+  let word = '';
+  let hasWord = false;
+  let quote = '';
+  const pendingHeredocs = [];
+  const endWord = () => {
+    if (hasWord) words.push(word);
+    word = '';
+    hasWord = false;
+  };
+  const endCommand = () => {
+    endWord();
+    if (words.length) commands.push(words);
+    words = [];
+  };
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      else if (ch === '\\' && quote === '"' && i + 1 < input.length) word += input[(i += 1)];
+      else word += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasWord = true;
+    } else if (ch === '\\' && i + 1 < input.length) {
+      i += 1;
+      if (input[i] !== '\n') {
+        word += input[i];
+        hasWord = true;
+      }
+    } else if (ch === '<' && input[i + 1] === '<' && input[i + 2] !== '<') {
+      const match = /^<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(input.slice(i));
+      if (match) {
+        pendingHeredocs.push(match[2]);
+        i += match[0].length - 1;
+      } else {
+        word += ch;
+        hasWord = true;
+      }
+    } else if (ch === '\n') {
+      endCommand();
+      while (pendingHeredocs.length) {
+        const tag = pendingHeredocs.shift();
+        const end = new RegExp(`^[ \\t]*${tag}[ \\t]*$`, 'm').exec(input.slice(i + 1));
+        i = end ? i + 1 + end.index + end[0].length : input.length;
+      }
+    } else if (ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')') {
+      endCommand();
+    } else if (ch === ' ' || ch === '\t') {
+      endWord();
+    } else {
+      word += ch;
+      hasWord = true;
+    }
+  }
+  endCommand();
+
+  // Unwrap `sh -c "..."` and friends so the inner commands are checked too.
+  const nested = [];
+  for (const cmd of commands) {
+    const words0 = stripPrefix(cmd);
+    if (/^(ba|z|da)?sh$/.test(path.basename(words0[0] || '')) || words0[0] === 'eval') {
+      const index = words0[0] === 'eval' ? 0 : words0.indexOf('-c');
+      if (index !== -1 && words0[index + 1]) nested.push(...splitCommands(words0.slice(index + 1).join(' ')));
+    }
+  }
+  return [...commands, ...nested];
+}
+
+// Drops leading VAR=value assignments and transparent wrappers.
+function stripPrefix(words) {
+  let i = 0;
+  while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || ['sudo', 'command', 'env', 'time', 'nohup', 'noglob', 'exec'].includes(words[i]))) i += 1;
+  return words.slice(i);
+}
+
+const GIT_OPTS_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
+
+// { sub, args, cwd, configs } for a git invocation, null otherwise.
+function parseGit(words, cwd) {
+  const rest = stripPrefix(words);
+  if (path.basename(rest[0] || '') !== 'git') return null;
+  let i = 1;
+  let dir = cwd;
+  const configs = [];
+  while (i < rest.length && rest[i].startsWith('-')) {
+    if (GIT_OPTS_WITH_VALUE.has(rest[i])) {
+      if (rest[i] === '-C' && rest[i + 1]) dir = path.resolve(dir, rest[i + 1]);
+      if (rest[i] === '-c' && rest[i + 1]) configs.push(rest[i + 1]);
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return { sub: rest[i] || '', args: rest.slice(i + 1), cwd: dir, configs };
+}
+
+// --- checks -----------------------------------------------------------------------
+
+const BYPASS_KEY = /^(harness\.|core\.hookspath|hook\.)/i;
+
+function checkBypass(raw, gitCalls) {
+  if (/\bHARNESS_ALLOW\s*=/.test(raw)) return 'команда снимает запрет harness через HARNESS_ALLOW';
+  for (const call of gitCalls) {
+    if (call.configs.some((entry) => BYPASS_KEY.test(entry))) return 'команда подменяет настройки хуков git (-c)';
+    if (call.sub === 'config' && call.args.some((arg) => BYPASS_KEY.test(arg))) return 'команда меняет настройки хуков git или правила harness';
+    if (['commit', 'push', 'merge', 'cherry-pick', 'rebase', 'am'].includes(call.sub)) {
+      if (call.args.includes('--no-verify')) return 'команда отключает git-хуки (--no-verify)';
+      if (call.sub === 'commit' && call.args.some((arg) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(arg))) return 'команда отключает git-хуки (git commit -n)';
+    }
+  }
+  return '';
+}
+
+const PUSH_OPTS_WITH_VALUE = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
+
+function checkPush(call) {
+  const positional = [];
+  let force = false;
+  let remove = false;
+  const everyBranch = call.args.includes('--all') || call.args.includes('--branches');
+  const tagsOnly = call.args.includes('--tags');
+  for (let i = 0; i < call.args.length; i += 1) {
+    const arg = call.args[i];
+    if (arg === '--force' || arg === '--mirror' || arg.startsWith('--force-with-lease') || arg === '--force-if-includes' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)) force = true;
+    else if (arg === '--delete' || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(arg)) remove = true;
+    else if (PUSH_OPTS_WITH_VALUE.has(arg)) i += 1;
+    else if (!arg.startsWith('-')) positional.push(arg);
+  }
+  const [remote = 'origin', ...refspecs] = positional;
+  if (refspecs.some((spec) => spec.startsWith('+'))) force = true;
+  if (force && !isAllowed('force-push', call.cwd)) {
+    return { rule: 'force-push', reason: 'Force push запрещён: он перезаписывает чужую историю. Добавь новый коммит вместо переписывания или позови человека.' };
+  }
+
+  const mains = defaultBranches(remote, call.cwd);
+  const current = gitOut(['branch', '--show-current'], call.cwd) || '';
+  const targets = refspecs.length
+    ? refspecs.map((spec) => {
+        const clean = spec.replace(/^\+/, '');
+        const dst = clean.includes(':') ? clean.split(':')[1] : clean;
+        return (dst === 'HEAD' ? current : dst).replace(/^refs\/heads\//, '');
+      })
+    : tagsOnly
+      ? []
+      : [current];
+  if (everyBranch) targets.push(mains[0]);
+  const main = targets.find((target) => mains.includes(target));
+  if (main && !isAllowed('push-main', call.cwd)) {
+    const what = remove ? 'Удаление основной ветки' : 'Push в основную ветку';
+    return { rule: 'push-main', reason: `${what} ${remote}/${main} запрещён. Отправь рабочую ветку и открой MR.` };
+  }
+  return null;
+}
+
+// The remote's default branch: recorded origin/HEAD, else asked from the remote, else the
+// usual names. The guard must hold on its own: in a repository where the git hooks are
+// not active (old git plus Husky) it is the only thing in front of the default branch.
+function defaultBranches(remote, cwd) {
+  const recorded = gitOut(['symbolic-ref', '-q', `refs/remotes/${remote}/HEAD`], cwd);
+  if (recorded) return [recorded.replace(`refs/remotes/${remote}/`, '')];
+  const asked = spawnSync('git', ['ls-remote', '--symref', remote, 'HEAD'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  const symref = /^ref:\s+refs\/heads\/(\S+)\s+HEAD/m.exec(asked.stdout || '');
+  if (symref) return [symref[1]];
+  return [...new Set(['main', 'master', 'trunk', gitOut(['config', '--get', 'init.defaultBranch'], cwd)].filter(Boolean))];
+}
+
+function checkSignature(raw, commands, gitCalls) {
+  const writesMessage =
+    gitCalls.some((call) => ['commit', 'merge', 'tag', 'notes', 'revert', 'cherry-pick'].includes(call.sub)) ||
+    commands.some((words) => ['gh', 'glab'].includes(path.basename(stripPrefix(words)[0] || '')));
+  if (!writesMessage) return '';
+  for (const line of raw.split('\n')) {
+    if (aiSignatureRegexes().some((re) => re.test(line))) return line.trim().slice(0, 120);
+  }
+  return '';
+}
+
+const PM_ADD = { npm: ['install', 'i', 'add'], pnpm: ['add', 'install', 'i'], yarn: ['add'], bun: ['add', 'install', 'i'] };
+
+function packageNames(words) {
+  const rest = stripPrefix(words);
+  const pm = path.basename(rest[0] || '');
+  if (!PM_ADD[pm]) return [];
+  const args = rest.slice(1);
+  if (args.some((arg) => arg === '-g' || arg === '--global')) return [];
+  const verb = args.findIndex((arg) => !arg.startsWith('-'));
+  if (verb === -1 || !PM_ADD[pm].includes(args[verb])) return [];
+  return args
+    .slice(verb + 1)
+    .filter((arg) => !arg.startsWith('-') && !/^[./~]|:/.test(arg))
+    .map((arg) => arg.replace(/(?!^)@[^/]*$/, ''));
+}
+
+function knownDependencies(cwd) {
+  const names = new Set();
+  const top = repoInfo(cwd)?.top;
+  for (const dir of new Set([cwd, top].filter(Boolean))) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+      for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+        Object.keys(manifest[field] || {}).forEach((name) => names.add(name));
+      }
+    } catch {
+      // no manifest here
+    }
+  }
+  return names;
+}
+
+function checkDeps(commands, cwd) {
+  const wanted = commands.flatMap(packageNames);
+  if (!wanted.length || isAllowed('deps', cwd)) return null;
+  const known = knownDependencies(cwd);
+  const file = depsFile(cwd);
+  const missing = wanted.filter((name) => !known.has(name) && !depHasReason(name, file));
+  if (!missing.length) return null;
+  const target = file || '.git/harness/deps';
+  return {
+    rule: 'deps',
+    reason:
+      `Новая зависимость без записанной причины: ${missing.join(', ')}. Сначала проверь, нет ли в проекте библиотеки с тем же назначением. ` +
+      `Если она нужна, запиши причину (она пойдёт в отчёт) и повтори: mkdir -p "${path.dirname(target)}" && echo '${missing[0]}: <зачем и почему не подходит то, что уже есть>' >> "${target}"`,
+  };
+}
+
+function editedFiles(tool, input) {
+  if (tool === 'apply_patch') {
+    return [...String(input.command || input.patch || '').matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map((m) => m[1].trim());
+  }
+  return [input.file_path, input.notebook_path].filter(Boolean);
+}
+
+// Resolves symlinks for a path that may not exist yet (git reports real paths).
+function realPath(file) {
+  const missing = [];
+  let current = file;
+  while (!fs.existsSync(current) && path.dirname(current) !== current) {
+    missing.unshift(path.basename(current));
+    current = path.dirname(current);
+  }
+  return path.join(fs.realpathSync(current), ...missing);
+}
+
+function checkProtected(files, cwd) {
+  if (!files.length || isAllowed('protected', cwd)) return [];
+  const top = realPath(repoInfo(cwd)?.top || cwd);
+  const matches = protectedMatcher(cwd);
+  return files
+    .map((file) => path.relative(top, realPath(path.resolve(cwd, file))))
+    .filter((rel) => !rel.startsWith('..') && matches(rel));
+}
+
+// --- decision ---------------------------------------------------------------------
+
+export function decide(event, host = 'claude') {
+  const tool = event.tool_name || '';
+  const input = event.tool_input || {};
+  const cwd = event.cwd || process.cwd();
+  const deny = (rule, reason) => ({ decision: 'deny', reason: `harness: ЗАПРЕТ [${rule}] ${reason}` });
+  // Only a human may lift a rule. Claude Code can ask them in place; Codex cannot.
+  const human = (rule, reason) =>
+    host === 'claude'
+      ? { decision: 'ask', reason: `harness [${rule}]: ${reason}. Это решает только человек.` }
+      : deny(rule, `${reason}. Это решает только человек: задай вопрос и не выполняй команду сам.`);
+
+  const isShell = tool === 'Bash' || tool === 'shell' || tool === 'local_shell' || tool === 'exec_command';
+  if (isShell) {
+    const raw = Array.isArray(input.command) ? input.command.join(' ') : String(input.command || input.cmd || '');
+    if (!raw) return null;
+    const commands = splitCommands(raw);
+    const gitCalls = commands.map((words) => parseGit(words, cwd)).filter(Boolean);
+
+    const bypass = checkBypass(raw, gitCalls);
+    if (bypass) return human('bypass', bypass);
+
+    for (const call of gitCalls.filter((item) => item.sub === 'push')) {
+      const hit = checkPush(call);
+      if (hit) return deny(hit.rule, hit.reason);
+    }
+
+    const signature = isAllowed('ai-signature', cwd) ? '' : checkSignature(raw, commands, gitCalls);
+    if (signature) {
+      return deny('ai-signature', `В тексте коммита или MR есть подпись ИИ («${signature}»). Убери Co-Authored-By и любые упоминания ИИ как автора и повтори.`);
+    }
+
+    const deps = checkDeps(commands, cwd);
+    if (deps) return deny(deps.rule, deps.reason);
+    return null;
+  }
+
+  const hits = checkProtected(editedFiles(tool, input), cwd);
+  if (hits.length) return human('protected', `правка защищённого файла (CI, проверки, деплой, секреты): ${hits.join(', ')}`);
+  return null;
+}
+
+function main() {
+  const host = process.argv.includes('codex') ? 'codex' : 'claude';
+  let verdict = null;
+  try {
+    verdict = decide(readStdinJson(), host);
+  } catch (error) {
+    process.stderr.write(`harness guard: внутренняя ошибка, вызов пропущен (${error.message})\n`);
+  }
+  if (verdict) {
+    process.stdout.write(
+      JSON.stringify({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: verdict.decision, permissionDecisionReason: verdict.reason },
+      }),
+    );
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) main();

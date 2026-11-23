@@ -1,0 +1,6 @@
+{
+  "name": "harness",
+  "version": "0.1.0",
+  "description": "Личная обвязка для ИИ-разработки: роли, флоу задач, ревью, тесты, запреты на хуках.",
+  "keywords": ["workflow", "subagents", "review", "testing", "hooks"]
+}

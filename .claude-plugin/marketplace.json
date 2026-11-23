@@ -1,0 +1,11 @@
+{
+  "name": "harness",
+  "owner": { "name": "harness" },
+  "plugins": [
+    {
+      "name": "harness",
+      "source": "./plugin",
+      "description": "Личная обвязка для ИИ-разработки: роли, флоу задач, ревью, тесты, запреты на хуках."
+    }
+  ]
+}

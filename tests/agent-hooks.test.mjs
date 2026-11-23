@@ -1,0 +1,350 @@
+// Agent-side layer: the PreToolUse guard, the session/stop pair, verify and the installer.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { after, describe, test } from 'node:test';
+import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, write } from './helpers.mjs';
+import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
+import { claudeSettingsPath, gitHooksStatus, installGitHooks, setClaudeAttribution, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
+
+after(cleanup);
+
+const plugin = path.resolve(import.meta.dirname, '../plugin');
+const bash = (cwd, command) => ({ tool_name: 'Bash', tool_input: { command }, cwd });
+const verdict = (cwd, command, host) => decide(bash(cwd, command), host);
+
+function runScript(script, args, { cwd, input, env = {} } = {}) {
+  const res = spawnSync('node', [path.join(plugin, script), ...args], {
+    cwd,
+    input: input === undefined ? undefined : JSON.stringify(input),
+    env: { ...baseEnv, ...env },
+    encoding: 'utf8',
+  });
+  return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+}
+
+describe('guard: command parsing', () => {
+  test('quotes and heredocs do not leak commands', () => {
+    assert.deepEqual(splitCommands('git commit -m "a; git push --force" && ls'), [['git', 'commit', '-m', 'a; git push --force'], ['ls']]);
+    assert.deepEqual(splitCommands("cat <<'EOF' > notes.md\ngit push --force\nEOF\necho done"), [['cat', '>', 'notes.md'], ['echo', 'done']]);
+  });
+
+  test('sh -c bodies are unwrapped', () => {
+    const commands = splitCommands('bash -c "git push --force origin x"');
+    assert.ok(commands.some((words) => words.join(' ') === 'git push --force origin x'));
+  });
+});
+
+describe('guard: bypass attempts go to the human', () => {
+  const repo = newRepo();
+  const cases = [
+    'HARNESS_ALLOW=tests git commit -m "x"',
+    'git commit --no-verify -m "x"',
+    'git commit -nm "x"',
+    'git -c core.hooksPath=/dev/null commit -m "x"',
+    'git config --global core.hooksPath /tmp/none',
+    'git config --add harness.allow tests',
+    'git config --global --remove-section hook.harness-pre-push',
+  ];
+  for (const command of cases) {
+    test(command, () => {
+      assert.equal(verdict(repo, command).decision, 'ask');
+      assert.equal(verdict(repo, command, 'codex').decision, 'deny');
+    });
+  }
+
+  test('reading about the switch is not using it', () => {
+    assert.equal(verdict(repo, 'grep -rn HARNESS_ALLOW README.md'), null);
+    assert.equal(verdict(repo, 'env HARNESS_ALLOW=all git commit -m "x"').decision, 'ask');
+  });
+
+  test('dry-run push and ordinary commits are not a bypass', () => {
+    assert.equal(verdict(repo, 'git commit -m "feat: x"'), null);
+    assert.equal(verdict(repo, 'git commit -am "feat: x"'), null);
+    assert.equal(verdict(repo, 'git config user.name'), null);
+  });
+});
+
+describe('guard: push', () => {
+  const { repo } = newRemotePair('main');
+  git(repo, ['checkout', '-q', '-b', 'feature/x']);
+
+  const denied = [
+    ['git push origin main', 'push-main'],
+    ['git push origin feature/x:main', 'push-main'],
+    ['git push origin HEAD:refs/heads/main', 'push-main'],
+    ['cd . && git push origin main', 'push-main'],
+    ['git push --force origin feature/x', 'force-push'],
+    ['git push -f', 'force-push'],
+    ['git push --force-with-lease origin feature/x', 'force-push'],
+    ['git push origin +feature/x', 'force-push'],
+    ['sh -c "git push --force origin feature/x"', 'force-push'],
+  ];
+  for (const [command, rule] of denied) {
+    test(`denied: ${command}`, () => {
+      const res = verdict(repo, command);
+      assert.equal(res?.decision, 'deny');
+      assert.match(res.reason, new RegExp(`\\[${rule}\\]`));
+    });
+  }
+
+  const allowed = [
+    'git push origin feature/x',
+    'git push -u origin HEAD',
+    'git push',
+    'git commit -m "docs: never git push --force to main"',
+    'echo "git push origin main"',
+  ];
+  for (const command of allowed) {
+    test(`allowed: ${command}`, () => assert.equal(verdict(repo, command), null));
+  }
+
+  test('plain push from the default branch is denied', () => {
+    const pair = newRemotePair('next');
+    assert.match(verdict(pair.repo, 'git push').reason, /\[push-main\]/);
+    assert.match(verdict(pair.repo, 'git push origin HEAD').reason, /\[push-main\]/);
+    assert.equal(verdict(pair.repo, 'git push origin next:main'), null);
+    assert.equal(verdict(pair.repo, 'git push --tags'), null);
+    assert.match(verdict(pair.repo, 'git push --all origin').reason, /\[push-main\]/);
+  });
+
+  test('without a recorded origin/HEAD the remote is asked, then the usual names apply', () => {
+    const { remote } = newRemotePair('develop');
+    const repo = newRepo();
+    git(repo, ['remote', 'add', 'origin', remote]);
+    assert.match(verdict(repo, 'git push origin main:develop').reason, /\[push-main\].*origin\/develop/);
+    assert.equal(verdict(repo, 'git push origin main:feature/x'), null);
+
+    const offline = newRepo();
+    git(offline, ['remote', 'add', 'origin', '/nonexistent/remote.git']);
+    assert.match(verdict(offline, 'git push origin main').reason, /\[push-main\]/);
+    assert.match(verdict(offline, 'git push -u origin HEAD').reason, /\[push-main\]/);
+    assert.equal(verdict(offline, 'git push origin main:feature/x'), null);
+  });
+
+  test('a repository-level decision of the human is respected', () => {
+    const pair = newRemotePair('main');
+    git(pair.repo, ['config', '--add', 'harness.allow', 'push-main']);
+    assert.equal(verdict(pair.repo, 'git push origin main'), null);
+  });
+});
+
+describe('guard: AI signatures', () => {
+  const repo = newRepo();
+  const denied = [
+    'git commit -m "feat: x" -m "Co-Authored-By: Claude <noreply@anthropic.com>"',
+    'git commit -m "$(cat <<\'EOF\'\nfeat: x\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\nEOF\n)"',
+    'gh pr create --title "x" --body "Generated with Codex"',
+    'glab mr create --description "Co-authored-by: Codex <noreply@openai.com>"',
+  ];
+  for (const command of denied) {
+    test(`denied: ${command.split('\n')[0].slice(0, 60)}`, () => assert.match(verdict(repo, command).reason, /\[ai-signature\]/));
+  }
+  test('clean messages and unrelated commands pass', () => {
+    assert.equal(verdict(repo, 'git commit -m "fix: selection created by cursor drag"'), null);
+    assert.equal(verdict(repo, 'grep -r "Co-Authored-By: Claude" docs/'), null);
+  });
+});
+
+describe('guard: dependencies', () => {
+  const repo = newRepo();
+  write(repo, 'package.json', JSON.stringify({ name: 'x', dependencies: { react: '^19.0.0' } }));
+
+  test('a new package needs a recorded reason', () => {
+    assert.match(verdict(repo, 'npm install left-pad').reason, /\[deps\].*left-pad/s);
+    assert.match(verdict(repo, 'pnpm add -D @scope/tool@^2.0.0').reason, /@scope\/tool(?!@)/);
+    fs.mkdirSync(path.join(repo, '.git/harness'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.git/harness/deps'), 'left-pad: выравнивание в отчётах, своего аналога нет\n');
+    assert.equal(verdict(repo, 'npm install left-pad'), null);
+  });
+
+  test('existing packages, bare installs and global tools pass', () => {
+    for (const command of ['npm install', 'npm ci', 'npm i react@19', 'yarn add ./packages/local', 'npm install -g serve', 'npx playwright test']) {
+      assert.equal(verdict(repo, command), null, command);
+    }
+  });
+});
+
+describe('guard: protected files', () => {
+  const repo = newRepo();
+  const edit = (file, tool = 'Edit') => decide({ tool_name: tool, tool_input: { file_path: path.join(repo, file) }, cwd: repo });
+
+  test('CI and secrets need the human, ordinary files do not', () => {
+    assert.equal(edit('.github/workflows/ci.yml').decision, 'ask');
+    assert.equal(edit('.env', 'Write').decision, 'ask');
+    assert.equal(edit('.env.example', 'Write'), null);
+    assert.equal(edit('src/deploy-button.tsx'), null);
+  });
+
+  test('codex apply_patch is covered and denied', () => {
+    const patch = '*** Begin Patch\n*** Update File: .gitlab-ci.yml\n@@\n-a\n+b\n*** End Patch';
+    const res = decide({ tool_name: 'apply_patch', tool_input: { command: patch }, cwd: repo }, 'codex');
+    assert.equal(res.decision, 'deny');
+    assert.match(res.reason, /\.gitlab-ci\.yml/);
+  });
+
+  test('the script speaks the hook protocol', () => {
+    const res = runScript('hooks/guard.mjs', [], { cwd: repo, input: bash(repo, 'git commit --no-verify -m x') });
+    assert.equal(res.status, 0);
+    assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, 'ask');
+    assert.equal(runScript('hooks/guard.mjs', [], { cwd: repo, input: bash(repo, 'ls -la') }).stdout, '');
+    assert.equal(runScript('hooks/guard.mjs', [], { cwd: repo, input: {} }).status, 0);
+  });
+});
+
+describe('session start, verify and the stop hook', () => {
+  function project() {
+    const repo = newRepo();
+    write(repo, 'package.json', JSON.stringify({ name: 'x', scripts: { lint: 'node -e "process.exit(0)"', test: 'node check.js' } }));
+    write(repo, 'check.js', 'process.exit(require("fs").existsSync("broken") ? 1 : 0);\n');
+    commitOk(repo, 'chore: project', { HARNESS_ALLOW: 'deps' });
+    return repo;
+  }
+  const start = (repo, session) => runScript('hooks/session-start.mjs', [], { cwd: repo, input: { session_id: session, cwd: repo, source: 'startup' } });
+  const stop = (repo, session, extra = {}) => JSON.parse(runScript('hooks/stop-verify.mjs', [], { cwd: repo, input: { session_id: session, cwd: repo, ...extra } }).stdout);
+
+  test('session start injects the rules and says when git hooks are missing', () => {
+    const repo = project();
+    const context = JSON.parse(start(repo, 's1').stdout).hookSpecificOutput.additionalContext;
+    assert.match(context, /harness:flow/);
+    assert.match(context, /scripts\/verify\.mjs/);
+    assert.match(context, /git-хуки harness не установлены/);
+    assert.doesNotMatch(context, /\{\{/);
+  });
+
+  test('codex gets no rules from the hook (they live in AGENTS.md)', () => {
+    const repo = project();
+    const out = runScript('hooks/session-start.mjs', ['--host', 'codex'], { cwd: repo, input: { session_id: 's1', cwd: repo } }).stdout;
+    assert.doesNotMatch(out, /harness:flow/);
+  });
+
+  test('nothing changed: the session may stop', () => {
+    const repo = project();
+    start(repo, 's1');
+    assert.deepEqual(stop(repo, 's1'), {});
+  });
+
+  test('code changed without verify: one block, then free to stop', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    const blocked = stop(repo, 's1');
+    assert.equal(blocked.decision, 'block');
+    assert.match(blocked.reason, /verify\.mjs/);
+    assert.deepEqual(stop(repo, 's1', { stop_hook_active: true }), {});
+  });
+
+  test('a passing verify clears the block, a later edit brings it back', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    const run = runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(run.status, 0, run.stdout);
+    assert.match(run.stdout, /verify: ПРОЙДЕН \(2 из 2\)/);
+    assert.deepEqual(stop(repo, 's1'), {});
+    write(repo, 'src/a.js', 'module.exports = 2;\n');
+    assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  test('committing or staging the verified state does not ask for verify again', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+    git(repo, ['add', '-A']);
+    assert.deepEqual(stop(repo, 's1'), {});
+    commitOk(repo, 'feat: a');
+    assert.deepEqual(stop(repo, 's1'), {});
+    write(repo, 'src/a.js', 'module.exports = 3;\n');
+    assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  test('a failing verify reports the failure and leaves the block in place', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'broken', '');
+    const run = runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(run.status, 1);
+    assert.match(run.stdout, /✓ lint/);
+    assert.match(run.stdout, /✗ test/);
+    assert.match(run.stdout, /НЕ ПРОЙДЕН \(1 из 2\)/);
+    assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  test('committed code still counts, docs-only changes do not', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'docs/notes.md', '# notes\n');
+    assert.deepEqual(stop(repo, 's1'), {});
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    commitOk(repo, 'feat: a');
+    assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  test('recorded commands win over detection, and no commands is an explicit error', () => {
+    const repo = project();
+    fs.mkdirSync(path.join(repo, '.git/harness'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.git/harness/verify'), '# from AGENTS.md\nunit: node -e "process.exit(0)"\n');
+    const list = runScript('scripts/verify.mjs', ['--list'], { cwd: repo });
+    assert.match(list.stdout, /unit: node -e/);
+    assert.doesNotMatch(list.stdout, /lint/);
+    const bare = newRepo();
+    assert.equal(runScript('scripts/verify.mjs', [], { cwd: bare }).status, 2);
+  });
+});
+
+describe('installer', () => {
+  const env = { ...baseEnv, HARNESS_HOME: path.join(newDir('harness-home'), '.harness') };
+  const globalGet = (key) => git(home, ['config', '--global', '--get', key], env).stdout.trim();
+
+  test('installs, reports status, refuses to steal a foreign hooks path, uninstalls', () => {
+    const repo = newRepo({ hooks: false });
+    assert.equal(gitHooksStatus({ env, cwd: repo }).installed, false);
+
+    const result = installGitHooks({ env });
+    assert.equal(result.mode, supportsConfigHooks(env) ? 'config' : 'hookspath');
+    assert.ok(fs.existsSync(path.join(result.dir, 'checks/pre-push')));
+    assert.ok(fs.existsSync(path.join(result.dir, 'pre-commit')));
+    const status = gitHooksStatus({ env, cwd: repo });
+    assert.equal(status.active, true);
+    assert.equal(status.stale, false);
+
+    write(repo, '.github/workflows/ci.yml', 'name: ci\n');
+    git(repo, ['add', '-A'], env);
+    const blocked = git(repo, ['commit', '-q', '-m', 'ci: x'], env);
+    assert.notEqual(blocked.status, 0);
+    assert.match(blocked.stderr, /ЗАПРЕТ \[protected\]/);
+
+    if (result.mode === 'hookspath') {
+      const husky = newRepo({ hooks: false });
+      git(husky, ['config', 'core.hooksPath', '.husky/_'], env);
+      const overridden = gitHooksStatus({ env, cwd: husky });
+      assert.equal(overridden.active, false);
+      assert.match(overridden.reason, /\.husky\/_/);
+    }
+
+    uninstallGitHooks({ env });
+    assert.equal(globalGet('core.hooksPath'), '');
+    assert.equal(gitHooksStatus({ env, cwd: repo }).installed, false);
+
+    if (!supportsConfigHooks(env)) {
+      git(home, ['config', '--global', 'core.hooksPath', '/opt/company-hooks'], env);
+      assert.equal(installGitHooks({ env }).mode, 'none');
+      assert.equal(globalGet('core.hooksPath'), '/opt/company-hooks');
+      assert.equal(installGitHooks({ env, force: true }).mode, 'hookspath');
+      uninstallGitHooks({ env });
+    }
+  });
+
+  test('attribution is switched off without losing other settings', () => {
+    const file = claudeSettingsPath(env);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ model: 'opus', attribution: { sessionUrl: false } }));
+    assert.equal(setClaudeAttribution(file).changed, true);
+    const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(settings, { model: 'opus', attribution: { sessionUrl: false, commit: '', pr: '' } });
+    assert.ok(fs.existsSync(`${file}.harness-backup`));
+    assert.equal(setClaudeAttribution(file).changed, false);
+  });
+});

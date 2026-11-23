@@ -1,0 +1,10 @@
+# AI authorship signatures that must never reach a commit message or an MR body.
+# One extended regex per line, matched case-insensitively against every line.
+# Keep the syntax valid for both `grep -E` and JavaScript RegExp (no POSIX classes).
+^ *[a-z-]*-by:.*(claude|anthropic|codex|openai|chatgpt|gpt-[0-9]|copilot|cursor|gemini|aider|devin|windsurf|codeium)
+(generated|created|written|authored|produced) (with|by|using) .*(claude|anthropic|codex|openai|chatgpt|copilot|aider)
+🤖
+claude\.com/claude-code
+claude\.ai/code
+noreply@anthropic\.com
+noreply@openai\.com
