@@ -224,6 +224,9 @@ harness_dep_has_reason() {
 }
 
 harness_check_deps() {
+  # The first commit of a repository has nothing to compare with: no dependency in it is
+  # "new". This is also every fixture repository a project's own tests create.
+  [ "$H_OLD" = "$HARNESS_EMPTY_TREE" ] && return 0
   _cd_file=$(harness_deps_file)
   _cd_missing=
   _cd_manifest_changed=no

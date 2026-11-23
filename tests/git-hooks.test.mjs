@@ -137,6 +137,18 @@ describe('deps rule', () => {
     passed(commit(repo));
   });
 
+  // Seen on the first real task: a project's own test builds a repository in a temporary
+  // folder and commits a manifest into it; the hook stopped that commit and the test failed.
+  test('the first commit of a repository has no new dependencies, the next one does', () => {
+    const repo = newRepo();
+    git(repo, ['checkout', '-q', '--orphan', 'fixture']);
+    git(repo, ['rm', '-rf', '-q', '.']);
+    write(repo, 'package.json', pkg({ react: '^19.0.0' }, { jest: '^30.0.0' }));
+    passed(commit(repo, 'import'));
+    write(repo, 'package.json', pkg({ react: '^19.0.0', 'left-pad': '^1.3.0' }, { jest: '^30.0.0' }));
+    blocked(commit(repo), 'deps');
+  });
+
   test('single-line manifests and nested workspaces are covered', () => {
     const repo = newRepo();
     write(repo, 'packages/a/package.json', '{"name":"a","dependencies":{"react":"^19.0.0"}}\n');
