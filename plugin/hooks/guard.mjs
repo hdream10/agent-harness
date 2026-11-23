@@ -189,9 +189,8 @@ function checkPush(call) {
   const main = targets.find((target) => mains.includes(target));
   if (main) {
     const what = remove ? 'Удаление основной ветки' : 'Push в основную ветку';
-    // The repository switch for this rule is for people: the agent keeps to working branches.
-    const lifted = isAllowed('push-main', call.cwd) ? ' Настройка harness.allow push-main действует только для человека.' : '';
-    return { rule: 'push-main', reason: `${what} ${remote}/${main} запрещён.${lifted} Отправь рабочую ветку и открой MR.` };
+    // No repository switch lifts this one: a person pushes there freely, the agent never does.
+    return { rule: 'push-main', reason: `${what} ${remote}/${main} запрещён. Отправь рабочую ветку и открой MR.` };
   }
   return null;
 }

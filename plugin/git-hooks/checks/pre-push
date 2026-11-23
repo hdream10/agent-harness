@@ -1,6 +1,6 @@
 #!/bin/sh
-# harness pre-push: no push to the remote's default branch, no force push,
-# no AI signatures in the commits being published.
+# harness pre-push: an agent session does not push to the remote's default branch and
+# does not force push; nobody publishes commits with AI signatures.
 # Usage (git hook protocol): pre-push <remote> <url>, ref updates on stdin.
 . "$(dirname -- "$0")/lib.sh"
 
@@ -9,6 +9,8 @@ _pp_remote=${1:-origin}
 _pp_updates=$(cat)
 _pp_default=$(harness_default_branch "$_pp_remote")
 _pp_hint=
+_pp_agent=no
+harness_agent_session && _pp_agent=yes
 _pp_has_tracking=$(git for-each-ref --count=1 "refs/remotes/$_pp_remote/" 2>/dev/null)
 
 _pp_is_zero() {
@@ -21,8 +23,8 @@ _pp_is_zero() {
 while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
   [ -n "$_pp_remote_ref" ] || continue
 
-  case "$_pp_remote_ref" in
-    refs/heads/*)
+  case "$_pp_agent:$_pp_remote_ref" in
+    yes:refs/heads/*)
       _pp_branch=${_pp_remote_ref#refs/heads/}
       _pp_main=no
       if [ -n "$_pp_default" ]; then
@@ -38,24 +40,19 @@ while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
         _pp_src=${_pp_local_ref#refs/heads/}
         [ "$_pp_src" = "$_pp_branch" ] || _pp_src="$_pp_src:$_pp_branch"
         _pp_hint="git push $_pp_remote $_pp_src"
-        _pp_note=
-        if harness_agent_session && harness_config_allows push-main; then
-          _pp_note="Настройка harness.allow здесь не действует: команда запущена из сессии агента."
-        fi
         harness_block push-main \
-          "Push в основную ветку $_pp_remote/$_pp_branch запрещён." \
-          "Отправь рабочую ветку и открой MR." \
-          ${_pp_note:+"$_pp_note"}
+          "Push в основную ветку $_pp_remote/$_pp_branch из сессии агента запрещён." \
+          "Отправь рабочую ветку и открой MR."
       fi
       ;;
   esac
 
-  if ! _pp_is_zero "$_pp_local_sha" && ! _pp_is_zero "$_pp_remote_sha"; then
+  if [ "$_pp_agent" = yes ] && ! _pp_is_zero "$_pp_local_sha" && ! _pp_is_zero "$_pp_remote_sha"; then
     # git hands over a non-fast-forward update only when it was forced
     if ! git cat-file -e "$_pp_remote_sha^{commit}" 2>/dev/null ||
       ! git merge-base --is-ancestor "$_pp_remote_sha" "$_pp_local_sha" 2>/dev/null; then
       harness_block force-push \
-        "Force push в $_pp_remote_ref запрещён: он перезаписывает чужую историю." \
+        "Force push в $_pp_remote_ref из сессии агента запрещён: он перезаписывает чужую историю." \
         "Добавь новый коммит вместо переписывания или позови человека."
     fi
   fi

@@ -17,6 +17,7 @@ HARNESS_EMPTY_TREE=$(git hash-object -t tree /dev/null)
 # or for a repository (git config --add harness.allow rule).
 
 # Claude Code and Codex mark the shells they start with these variables.
+# Where to push is a person's own business: pre-push limits agent sessions only.
 harness_agent_session() {
   [ -n "${AI_AGENT:-}${CLAUDECODE:-}${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}" ]
 }
@@ -25,20 +26,16 @@ _harness_listed() {
   tr ', ' '\n\n' | grep -qxF -e all -e "$1"
 }
 
-harness_config_allows() {
-  git config --get-all harness.allow 2>/dev/null | _harness_listed "$1"
-}
-
 harness_allowed() {
   if printf '%s\n' "${HARNESS_ALLOW:-}" | _harness_listed "$1"; then
     return 0
   fi
-  # The repository switch for the default branch is for people: in an agent session
+  # No repository switch opens the default branch to an agent:
   # every push there stays a separate decision of the human.
-  if [ "$1" = push-main ] && harness_agent_session; then
+  if [ "$1" = push-main ]; then
     return 1
   fi
-  harness_config_allows "$1"
+  git config --get-all harness.allow 2>/dev/null | _harness_listed "$1"
 }
 
 # harness_block <rule> <line>...
@@ -70,9 +67,6 @@ harness_finish() {
     printf '\nharness: операция остановлена. Устрани причину и повтори.\n'
     printf 'Если это твоё решение, а не агента, сними правило сам:\n'
     printf '  HARNESS_ALLOW=%s %s\n' "$(printf '%s' "$HARNESS_BLOCKED" | tr ' ' ',')" "${1:-<та же команда>}"
-    if [ "$HARNESS_BLOCKED" = push-main ] && ! harness_agent_session; then
-      printf '  git config --add harness.allow push-main   # для этого репозитория: тебе можно, агенту по-прежнему нет\n'
-    fi
     printf 'Агенту это запрещено.\n'
   } >&2
   return 1

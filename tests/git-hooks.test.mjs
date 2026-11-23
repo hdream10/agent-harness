@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { agentMarkers, cleanup, commit, commitOk, git, newRemotePair, newRepo, remove, write } from './helpers.mjs';
+import { agentMarkers, cleanup, commit, commitOk, git, newDir, newRemotePair, newRepo, remove, write } from './helpers.mjs';
 
 after(cleanup);
 
@@ -249,58 +249,87 @@ describe('ai-signature rule', () => {
 });
 
 describe('pre-push', () => {
-  test('a working branch can be pushed, the default branch cannot', () => {
+  // Where to push is a person's own business: these rules bind agent sessions only.
+  const agent = { CLAUDECODE: '1' };
+
+  test('an agent session pushes a working branch, not the default one', () => {
     const { repo } = newRemotePair('main');
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
-    passed(git(repo, ['push', '-q', 'origin', 'feature/x']));
-    blocked(git(repo, ['push', '-q', 'origin', 'feature/x:main']), 'push-main');
+    passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
+    blocked(git(repo, ['push', '-q', 'origin', 'feature/x:main'], agent), 'push-main');
     git(repo, ['checkout', '-q', 'main']);
     git(repo, ['merge', '-q', '--ff-only', 'feature/x']);
-    blocked(git(repo, ['push', '-q']), 'push-main');
+    blocked(git(repo, ['push', '-q'], agent), 'push-main');
+  });
+
+  test('every marker of an agent session is recognised', () => {
+    const { repo } = newRemotePair('main');
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    for (const name of agentMarkers) {
+      blocked(git(repo, ['push', '-q', 'origin', 'main'], { [name]: '1' }), 'push-main');
+    }
+  });
+
+  test('a person pushes to the default branch and rewrites history with no switches', () => {
+    const { repo } = newRemotePair('main');
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    const plain = git(repo, ['push', '-q']);
+    passed(plain);
+    assert.doesNotMatch(plain.stderr, /harness/);
+    write(repo, 'a.txt', 'b\n');
+    git(repo, ['add', '-A']);
+    passed(git(repo, ['commit', '-q', '--amend', '-m', 'feat: a2']));
+    const forced = git(repo, ['push', '-q', '--force', 'origin', 'main']);
+    passed(forced);
+    assert.doesNotMatch(forced.stderr, /harness/);
+  });
+
+  test('the first push to an empty remote: a person passes, an agent session does not', () => {
+    const remote = newDir('empty-remote');
+    passed(git(remote, ['init', '-q', '--bare']));
+    const repo = newRepo();
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    git(repo, ['remote', 'add', 'origin', remote]);
+    blocked(git(repo, ['push', '-q', '-u', 'origin', 'main'], agent), 'push-main');
+    passed(git(repo, ['push', '-q', '-u', 'origin', 'main']));
   });
 
   test('the block tells a human the exact command that lifts it', () => {
     const { repo } = newRemotePair('main');
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
-    const plain = git(repo, ['push', '-q']);
+    const plain = git(repo, ['push', '-q'], agent);
     blocked(plain, 'push-main');
+    assert.match(plain.stderr, /из сессии агента/);
     assert.match(plain.stderr, /^ {2}HARNESS_ALLOW=push-main git push origin main$/m);
-    assert.match(plain.stderr, /^ {2}git config --add harness\.allow push-main\b/m);
+    assert.doesNotMatch(plain.stderr, /harness\.allow/);
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
-    const renamed = git(repo, ['push', '-q', 'origin', 'feature/x:main']);
+    const renamed = git(repo, ['push', '-q', 'origin', 'feature/x:main'], agent);
     assert.match(renamed.stderr, /^ {2}HARNESS_ALLOW=push-main git push origin feature\/x:main$/m);
-    passed(git(repo, ['push', '-q', 'origin', 'main'], { HARNESS_ALLOW: 'push-main' }));
+    passed(git(repo, ['push', '-q', 'origin', 'main'], { ...agent, HARNESS_ALLOW: 'push-main' }));
   });
 
-  test('the repository switch for the default branch works for a person, not for an agent session', () => {
+  test('the repository switch does not open the default branch to an agent session', () => {
     const { repo } = newRemotePair('main');
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
     git(repo, ['config', '--add', 'harness.allow', 'push-main']);
-    for (const name of agentMarkers) {
-      const res = git(repo, ['push', '-q', 'origin', 'main'], { [name]: '1' });
-      blocked(res, 'push-main');
-      assert.match(res.stderr, /harness\.allow здесь не действует/, name);
-      assert.match(res.stderr, /^ {2}HARNESS_ALLOW=push-main git push origin main$/m);
-      assert.doesNotMatch(res.stderr, /git config --add harness\.allow/);
-    }
-    passed(git(repo, ['push', '-q', 'origin', 'main'], { CLAUDECODE: '1', HARNESS_ALLOW: 'push-main' }));
-    write(repo, 'b.txt', 'b\n');
-    commitOk(repo, 'feat: b');
-    const person = git(repo, ['push', '-q', 'origin', 'main']);
-    passed(person);
-    assert.match(person.stderr, /правило снято человеком/);
+    blocked(git(repo, ['push', '-q', 'origin', 'main'], agent), 'push-main');
+    git(repo, ['config', '--replace-all', 'harness.allow', 'all']);
+    blocked(git(repo, ['push', '-q', 'origin', 'main'], agent), 'push-main');
   });
 
   test('the default branch is taken from origin/HEAD, not from its name', () => {
     const { repo } = newRemotePair('next');
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
-    blocked(git(repo, ['push', '-q', 'origin', 'next']), 'push-main');
-    passed(git(repo, ['push', '-q', 'origin', 'next:main']));
+    blocked(git(repo, ['push', '-q', 'origin', 'next'], agent), 'push-main');
+    passed(git(repo, ['push', '-q', 'origin', 'next:main'], agent));
   });
 
   test('the default branch is asked from the remote when origin/HEAD is not recorded', () => {
@@ -310,29 +339,30 @@ describe('pre-push', () => {
     commitOk(repo, 'feat: a');
     git(repo, ['remote', 'add', 'origin', remote]);
     assert.notEqual(git(repo, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD']).status, 0);
-    blocked(git(repo, ['push', '-q', '--force', 'origin', 'main:develop']), 'push-main');
+    blocked(git(repo, ['push', '-q', '--force', 'origin', 'main:develop'], agent), 'push-main');
   });
 
-  test('force push is blocked', () => {
+  test('an agent session cannot force push', () => {
     const { repo } = newRemotePair('main');
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
-    passed(git(repo, ['push', '-q', 'origin', 'feature/x']));
+    passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
     write(repo, 'a.txt', 'b\n');
     git(repo, ['add', '-A']);
     passed(git(repo, ['commit', '-q', '--amend', '-m', 'feat: a2']));
-    blocked(git(repo, ['push', '-q', '--force-with-lease', 'origin', 'feature/x']), 'force-push');
-    passed(git(repo, ['push', '-q', '--force', 'origin', 'feature/x'], { HARNESS_ALLOW: 'force-push' }));
+    blocked(git(repo, ['push', '-q', '--force-with-lease', 'origin', 'feature/x'], agent), 'force-push');
+    passed(git(repo, ['push', '-q', '--force', 'origin', 'feature/x'], { ...agent, HARNESS_ALLOW: 'force-push' }));
   });
 
-  test('commits signed by an AI are not published', () => {
+  test('commits signed by an AI are not published by anyone', () => {
     const { repo } = newRemotePair('main');
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     git(repo, ['add', '-A']);
     passed(git(repo, ['commit', '-q', '--no-verify', '-m', 'feat: a\n\nCo-Authored-By: Claude <noreply@anthropic.com>']));
     blocked(git(repo, ['push', '-q', 'origin', 'feature/x']), 'ai-signature');
+    blocked(git(repo, ['push', '-q', 'origin', 'feature/x'], agent), 'ai-signature');
   });
 
   test('deleting a working branch on the remote passes', () => {
@@ -340,8 +370,8 @@ describe('pre-push', () => {
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
-    passed(git(repo, ['push', '-q', 'origin', 'feature/x']));
-    passed(git(repo, ['push', '-q', 'origin', '--delete', 'feature/x']));
+    passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
+    passed(git(repo, ['push', '-q', 'origin', '--delete', 'feature/x'], agent));
   });
 });
 

@@ -134,14 +134,15 @@ describe('guard: push', () => {
     assert.equal(verdict(offline, 'git push origin main:feature/x'), null);
   });
 
-  test('the repository switch for the default branch is for people: the agent stays blocked', () => {
+  test('no repository switch opens the default branch to the agent', () => {
     const pair = newRemotePair('main');
-    git(pair.repo, ['config', '--add', 'harness.allow', 'push-main']);
-    for (const host of [undefined, 'codex']) {
-      const res = verdict(pair.repo, 'git push origin main', host);
-      assert.equal(res.decision, 'deny');
-      assert.match(res.reason, /\[push-main\]/);
-      assert.match(res.reason, /только для человека/);
+    for (const value of ['push-main', 'all']) {
+      git(pair.repo, ['config', '--replace-all', 'harness.allow', value]);
+      for (const host of [undefined, 'codex']) {
+        const res = verdict(pair.repo, 'git push origin main', host);
+        assert.equal(res.decision, 'deny');
+        assert.match(res.reason, /\[push-main\]/);
+      }
     }
   });
 
