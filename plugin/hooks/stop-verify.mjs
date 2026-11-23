@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Stop hook: a safety net for "done" without checks. If code changed during this
-// session and the current state has not passed verify, the agent is sent back once.
+// Stop hook: a safety net for "done" without checks. If the session changed code and
+// the current state has not passed verify, the agent is sent back once.
 // The second stop always passes, so an agent that stops to ask a question is not trapped.
+// A session that waits for the agents it started is not handing in: it is left alone.
 
 import { changedSince, onlyDocs, readState, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
 
@@ -10,9 +11,15 @@ function allow() {
   process.exit(0);
 }
 
+// Claude Code lists what is still in flight for the session. Only work that will wake the
+// session up counts: a dev server left in the background says nothing about being done.
+const WORKERS = new Set(['subagent', 'workflow', 'teammate']);
+const OVER = /^(completed|complete|done|failed|error|killed|stopped|cancell?ed)$/i;
+const waitsForAgents = (event) => Array.isArray(event.background_tasks) && event.background_tasks.some((task) => WORKERS.has(task?.type) && !OVER.test(String(task?.status || '')));
+
 try {
   const event = readStdinJson();
-  if (event.stop_hook_active) allow();
+  if (event.stop_hook_active || waitsForAgents(event)) allow();
   const cwd = event.cwd || process.cwd();
   const state = repoState(cwd);
   if (!state || state.head === 'none') allow();
@@ -24,7 +31,7 @@ try {
 
   if (readState(state, 'verified').some((stamp) => stamp.trim() === state.hash)) allow();
 
-  const changed = changedSince(state, start.head, cwd);
+  const changed = changedSince(state, start.head, cwd, start.at);
   if (!changed.length || onlyDocs(changed)) allow();
 
   process.stdout.write(

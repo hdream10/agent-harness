@@ -332,6 +332,66 @@ describe('session start, verify and the stop hook', () => {
     assert.equal(stop(repo, 's1').decision, 'block');
   });
 
+  // Seen on the first real task: the orchestrator was sent back at every wait for its
+  // agents, fifteen times, and the first time before anyone had touched the code.
+  test('a session that waits for its agents is not sent back', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    const tasks = (...list) => stop(repo, 's1', { background_tasks: list });
+    assert.deepEqual(tasks({ id: 't1', type: 'subagent', status: 'running', agent_type: 'harness:developer' }), {});
+    assert.deepEqual(tasks({ id: 't1', type: 'shell', status: 'running', command: 'yarn dev' }, { id: 't2', type: 'workflow', status: 'running' }), {});
+    // nothing that would wake the session: this stop is a hand-in
+    assert.equal(tasks().decision, 'block');
+    assert.equal(tasks({ id: 't1', type: 'shell', status: 'running', command: 'yarn dev' }).decision, 'block');
+    assert.equal(tasks({ id: 't1', type: 'subagent', status: 'completed' }).decision, 'block');
+  });
+
+  test('a branch update is not the session\'s change, its own work after it is', () => {
+    const repo = project();
+    const old = { GIT_AUTHOR_DATE: '2026-01-10T10:00:00Z', GIT_COMMITTER_DATE: '2026-01-10T10:00:00Z' };
+    git(repo, ['checkout', '-q', '-b', 'fresh']);
+    for (const name of ['a', 'b', 'c']) write(repo, `lib/${name}.js`, 'module.exports = 0;\n');
+    commitOk(repo, 'feat: what the others did', old);
+    git(repo, ['checkout', '-q', '-']);
+    start(repo, 's1');
+    git(repo, ['merge', '-q', '--ff-only', 'fresh']);
+    assert.deepEqual(stop(repo, 's1'), {});
+
+    write(repo, 'src/own.js', 'module.exports = 1;\n');
+    const blocked = stop(repo, 's1');
+    assert.equal(blocked.decision, 'block');
+    assert.match(blocked.reason, /файлов: 1\)/);
+    commitOk(repo, 'feat: own');
+    assert.match(stop(repo, 's1').reason, /файлов: 1\)/);
+  });
+
+  test('a merge of the fresh default branch into a branch with own commits is not the session\'s change', () => {
+    const repo = project();
+    const old = { GIT_AUTHOR_DATE: '2026-01-10T10:00:00Z', GIT_COMMITTER_DATE: '2026-01-10T10:00:00Z' };
+    git(repo, ['checkout', '-q', '-b', 'fresh']);
+    write(repo, 'lib/a.js', 'module.exports = 0;\n');
+    commitOk(repo, 'feat: what the others did', old);
+    git(repo, ['checkout', '-q', '-']);
+    write(repo, 'src/mine.js', 'module.exports = 0;\n');
+    commitOk(repo, 'feat: prepared before the session', old);
+    start(repo, 's1');
+    git(repo, ['merge', '-q', '--no-edit', 'fresh']);
+    assert.deepEqual(stop(repo, 's1'), {});
+  });
+
+  test('a session started before the hook kept its start time is judged the old way', () => {
+    const repo = project();
+    start(repo, 's1');
+    const file = path.join(stateDirs(repoState(repo))[0], 'session-s1.json');
+    const { at, ...rest } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.ok(Number.isFinite(at));
+    fs.writeFileSync(file, JSON.stringify(rest));
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    commitOk(repo, 'feat: a');
+    assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
   test('recorded commands win over detection, and no commands is an explicit error', () => {
     const repo = project();
     fs.mkdirSync(path.join(repo, '.git/harness'), { recursive: true });

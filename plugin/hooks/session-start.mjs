@@ -24,7 +24,7 @@ try {
   const dir = state && event.session_id ? harnessDir(state) : null;
   if (dir) {
     const file = path.join(dir, `session-${String(event.session_id).replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
-    if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ head: state.head, hash: state.hash }));
+    if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ head: state.head, hash: state.hash, at: Date.now() }));
     const monthAgo = Date.now() - 30 * 24 * 3600 * 1000;
     for (const name of fs.readdirSync(dir)) {
       if (name.startsWith('session-') && fs.statSync(path.join(dir, name)).mtimeMs < monthAgo) fs.rmSync(path.join(dir, name));

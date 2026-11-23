@@ -127,9 +127,16 @@ export function repoState(cwd) {
 }
 
 // Files that differ between the commit `since` and the working tree, untracked included.
-export function changedSince(state, since, cwd) {
-  const tracked = since && since !== 'none' ? (gitOut(['diff', '--name-only', since], cwd) || '').split('\n').filter(Boolean) : [];
-  return [...new Set([...tracked, ...state.untracked])];
+// What the session itself changed: uncommitted work and the commits made after `from`
+// (ms). Commits that arrived with a branch update - a fast-forward, a merge of the fresh
+// default branch - are older than the session and are not its work. Without `from`
+// everything between `since` and the working tree counts.
+export function changedSince(state, since, cwd, from) {
+  if (!since || since === 'none') return [...state.untracked];
+  if (!Number.isFinite(from)) return [...new Set([...gitList(['diff', '--name-only', '-z', since], cwd), ...state.untracked])];
+  const uncommitted = gitList(['diff', '--name-only', '-z', 'HEAD'], cwd);
+  const own = gitList(['log', '--no-merges', '--name-only', '--format=', '-z', `--since=@${Math.floor(from / 1000)}`, `${since}..HEAD`], cwd);
+  return [...new Set([...uncommitted, ...own, ...state.untracked])];
 }
 
 export function onlyDocs(files) {
