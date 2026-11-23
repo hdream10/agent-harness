@@ -587,6 +587,17 @@ describe('journal: task notes', () => {
     assert.match(flow, /Одним ходом запусти разведку \(`harness:scout`\) и отправь пересказ/);
   });
 
+  test('the flow says who brings branches up to date and what is never discarded', () => {
+    const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
+    assert.match(flow, /### Свежесть веток/);
+    assert.match(flow, /git merge --ff-only/);
+    assert.match(flow, /`git reset --hard`, `git clean`, `git restore` и `git checkout -- <файл>` допустимы только для правок, которые сделаны в этой задаче/);
+    assert.match(flow, /не удаляются и не переименовываются/);
+    // the numbered start steps stay in order after the insertion
+    const start = flow.slice(flow.indexOf('## 1. Старт'), flow.indexOf('### Свежесть веток'));
+    assert.deepEqual(start.match(/^\d+\./gm), ['1.', '2.', '3.', '4.', '5.', '6.']);
+  });
+
   test('the flow tells the orchestrator to write the note and gives the template', () => {
     const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
     assert.match(flow, /templates\/retro\.md/);
