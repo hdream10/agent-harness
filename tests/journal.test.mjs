@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, newDir, newRepo } from './helpers.mjs';
-import { MARKER, claudeRecord, codexRecord, collect, render, rollup } from '../plugin/scripts/journal.mjs';
+import { MARKER, checkNote, claudeRecord, codexRecord, collect, readNotes, render, renderNotes, rollup, writeNote } from '../plugin/scripts/journal.mjs';
 import { install, uninstall, userTarget } from '../adapters/codex/build.mjs';
 
 after(cleanup);
@@ -65,11 +65,43 @@ describe('journal: a Claude Code session', () => {
     assert.equal(record.prompts, 2);
   });
 
+  test('a session where harness roles ran is marked as a flow session', async () => {
+    const projects = newDir('claude');
+    const file = claudeSession(projects);
+    assert.equal((await claudeRecord(file)).flow, true);
+    fs.writeFileSync(path.join(projects, '-work-shop', SID, 'subagents', 'agent-a1.meta.json'), JSON.stringify({ agentType: 'general-purpose' }));
+    const plain = await claudeRecord(file);
+    assert.equal(plain.flow, false);
+    assert.equal(plain.harness, true);
+  });
+
+  test('every sub-agent run is a step of the process log', async () => {
+    const record = await claudeRecord(claudeSession(newDir('claude')));
+    assert.deepEqual(record.steps, [{ role: 'developer', started: at(12), ms: 6_000, turns: 1, tokens: { input: 7, cache_write: 0, cache_read: 500, output: 40 } }]);
+  });
+
   test('waiting for the next prompt is not agent time', async () => {
     const record = await claudeRecord(claudeSession(newDir('claude')));
     assert.equal(record.started, at(0));
     assert.equal(record.ended, at(3640));
     assert.equal(record.active_ms, 40_000);
+  });
+
+  test('a message the tool wrote itself is not a prompt of the person', async () => {
+    const file = path.join(newDir('claude'), '-work-shop', `${SID}.jsonl`);
+    writeLines(file, [
+      prompt(0, 'сделай фичу', 'p1'),
+      reply(10, 'm1', usage(1, 0, 0, 1)),
+      // a background sub-agent finished five minutes later: the agent was working all this time
+      prompt(310, '<task-notification> ... </task-notification>', 'p2', { origin: { kind: 'task-notification' }, promptSource: 'system' }),
+      reply(320, 'm2', usage(1, 0, 0, 1)),
+      // a hook answered after the agent stopped
+      prompt(321, 'Stop hook feedback: ...', 'p2', { isMeta: true }),
+      reply(330, 'm3', usage(1, 0, 0, 1)),
+    ]);
+    const record = await claudeRecord(file);
+    assert.equal(record.prompts, 1);
+    assert.equal(record.active_ms, 330_000);
   });
 
   test('a silent gap longer than a quarter of an hour is not agent time either', async () => {
@@ -230,6 +262,15 @@ describe('journal: collecting', () => {
     assert.equal((await collect({ env: box.env })).updated, 0);
   });
 
+  test('records written by an older version of the journal are read again', async () => {
+    const box = machine();
+    claudeSession(path.join(box.home, '.claude', 'projects'));
+    assert.equal((await collect({ env: box.env })).updated, 1);
+    fs.writeFileSync(path.join(box.env.HARNESS_HOME, 'journal', 'version'), '0');
+    assert.equal((await collect({ env: box.env })).updated, 1);
+    assert.equal((await collect({ env: box.env })).updated, 0);
+  });
+
   test('a broken record of one session does not stop the others', async () => {
     const box = machine();
     claudeSession(path.join(box.home, '.claude', 'projects'));
@@ -250,6 +291,10 @@ describe('journal: summary', () => {
     assert.deepEqual(session.agents, { reviewer: { runs: 1, tokens: { input: 100, cache_write: 0, cache_read: 400, output: 30 } } });
     assert.deepEqual(session.limit, { start: 77, end: 79, window_min: 10080 });
     assert.equal(session.active_ms, 65_000);
+    assert.deepEqual(session.steps, [{ role: 'reviewer', started: at(30), ms: 20_000, turns: 1, tokens: { input: 100, cache_write: 0, cache_read: 400, output: 30 } }]);
+    assert.deepEqual(session.threads, ['root-1', 'child-1']);
+    assert.equal(session.flow, true);
+    assert.equal(rollup([await codexRecord(codexRoot(home), home)])[0].flow, false);
   });
 
   test('a sub-agent thread whose parent is not in the journal still counts', async () => {
@@ -267,11 +312,54 @@ describe('journal: summary', () => {
       await codexRecord(codexChild(home), home),
     ];
     const text = render(rollup(records), { since: Date.UTC(2026, 10, 1) });
-    for (const piece of ['claude', 'codex', 'shop', 'developer', 'reviewer', '77% → 79%', 'сессий: 2']) {
+    for (const piece of ['claude', 'codex', 'shop', 'developer', 'reviewer', '77% → 79%', 'сессий: 2', 'флоу']) {
       assert.ok(text.includes(piece), `no "${piece}" in:\n${text}`);
     }
     assert.ok(!text.includes('добавь промокоды'), 'a prompt leaked into the report');
     assert.equal(render(rollup(records), { since: Date.UTC(2027, 0, 1) }).includes('shop'), false);
+  });
+});
+
+// A session of the same tool that has nothing of the harness: no rules, no roles.
+function plainSession(projects) {
+  const file = claudeSession(projects, { withHook: false });
+  fs.writeFileSync(path.join(projects, '-work-shop', SID, 'subagents', 'agent-a1.meta.json'), JSON.stringify({ agentType: 'general-purpose' }));
+  return file;
+}
+
+describe('journal: only the harness is counted', () => {
+  const records = async () => {
+    const home = newDir('codex');
+    return [
+      await claudeRecord(plainSession(newDir('claude'))),
+      await codexRecord(codexRoot(home), home),
+      await codexRecord(codexChild(home), home),
+    ];
+  };
+
+  test('sessions without the harness are kept apart and left out of the report', async () => {
+    const text = render(rollup(await records()), { since: 0 });
+    assert.ok(text.includes('сессий: 1'), text);
+    assert.ok(text.includes('codex'));
+    assert.equal(/^\d\d-\d\d \d\d:\d\d\s+claude/m.test(text), false, text);
+    assert.match(text, /Без обвязки: 1/);
+  });
+
+  test('they are shown for comparison on request', async () => {
+    const text = render(rollup(await records()), { since: 0, all: true });
+    assert.ok(text.includes('сессий: 2 (с обвязкой: 1)'), text);
+    assert.match(text, /^\d\d-\d\d \d\d:\d\d\s+claude\s+нет/m);
+    assert.match(text, /^\d\d-\d\d \d\d:\d\d\s+codex\s+флоу/m);
+  });
+
+  test('the command line follows the same rule', () => {
+    const box = machine();
+    plainSession(path.join(box.home, '.claude', 'projects'));
+    const run = (...args) => spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), '--since', '2026-11-01', ...args], { env: { ...baseEnv, ...box.env }, encoding: 'utf8' }).stdout;
+    assert.match(run(), /Без обвязки: 1/);
+    assert.equal(run('--json').trim(), '');
+    assert.equal(JSON.parse(run('--json', '--all').trim()).harness, false);
+    assert.match(run('--all'), /shop/);
   });
 });
 
@@ -317,5 +405,173 @@ describe('journal: wiring', () => {
     assert.match(res.stdout, /developer/);
     const json = spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), '--since', '2026-11-01', '--json'], { env: { ...baseEnv, ...box.env }, encoding: 'utf8' });
     assert.equal(JSON.parse(json.stdout.trim().split('\n')[0]).session, SID);
+  });
+});
+
+// --- task notes --------------------------------------------------------------------------
+// What the numbers cannot tell: the orchestrator writes down what the task was, where it
+// was hard and what in the harness itself got in the way.
+
+const note = () => ({
+  task: 'Промокоды в корзине: скидка по коду, один код на заказ.',
+  type: 'feature',
+  outcome: 'done',
+  modes: ['simple'],
+  scope: { repos: 1, packages: ['cart', 'api'], files: 7, shape: 'Новый модуль в cart и одно поле в ответе API.' },
+  review: { rounds: 2, blocker: 1, important: 3, minor: 4, dismissed: 2 },
+  questions: 1,
+  hard: ['Тест на истёкший код зависел от системных часов.'],
+  dead_ends: ['Мок таймеров сделал тест нечестным, вернули настоящие часы.'],
+  harness: { helped: ['Пересказ поймал вторую трактовку: код на заказ или на товар.'], hindered: ['Второй круг ревью перечитал весь дифф, а не только правки.'] },
+});
+
+describe('journal: task notes', () => {
+  test('a complete note passes, a thin one is sent back with what is missing', () => {
+    assert.deepEqual(checkNote(note()), []);
+    assert.deepEqual(checkNote({ ...note(), hard: [], dead_ends: [], harness: { helped: [], hindered: [] } }), []);
+    const problems = checkNote({ task: '', type: 'epic', scope: { repos: 1 }, review: { rounds: 'много' } });
+    for (const field of ['task', 'type', 'outcome', 'modes', 'scope', 'review', 'questions', 'hard', 'dead_ends', 'harness']) {
+      assert.ok(problems.some((line) => line.startsWith(`${field}:`)), `nothing said about ${field}`);
+    }
+    assert.ok(checkNote('text').length);
+  });
+
+  test('a note is tied to the session of the tool that wrote it', () => {
+    const box = machine();
+    const claude = writeNote(note(), { env: { ...box.env, CLAUDE_CODE_SESSION_ID: SID }, cwd: '/work/shop' });
+    assert.equal(path.dirname(claude), path.join(box.env.HARNESS_HOME, 'journal', 'notes'));
+    // Codex started from inside another agent's shell still writes as Codex
+    writeNote(note(), { env: { ...box.env, CLAUDE_CODE_SESSION_ID: SID, CODEX_THREAD_ID: 'root-1' }, cwd: '/work/shop' });
+    const notes = readNotes(box.env).sort((a, b) => a.tool.localeCompare(b.tool));
+    assert.deepEqual(notes.map((entry) => [entry.tool, entry.session, entry.repo]), [['claude', SID, 'shop'], ['codex', 'root-1', 'shop']]);
+    assert.equal(notes[0].task, note().task);
+    assert.deepEqual(notes[0].review, note().review);
+  });
+
+  test('fields the journal does not know are not stored', () => {
+    const box = machine();
+    writeNote({ ...note(), diff: 'const secret = 1;', scope: { ...note().scope, code: 'x' } }, { env: box.env, cwd: '/work/shop' });
+    const [stored] = readNotes(box.env);
+    assert.equal(stored.diff, undefined);
+    assert.equal(stored.scope.code, undefined);
+    assert.equal(stored.tool, 'other');
+  });
+
+  test('when the journal folder is closed for writing, the note waits in a temp folder and is picked up later', async () => {
+    const box = machine();
+    const closed = path.join(box.home, 'closed');
+    fs.mkdirSync(closed);
+    fs.chmodSync(closed, 0o555);
+    const tmpRoots = [newDir('tmp')];
+    const sandboxed = { ...box.env, HARNESS_HOME: path.join(closed, '.harness'), CODEX_THREAD_ID: 'root-1' };
+    const file = writeNote(note(), { env: sandboxed, cwd: '/work/shop', tmpRoots });
+    fs.chmodSync(closed, 0o755);
+    assert.ok(file.startsWith(tmpRoots[0]), file);
+    assert.deepEqual(readNotes(box.env), []);
+
+    await collect({ env: box.env, tmpRoots });
+    assert.deepEqual(readNotes(box.env).map((entry) => entry.session), ['root-1']);
+    assert.equal(fs.existsSync(file), false);
+  });
+
+  test('a damaged note does not break the review of the others', () => {
+    const box = machine();
+    writeNote(note(), { env: { ...box.env, CLAUDE_CODE_SESSION_ID: SID }, cwd: '/work/shop' });
+    const dir = path.join(box.env.HARNESS_HOME, 'journal', 'notes');
+    fs.writeFileSync(path.join(dir, 'broken.json'), '{"task": "обрезано');
+    fs.writeFileSync(path.join(dir, 'thin.json'), JSON.stringify({ at: at(0), task: 'без остальных полей' }));
+    assert.deepEqual(readNotes(box.env).map((entry) => entry.session), [SID]);
+    assert.match(renderNotes([], readNotes(box.env), { since: 0 }), /Разборы задач: 1/);
+  });
+
+  test('a temp folder that is not our own is neither written to nor read', async () => {
+    const box = machine();
+    const tmp = newDir('tmp');
+    const real = newDir('elsewhere');
+    const user = typeof process.getuid === 'function' ? process.getuid() : 'user';
+    // somebody put a link where our folder would be
+    fs.symlinkSync(real, path.join(tmp, `harness-${user}`));
+    fs.mkdirSync(path.join(real, 'notes'));
+    fs.writeFileSync(path.join(real, 'notes', 'planted.json'), JSON.stringify({ ...note(), at: at(0), tool: 'claude', session: 'x', repo: 'r', branch: '' }));
+    const closed = path.join(box.home, 'closed');
+    fs.mkdirSync(closed);
+    fs.chmodSync(closed, 0o555);
+    const written = writeNote(note(), { env: { ...box.env, HARNESS_HOME: path.join(closed, '.harness') }, cwd: '/work/shop', tmpRoots: [tmp] });
+    fs.chmodSync(closed, 0o755);
+    assert.equal(written, null);
+    await collect({ env: box.env, tmpRoots: [tmp] });
+    assert.deepEqual(readNotes(box.env), []);
+    assert.deepEqual(fs.readdirSync(path.join(real, 'notes')), ['planted.json']);
+  });
+
+  test('with the journal switched off no note is stored', () => {
+    const box = machine();
+    const result = spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), 'note'], {
+      input: JSON.stringify(note()),
+      env: { ...baseEnv, ...box.env, HARNESS_JOURNAL: 'off', CLAUDE_CODE_SESSION_ID: SID },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /выключен/);
+    assert.deepEqual(readNotes(box.env), []);
+  });
+
+  test('the command takes a note on stdin and refuses a thin one', () => {
+    const box = machine();
+    const run = (input) =>
+      spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), 'note'], { input, cwd: newRepo(), env: { ...baseEnv, ...box.env, HARNESS_JOURNAL: '', CLAUDE_CODE_SESSION_ID: SID }, encoding: 'utf8' });
+    const thin = run(JSON.stringify({ task: 'x' }));
+    assert.equal(thin.status, 2);
+    assert.match(thin.stderr, /^review:/m);
+    assert.equal(run('не json').status, 2);
+    assert.deepEqual(readNotes(box.env), []);
+
+    const ok = run(JSON.stringify(note()));
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(readNotes(box.env).length, 1);
+    assert.equal(readNotes(box.env)[0].branch, 'main');
+  });
+
+  test('the review of notes shows the task, the trouble, the harness feedback and the cost of that session', async () => {
+    const box = machine();
+    const home = newDir('codex');
+    const records = [await claudeRecord(claudeSession(newDir('claude'))), await codexRecord(codexRoot(home), home), await codexRecord(codexChild(home), home)];
+    writeNote(note(), { env: { ...box.env, CLAUDE_CODE_SESSION_ID: SID }, cwd: '/work/shop' });
+    writeNote({ ...note(), task: 'Гонка при отмене заказа.', type: 'bug', outcome: 'blocked' }, { env: { ...box.env, CODEX_THREAD_ID: 'child-1' }, cwd: '/work/shop' });
+    writeNote({ ...note(), task: 'Задача из сессии, которой в журнале нет.' }, { env: { ...box.env, CLAUDE_CODE_SESSION_ID: 'gone' }, cwd: '/work/other' });
+    const text = renderNotes(rollup(records), readNotes(box.env), { since: 0 });
+    for (const piece of [
+      'Промокоды в корзине',
+      'фича',
+      'готово',
+      'пакеты: cart, api',
+      'кругов 2',
+      'блокеров 1',
+      'Тест на истёкший код',
+      'Мок таймеров',
+      'Пересказ поймал',
+      'Второй круг ревью',
+      'developer',
+      'Гонка при отмене заказа',
+      'блокер',
+      'reviewer',
+      '77% → 79%',
+      'Задача из сессии, которой в журнале нет',
+      'записи сессии в журнале нет',
+    ]) {
+      assert.ok(text.includes(piece), `no "${piece}" in:\n${text}`);
+    }
+    assert.equal(renderNotes(rollup(records), readNotes(box.env), { since: 0, repo: 'other' }).includes('Промокоды'), false);
+    assert.match(renderNotes([], [], { since: 0 }), /разборов нет/);
+  });
+
+  test('the flow tells the orchestrator to write the note and gives the template', () => {
+    const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
+    assert.match(flow, /templates\/retro\.md/);
+    const template = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'templates', 'retro.md'), 'utf8');
+    assert.match(template, /scripts\/journal\.mjs" note/);
+    const sample = /<<'JSON'\n([\s\S]*?)\nJSON/.exec(template)[1];
+    const filled = JSON.parse(sample);
+    assert.deepEqual(Object.keys(filled).sort(), Object.keys(note()).sort());
   });
 });

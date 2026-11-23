@@ -1,14 +1,20 @@
 #!/usr/bin/env node
-// harness journal: what agent sessions cost. One compact record per session is built
-// from the records Claude Code and Codex keep on disk and stays on this machine, in
-// ~/.harness/journal. Numbers and places only: no prompts, no code, nothing is sent
-// anywhere. Node >= 18, no dependencies.
+// harness journal: what agent sessions cost and how the tasks went. It stays on this
+// machine, in ~/.harness/journal, and nothing is sent anywhere. Two kinds of entries:
+//   sessions/  one compact record per session, built from the records Claude Code and
+//              Codex keep on disk: numbers and places only, no prompts, no code;
+//   notes/     task notes the orchestrator writes at the end of the flow: what was
+//              asked, where it was hard, what in the harness helped or got in the way.
+// Node >= 18, no dependencies.
 //
 //   node journal.mjs                 refresh, then print the last 7 days
+//   node journal.mjs --notes         the task notes of the period with the cost of each
 //   node journal.mjs --days 30       another period (or --since 2026-11-01)
 //   node journal.mjs --repo shop     one repository
-//   node journal.mjs --json          the same sessions, one JSON object per line
+//   node journal.mjs --all           also the sessions that ran without the harness
+//   node journal.mjs --json          the same sessions with their notes, one JSON object per line
 //   node journal.mjs collect         refresh only (the session start hook runs this)
+//   node journal.mjs note < x.json   store a task note (see skills/flow/templates/retro.md)
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -21,6 +27,8 @@ import { harnessHome } from './install.mjs';
 // A phrase of the always-on rules. Found at the very start of a session, it means the
 // harness was on in that session.
 export const MARKER = 'обвязкой harness';
+// Shape of a session record. A change here makes the next collection read the sessions again.
+const VERSION = 4;
 const DAY = 24 * 3600 * 1000;
 const WINDOW_DAYS = 30;
 // A longer silence between two records is a wait for a person, not work of the agent.
@@ -32,7 +40,9 @@ const add = (sum, part) => {
   return sum;
 };
 const roleName = (raw) => String(raw || 'subagent').replace(/^harness[:-]/, '');
+const isHarnessRole = (raw) => /^harness[:-]/.test(String(raw || ''));
 const iso = (time) => (Number.isFinite(time) ? new Date(time).toISOString() : null);
+const TMP_ROOTS = process.platform === 'win32' ? [os.tmpdir()] : [...new Set(['/tmp', os.tmpdir()])];
 const tilde = (file) => (file && file.startsWith(os.homedir()) ? `~${file.slice(os.homedir().length)}` : file);
 
 function list(dir) {
@@ -87,7 +97,7 @@ function repoName(cwd) {
 // <id>/subagents/, each with a .meta.json that names the agent type.
 
 async function scanClaude(file, { subagent = false } = {}) {
-  const seen = { replies: new Map(), marks: [], prompts: new Set(), harness: false, cwd: '', branch: '', model: '' };
+  const seen = { replies: new Map(), marks: [], prompts: new Set(), turns: 0, harness: false, cwd: '', branch: '', model: '' };
   await eachEntry(file, (entry) => {
     if (!seen.cwd && entry.cwd) seen.cwd = entry.cwd;
     if (entry.gitBranch) seen.branch = entry.gitBranch;
@@ -97,10 +107,16 @@ async function scanClaude(file, { subagent = false } = {}) {
 
     const content = entry.message?.content;
     const isToolResult = Array.isArray(content) && content.some((block) => block?.type === 'tool_result');
-    const isPrompt = entry.type === 'user' && !subagent && !entry.isSidechain && !isToolResult;
-    if (isPrompt && !entry.isMeta) seen.prompts.add(entry.promptId || entry.uuid);
+    // Notifications about finished background agents and hook feedback are written as user
+    // messages too, but nobody was waited for: only a person's own message is a prompt.
+    const fromTool = entry.isMeta || entry.promptSource === 'system' || entry.origin?.kind === 'task-notification';
+    const isPrompt = entry.type === 'user' && !subagent && !entry.isSidechain && !isToolResult && !fromTool;
+    if (isPrompt) seen.prompts.add(entry.promptId || entry.uuid);
+    // In a sub-agent file every message that is not a tool result is a new instruction to it.
+    const isTurn = entry.type === 'user' && !isToolResult;
+    if (isTurn) seen.turns += 1;
     const time = Date.parse(entry.timestamp);
-    if (Number.isFinite(time)) seen.marks.push({ time, prompt: isPrompt });
+    if (Number.isFinite(time)) seen.marks.push({ time, prompt: isPrompt, turn: isTurn });
 
     const usage = entry.message?.usage;
     if (entry.type !== 'assistant' || !usage || entry.message.model === '<synthetic>') return;
@@ -118,33 +134,44 @@ async function scanClaude(file, { subagent = false } = {}) {
 
 const spent = (replies) => [...replies.values()].reduce(add, zero());
 
+// Time between records, without the waits that start at `pause` marks and without long silences.
+function activeMs(marks, pause) {
+  let active = 0;
+  for (let i = 1; i < marks.length; i += 1) {
+    const gap = marks[i].time - marks[i - 1].time;
+    if (!marks[i][pause] && gap <= MAX_GAP_MS) active += gap;
+  }
+  return active;
+}
+
 export async function claudeRecord(file) {
   const main = await scanClaude(file);
   if (!main.replies.size) return null;
   const tokens = spent(main.replies);
   const marks = [...main.marks];
   const agents = {};
+  const steps = [];
+  let flow = false;
   const subDir = path.join(file.replace(/\.jsonl$/, ''), 'subagents');
   for (const name of list(subDir).filter((entry) => entry.endsWith('.jsonl'))) {
     const sub = await scanClaude(path.join(subDir, name), { subagent: true });
-    const role = roleName(readJson(path.join(subDir, name.replace(/\.jsonl$/, '.meta.json')))?.agentType);
+    const type = readJson(path.join(subDir, name.replace(/\.jsonl$/, '.meta.json')))?.agentType;
+    const role = roleName(type);
+    if (isHarnessRole(type)) flow = true;
     const part = spent(sub.replies);
     agents[role] ||= { runs: 0, tokens: zero() };
     agents[role].runs += 1;
     add(agents[role].tokens, part);
     add(tokens, part);
-    marks.push(...sub.marks);
+    steps.push({ role, started: iso(sub.marks[0]?.time), ms: activeMs(sub.marks, 'turn'), turns: sub.turns, tokens: part });
+    // inside the session a sub-agent's records are plain activity
+    marks.push(...sub.marks.map((mark) => ({ time: mark.time, prompt: false })));
   }
 
   marks.sort((a, b) => a.time - b.time);
-  let active = 0;
-  for (let i = 1; i < marks.length; i += 1) {
-    const gap = marks[i].time - marks[i - 1].time;
-    // The pause before a new prompt is the person's time.
-    if (!marks[i].prompt && gap <= MAX_GAP_MS) active += gap;
-  }
+  steps.sort((a, b) => String(a.started).localeCompare(String(b.started)));
   return {
-    v: 1,
+    v: VERSION,
     tool: 'claude',
     session: path.basename(file, '.jsonl'),
     cwd: main.cwd,
@@ -153,11 +180,15 @@ export async function claudeRecord(file) {
     model: main.model,
     started: iso(marks[0]?.time),
     ended: iso(marks[marks.length - 1]?.time),
-    active_ms: active,
+    // the pause before a new prompt is the person's time
+    active_ms: activeMs(marks, 'prompt'),
     prompts: main.prompts.size,
+    // harness: its rules were in the session; flow: its roles were started
     harness: main.harness,
+    flow,
     tokens,
     agents,
+    steps,
   };
 }
 
@@ -206,11 +237,12 @@ export async function codexRecord(file, home = '') {
   const role = meta.agent_role || spawned.agent_role;
   const cached = usage.cached_input_tokens || 0;
   return {
-    v: 1,
+    v: VERSION,
     tool: 'codex',
     session: meta.id,
     parent: meta.parent_thread_id || spawned.parent_thread_id || null,
     role: role ? roleName(role) : null,
+    harness_role: isHarnessRole(role),
     home: tilde(home),
     cwd: meta.cwd || '',
     repo: repoName(meta.cwd),
@@ -272,8 +304,16 @@ function* codexThreads(env) {
 
 // Reads the sessions that changed since their record was written. Old sessions are left
 // alone: their records stay in the journal after the tools delete the originals.
-export async function collect({ env = process.env, days = WINDOW_DAYS } = {}) {
+export async function collect({ env = process.env, days = WINDOW_DAYS, tmpRoots = TMP_ROOTS } = {}) {
+  gatherNotes(env, tmpRoots);
   const out = path.join(journalDir(env), 'sessions');
+  const versionFile = path.join(journalDir(env), 'version');
+  let reread = true;
+  try {
+    reread = fs.readFileSync(versionFile, 'utf8').trim() !== String(VERSION);
+  } catch {
+    // the first collection
+  }
   const cutoff = Date.now() - days * DAY;
   let seen = 0;
   let updated = 0;
@@ -283,7 +323,7 @@ export async function collect({ env = process.env, days = WINDOW_DAYS } = {}) {
       if (newest < cutoff) continue;
       seen += 1;
       const target = path.join(out, `${item.key}.json`);
-      if (mtime(target) >= newest) continue;
+      if (!reread && mtime(target) >= newest) continue;
       const record = await item.read();
       if (!record) continue;
       fs.mkdirSync(out, { recursive: true });
@@ -293,6 +333,14 @@ export async function collect({ env = process.env, days = WINDOW_DAYS } = {}) {
       updated += 1;
     } catch {
       // one unreadable session must not stop the rest
+    }
+  }
+  if (reread) {
+    try {
+      fs.mkdirSync(journalDir(env), { recursive: true });
+      fs.writeFileSync(versionFile, String(VERSION));
+    } catch {
+      // read-only journal folder: the sessions are read again next time
     }
   }
   return { seen, updated };
@@ -306,6 +354,119 @@ export function readRecords(env = process.env) {
     .filter(Boolean);
 }
 
+// --- task notes ------------------------------------------------------------------------
+
+const NOTE_TYPES = { bug: 'баг', feature: 'фича', change: 'доработка', refactor: 'рефакторинг', tests: 'тесты', other: 'другое' };
+const NOTE_OUTCOMES = { done: 'готово', partial: 'частично', blocked: 'блокер' };
+const REVIEW_KEYS = ['rounds', 'blocker', 'important', 'minor', 'dismissed'];
+const isText = (value) => typeof value === 'string' && value.trim() !== '';
+const isTexts = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
+
+// What is missing in a note, in words the orchestrator can act on.
+export function checkNote(note) {
+  if (!note || typeof note !== 'object' || Array.isArray(note)) return ['разбор: нужен один объект JSON'];
+  const problems = [];
+  if (!isText(note.task)) problems.push('task: что просили, одним-двумя предложениями');
+  if (!Object.hasOwn(NOTE_TYPES, note.type)) problems.push(`type: одно из ${Object.keys(NOTE_TYPES).join(', ')}`);
+  if (!Object.hasOwn(NOTE_OUTCOMES, note.outcome)) problems.push(`outcome: одно из ${Object.keys(NOTE_OUTCOMES).join(', ')}`);
+  if (!isTexts(note.modes) || !note.modes.length) problems.push('modes: список режимов, для простого — ["simple"]');
+  const scope = note.scope || {};
+  if (!Number.isInteger(scope.repos) || !isTexts(scope.packages) || !Number.isInteger(scope.files) || !isText(scope.shape)) {
+    problems.push('scope: { "repos": число, "packages": [имена], "files": число, "shape": "как устроено изменение" }');
+  }
+  const review = note.review || {};
+  if (!REVIEW_KEYS.every((key) => Number.isInteger(review[key]))) problems.push(`review: { ${REVIEW_KEYS.join(', ')} } — целые числа, нули допустимы`);
+  if (!Number.isInteger(note.questions)) problems.push('questions: сколько вопросов задано пользователю, число');
+  for (const key of ['hard', 'dead_ends']) {
+    if (!isTexts(note[key])) problems.push(`${key}: список строк, пустой допустим`);
+  }
+  const harness = note.harness || {};
+  if (!isTexts(harness.helped) || !isTexts(harness.hindered)) problems.push('harness: { "helped": [...], "hindered": [...] } — списки строк, пустые допустимы');
+  return problems;
+}
+
+// The journal folder first; a temp folder when a sandbox closes the home folder for
+// writing. The next collection moves such notes into the journal.
+function noteDirs(env, tmpRoots) {
+  const user = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return [path.join(journalDir(env), 'notes'), ...tmpRoots.map((root) => path.join(root, `harness-${user}`, 'notes'))];
+}
+
+// A temp folder is shared with other users of the machine: only a real folder of our own counts.
+function ownFolder(dir) {
+  try {
+    const stat = fs.lstatSync(dir);
+    return stat.isDirectory() && (typeof process.getuid !== 'function' || stat.uid === process.getuid());
+  } catch {
+    return false;
+  }
+}
+const ownTemp = (dir) => ownFolder(dir) && ownFolder(path.dirname(dir));
+
+export function writeNote(note, { env = process.env, cwd = process.cwd(), tmpRoots = TMP_ROOTS } = {}) {
+  // Codex first: started from another agent's shell it inherits that agent's variables.
+  const tool = env.CODEX_THREAD_ID ? 'codex' : env.CLAUDE_CODE_SESSION_ID ? 'claude' : 'other';
+  const session = env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || null;
+  const branch = fs.existsSync(cwd) ? spawnSync('git', ['-C', cwd, 'branch', '--show-current'], { encoding: 'utf8' }).stdout?.trim() || '' : '';
+  const record = {
+    v: 1,
+    at: new Date().toISOString(),
+    tool,
+    session,
+    cwd,
+    repo: repoName(cwd),
+    branch,
+    task: note.task.trim(),
+    type: note.type,
+    outcome: note.outcome,
+    modes: note.modes,
+    scope: { repos: note.scope.repos, packages: note.scope.packages, files: note.scope.files, shape: note.scope.shape.trim() },
+    review: Object.fromEntries(REVIEW_KEYS.map((key) => [key, note.review[key]])),
+    questions: note.questions,
+    hard: note.hard,
+    dead_ends: note.dead_ends,
+    harness: { helped: note.harness.helped, hindered: note.harness.hindered },
+  };
+  const name = `${tool}-${String(session || 'none').replace(/[^A-Za-z0-9_-]/g, '_')}-${Date.now()}.json`;
+  const [home, ...waiting] = noteDirs(env, tmpRoots);
+  for (const dir of [home, ...waiting]) {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (dir !== home && !ownTemp(dir)) continue;
+      fs.writeFileSync(path.join(dir, name), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+      return path.join(dir, name);
+    } catch {
+      // closed for writing here: try the next one
+    }
+  }
+  return null;
+}
+
+function gatherNotes(env, tmpRoots) {
+  const [home, ...waiting] = noteDirs(env, tmpRoots);
+  for (const dir of waiting.filter(ownTemp)) {
+    for (const name of list(dir).filter((entry) => entry.endsWith('.json'))) {
+      try {
+        if (!fs.lstatSync(path.join(dir, name)).isFile()) continue;
+        fs.mkdirSync(home, { recursive: true });
+        fs.copyFileSync(path.join(dir, name), path.join(home, name));
+        fs.rmSync(path.join(dir, name));
+      } catch {
+        // stays where it is until the journal folder is writable
+      }
+    }
+  }
+}
+
+export function readNotes(env = process.env) {
+  const dir = path.join(journalDir(env), 'notes');
+  return list(dir)
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => readJson(path.join(dir, name)))
+    // a damaged note must not break the review of the others
+    .filter((note) => note && Number.isFinite(Date.parse(note.at)) && checkNote(note).length === 0);
+}
+
 // --- summary ---------------------------------------------------------------------------
 
 // One entry per session a person started: Codex sub-agent threads are folded into it.
@@ -317,7 +478,9 @@ export function rollup(records) {
     if (!sessions.has(key)) {
       const agents = {};
       for (const [role, part] of Object.entries(record.agents || {})) agents[role] = { runs: part.runs, tokens: { ...part.tokens } };
-      sessions.set(key, { ...record, tokens: { ...record.tokens }, agents, limit: record.limit ? { ...record.limit } : null });
+      const steps = (record.steps || []).map((step) => ({ ...step }));
+      const flow = Boolean(record.flow || record.harness_role);
+      sessions.set(key, { ...record, flow, tokens: { ...record.tokens }, agents, steps, threads: [record.session], limit: record.limit ? { ...record.limit } : null });
     }
     return sessions.get(key);
   };
@@ -344,13 +507,18 @@ export function rollup(records) {
     session.agents[role].runs += 1;
     add(session.agents[role].tokens, record.tokens);
     add(session.tokens, record.tokens);
+    session.steps.push({ role, started: record.started, ms: record.active_ms || 0, turns: record.prompts || 0, tokens: { ...record.tokens } });
+    session.threads.push(record.session);
+    if (record.harness_role) session.flow = true;
     if (record.limit) {
       session.limit = session.limit
         ? { ...session.limit, start: Math.min(session.limit.start, record.limit.start), end: Math.max(session.limit.end, record.limit.end) }
         : { ...record.limit };
     }
   }
-  return [...sessions.values()].sort((a, b) => String(a.started).localeCompare(String(b.started)));
+  const byStart = (a, b) => String(a.started).localeCompare(String(b.started));
+  for (const session of sessions.values()) session.steps.sort(byStart);
+  return [...sessions.values()].sort(byStart);
 }
 
 const count = (value) => {
@@ -376,6 +544,9 @@ const fresh = (tokens) => tokens.input + tokens.cache_write;
 const whole = (tokens) => tokens.input + tokens.cache_write + tokens.cache_read + tokens.output;
 const percent = (limit) => (limit ? `${limit.start}% → ${limit.end}%` : '');
 const toolName = (session) => (session.tool === 'codex' && session.home ? `codex ${session.home}` : session.tool);
+// How much of the harness a session used: its roles, only its rules, or nothing.
+const harnessUse = (session) => (session.flow ? 'флоу' : session.harness ? 'да' : 'нет');
+const usesHarness = (session) => Boolean(session.harness || session.flow);
 
 function table(head, rows) {
   const widths = head.map((title, column) => Math.max(title.length, ...rows.map((row) => String(row[column]).length)));
@@ -383,17 +554,24 @@ function table(head, rows) {
   return [line(head), line(widths.map((width) => '-'.repeat(width))), ...rows.map(line)];
 }
 
-export function render(sessions, { since = 0, repo = '' } = {}) {
-  const picked = sessions.filter((session) => Date.parse(session.started) >= since && (!repo || session.repo === repo));
-  if (!picked.length) return 'Журнал harness: за этот период сессий нет.\n';
+// Sessions without the harness are somebody else's work for this journal: they are kept,
+// marked, and shown only on request, for comparison.
+export function render(sessions, { since = 0, repo = '', all = false } = {}) {
+  const inPeriod = sessions.filter((session) => Date.parse(session.started) >= since && (!repo || session.repo === repo));
+  const withHarness = inPeriod.filter(usesHarness).length;
+  const hidden = all ? 0 : inPeriod.length - withHarness;
+  const picked = all ? inPeriod : inPeriod.filter(usesHarness);
+  const aside = hidden ? `Без обвязки: ${hidden} — не показаны; ключ --all добавит их для сравнения.\n` : '';
+  if (!picked.length) return `Журнал harness: за этот период сессий с обвязкой нет.\n${aside}`;
   const out = [];
-  const withHarness = picked.filter((session) => session.harness).length;
-  out.push(`Журнал harness: ${day(Date.parse(picked[0].started))} — ${day(Date.parse(picked[picked.length - 1].started))}, сессий: ${picked.length} (с обвязкой: ${withHarness})`);
+  out.push(`Журнал harness: ${day(Date.parse(picked[0].started))} — ${day(Date.parse(picked[picked.length - 1].started))}, сессий: ${picked.length}${all ? ` (с обвязкой: ${withHarness})` : ''}`);
+  if (aside) out.push(aside.trim());
+  out.push('Обвязка: флоу — запускались её роли, да — действовали только правила, нет — сессия шла без неё.');
   out.push('Ввод — новые токены на входе, кэш — прочитано из кэша, вывод — ответы модели. Работа — время агента без ожидания человека.');
 
   const groups = new Map();
   for (const session of picked) {
-    const key = `${toolName(session)}|${session.harness ? 'да' : 'нет'}`;
+    const key = `${toolName(session)}|${harnessUse(session)}`;
     if (!groups.has(key)) groups.set(key, { sessions: 0, prompts: 0, active: 0, tokens: zero(), runs: 0, limit: null });
     const group = groups.get(key);
     group.sessions += 1;
@@ -423,7 +601,7 @@ export function render(sessions, { since = 0, repo = '' } = {}) {
   );
 
   const roles = new Map();
-  let all = 0;
+  let total = 0;
   for (const session of picked) {
     const own = { ...session.tokens };
     for (const [role, part] of Object.entries(session.agents)) {
@@ -435,7 +613,7 @@ export function render(sessions, { since = 0, repo = '' } = {}) {
     if (!roles.has('основная сессия')) roles.set('основная сессия', { runs: 0, tokens: zero() });
     roles.get('основная сессия').runs += 1;
     add(roles.get('основная сессия').tokens, own);
-    all += whole(session.tokens);
+    total += whole(session.tokens);
   }
   out.push('', 'ПО РОЛЯМ');
   out.push(
@@ -443,18 +621,18 @@ export function render(sessions, { since = 0, repo = '' } = {}) {
       ['роль', 'запусков', 'ввод', 'кэш', 'вывод', 'доля'],
       [...roles.entries()]
         .sort((a, b) => whole(b[1].tokens) - whole(a[1].tokens))
-        .map(([role, part]) => [role, part.runs, count(fresh(part.tokens)), count(part.tokens.cache_read), count(part.tokens.output), `${all ? Math.round((whole(part.tokens) / all) * 100) : 0}%`]),
+        .map(([role, part]) => [role, part.runs, count(fresh(part.tokens)), count(part.tokens.cache_read), count(part.tokens.output), `${total ? Math.round((whole(part.tokens) / total) * 100) : 0}%`]),
     ),
   );
 
   out.push('', 'СЕССИИ');
   out.push(
     ...table(
-      ['начало', 'инструмент', 'обв.', 'репозиторий', 'запр.', 'работа', 'ввод', 'кэш', 'вывод', 'роли', 'лимит'],
+      ['начало', 'инструмент', 'обвязка', 'репозиторий', 'запр.', 'работа', 'ввод', 'кэш', 'вывод', 'роли', 'лимит'],
       picked.map((session) => [
         minute(Date.parse(session.started)),
         session.tool,
-        session.harness ? '+' : '-',
+        harnessUse(session),
         session.repo,
         session.prompts || 0,
         span(session.active_ms || 0),
@@ -471,13 +649,72 @@ export function render(sessions, { since = 0, repo = '' } = {}) {
   return `${out.join('\n')}\n`;
 }
 
+const sessionOf = (sessions) => {
+  const index = new Map();
+  for (const session of sessions) {
+    for (const thread of session.threads || [session.session]) index.set(`${session.tool}:${thread}`, session);
+  }
+  return (note) => index.get(`${note.tool}:${note.session}`) || null;
+};
+
+// The task notes of the period, each with what its session cost.
+export function renderNotes(sessions, notes, { since = 0, repo = '' } = {}) {
+  const find = sessionOf(sessions);
+  const picked = notes.filter((note) => Date.parse(note.at) >= since && (!repo || note.repo === repo)).sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  if (!picked.length) return 'Журнал harness: за этот период разборов нет. Их пишет оркестратор в конце флоу.\n';
+  const out = [`Разборы задач: ${picked.length}`];
+  const items = (title, lines) => (lines.length ? [`  ${title}:`, ...lines.map((line) => `    - ${line}`)] : []);
+  for (const note of picked) {
+    const session = find(note);
+    const head = [minute(Date.parse(note.at)), note.tool, note.repo, note.branch, NOTE_TYPES[note.type] || note.type, NOTE_OUTCOMES[note.outcome] || note.outcome, `режимы: ${note.modes.join(', ')}`];
+    out.push('', head.filter(Boolean).join(' · '));
+    out.push(`  Задача: ${note.task}`);
+    out.push(`  Структура: репозиториев ${note.scope.repos}; пакеты: ${note.scope.packages.join(', ') || 'нет'}; файлов ${note.scope.files}. ${note.scope.shape}`);
+    const review = note.review;
+    out.push(`  Ревью: кругов ${review.rounds}; блокеров ${review.blocker}, важных ${review.important}, мелочей ${review.minor}, отклонено ${review.dismissed}. Вопросов пользователю: ${note.questions}`);
+    out.push(...items('Трудно', note.hard), ...items('Тупики', note.dead_ends), ...items('Обвязка помогла', note.harness.helped), ...items('Обвязка мешала', note.harness.hindered));
+    if (!session) {
+      out.push('  Расход: записи сессии в журнале нет.');
+      continue;
+    }
+    const limit = session.limit ? `; лимит ${percent(session.limit)}` : '';
+    out.push(`  Расход: работа ${span(session.active_ms || 0)}; ввод ${count(fresh(session.tokens))}, кэш ${count(session.tokens.cache_read)}, вывод ${count(session.tokens.output)}; запросов ${session.prompts || 0}${limit}`);
+    if (session.steps.length) {
+      out.push(`  Шаги: ${session.steps.map((step) => `${step.role} ${span(step.ms)}${step.turns > 1 ? ` (заходов: ${step.turns})` : ''}`).join(' → ')}`);
+    }
+  }
+  return `${out.join('\n')}\n`;
+}
+
 // --- command line ----------------------------------------------------------------------
+
+function noteCommand() {
+  if (process.env.HARNESS_JOURNAL === 'off') {
+    console.log('journal: журнал выключен, разбор не записан');
+    return 0;
+  }
+  let note;
+  try {
+    note = JSON.parse(fs.readFileSync(0, 'utf8'));
+  } catch {
+    console.error('разбор: на вход нужен JSON по шаблону templates/retro.md');
+    return 2;
+  }
+  const problems = checkNote(note);
+  if (problems.length) {
+    console.error(problems.join('\n'));
+    return 2;
+  }
+  console.log(writeNote(note) ? 'journal: разбор записан' : 'journal: разбор записать некуда (всё закрыто на запись). Упомяни это в отчёте.');
+  return 0;
+}
 
 async function main(argv) {
   if (argv[0] === 'collect') {
     await collect();
     return 0;
   }
+  if (argv[0] === 'note') return noteCommand();
   const option = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
   const days = Number(option('--days')) || 7;
   const sinceArg = option('--since');
@@ -488,15 +725,19 @@ async function main(argv) {
   }
   await collect({ days: Math.max(WINDOW_DAYS, Math.ceil((Date.now() - since) / DAY) + 1) });
   const sessions = rollup(readRecords());
+  const notes = readNotes();
   const repo = option('--repo') || '';
+  const all = argv.includes('--all');
   if (argv.includes('--json')) {
+    const find = sessionOf(sessions);
     for (const session of sessions) {
-      if (Date.parse(session.started) >= since && (!repo || session.repo === repo)) process.stdout.write(`${JSON.stringify(session)}\n`);
+      if (Date.parse(session.started) < since || (repo && session.repo !== repo) || (!all && !usesHarness(session))) continue;
+      process.stdout.write(`${JSON.stringify({ ...session, notes: notes.filter((note) => find(note) === session) })}\n`);
     }
     return 0;
   }
-  process.stdout.write(render(sessions, { since, repo }));
-  console.log(`\nЗаписи: ${tilde(path.join(journalDir(), 'sessions'))}`);
+  process.stdout.write(argv.includes('--notes') ? renderNotes(sessions, notes, { since, repo }) : render(sessions, { since, repo, all }));
+  console.log(`\nЗаписи: ${tilde(journalDir())}`);
   return 0;
 }
 
