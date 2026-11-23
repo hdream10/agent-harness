@@ -88,6 +88,8 @@ describe('journal: a Claude Code session', () => {
         kinds: { shell: 0, tests: 0, e2e: 0, edits: 0, reads: 0, other: 0 },
         context: 507,
         denied: 0,
+        errors: 0,
+        model: 'claude-fable-5-2',
         runs: [{ started: at(12), ms: 6_000, calls: 0 }],
       },
     ]);
@@ -153,7 +155,9 @@ describe('journal: a Claude Code session', () => {
 // What the numbers of one session must show to find a bottleneck without opening its record:
 // how long the main session worked alone, what kind of calls every role made, run by run.
 const call = (sec, id, name, input) => ({ ...reply(sec, id, usage(10, 0, 1000, 5)), message: { id, model: 'claude-fable-5-2', role: 'assistant', content: [{ type: 'tool_use', id: `tool-${id}`, name, input }], usage: usage(10, 0, 1000, 5) } });
-const refusal = (sec, promptId) => ({ ...toolResult(sec, promptId), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'Permission for this action was denied by the Claude Code auto mode classifier.' }] } });
+const failed = (sec, promptId, text) => ({ ...toolResult(sec, promptId), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', is_error: true, content: text }] } });
+const refusal = (sec, promptId) => failed(sec, promptId, 'Permission for this action was denied by the Claude Code auto mode classifier.');
+const stopPush = (sec) => ({ type: 'user', isMeta: true, isSidechain: false, uuid: `stop-${sec}`, timestamp: at(sec), cwd: '/work/shop', gitBranch: 'feat/x', message: { role: 'user', content: 'Stop hook feedback:\nharness: в этой сессии менялся код (файлов: 3), а проверки на текущем состоянии не проходили.' } });
 
 function flowSession(projects) {
   const file = path.join(projects, '-work-shop', `${SID}.jsonl`);
@@ -187,7 +191,9 @@ function flowSession(projects) {
     inside(prompt(100, 'правки после ревью', 'p1')),
     inside(call(110, 's4', 'Bash', { command: 'cat /opt/agent-harness/plugin/skills/testing/e2e.md && npx playwright test e2e/a.spec.ts' })),
     inside(toolResult(130, 'p1')),
-    inside(reply(135, 's5', usage(10, 0, 2000, 5))),
+    inside(call(131, 's5', 'Bash', { command: 'git push origin --delete feature/x' })),
+    inside(failed(132, 'p1', 'harness: ЗАПРЕТ [force-push] Удаление веток и тегов на удалённом репозитории запрещено.')),
+    inside(reply(135, 's6', usage(10, 0, 2000, 5))),
   ]);
   fs.writeFileSync(path.join(sub, 'agent-b1.meta.json'), JSON.stringify({ agentType: 'harness:tester', description: 'Тесты' }));
   return file;
@@ -217,13 +223,39 @@ describe('journal: one session step by step', () => {
     const [step] = (await claudeRecord(flowSession(newDir('claude')))).steps;
     assert.equal(step.role, 'tester');
     assert.equal(step.turns, 2);
-    assert.equal(step.calls, 3);
-    assert.deepEqual(step.kinds, { shell: 0, tests: 1, e2e: 1, edits: 1, reads: 0, other: 0 });
+    assert.equal(step.calls, 4);
+    assert.deepEqual(step.kinds, { shell: 1, tests: 1, e2e: 1, edits: 1, reads: 0, other: 0 });
     assert.equal(step.context, 2010);
+    assert.equal(step.errors, 1);
+    assert.equal(step.model, 'claude-fable-5-2');
     assert.deepEqual(step.runs, [
       { started: at(41), ms: 19_000, calls: 2 },
-      { started: at(100), ms: 35_000, calls: 1 },
+      { started: at(100), ms: 35_000, calls: 2 },
     ]);
+  });
+
+  test('what the harness itself did to the session is counted apart from other refusals', async () => {
+    const file = flowSession(newDir('claude'));
+    const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+    // the stop hook sent the orchestrator back twice while it waited, then it ran the check
+    lines.splice(lines.length - 1, 0, JSON.stringify(stopPush(141)), JSON.stringify(stopPush(143)));
+    lines.push(JSON.stringify(call(151, 'm7', 'Bash', { command: 'node "/opt/agent-harness/plugin/scripts/verify.mjs" --list' })), JSON.stringify(toolResult(152, 'p1')));
+    lines.push(JSON.stringify(call(153, 'm8', 'Bash', { command: 'node "/opt/agent-harness/plugin/scripts/verify.mjs"' })), JSON.stringify(toolResult(154, 'p1')));
+    lines.push(JSON.stringify(call(155, 'm9', 'AskUserQuestion', { questions: [] })), JSON.stringify(toolResult(156, 'p1')), JSON.stringify(reply(157, 'm10', usage(1, 0, 0, 1))));
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    const record = await claudeRecord(file);
+    assert.deepEqual(record.hooks, { stop: 2, blocks: { 'force-push': 1 } });
+    // the classifier's refusal is not the harness's block, and the other way round
+    assert.equal(record.denied, 1);
+    assert.equal(record.errors, 2);
+    assert.equal(record.verify, 1);
+    assert.equal(record.questions, 1);
+    // a hook's message is not the person's prompt
+    assert.equal(record.prompts, 1);
+    const text = renderSession(rollup([record])[0]);
+    assert.ok(text.includes('обвязка вмешалась: стоп-хук вернул к работе 2 раз, запреты: force-push 1'), text);
+    assert.ok(text.includes('проверок запущено: 1 · ошибок инструментов: 2 · вопросов пользователю: 1'), text);
+    assert.ok(text.includes('Разбор задачи не записан.'), text);
   });
 
   test('a session without the flow and without roles has nothing before them', async () => {

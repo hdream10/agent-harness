@@ -29,7 +29,7 @@ import { harnessHome } from './install.mjs';
 // harness was on in that session.
 export const MARKER = 'обвязкой harness';
 // Shape of a session record. A change here makes the next collection read the sessions again.
-const VERSION = 6;
+const VERSION = 7;
 const DAY = 24 * 3600 * 1000;
 const WINDOW_DAYS = 30;
 // A longer silence between two records is a wait for a person, not work of the agent.
@@ -103,7 +103,11 @@ const HARNESS_FILE = new RegExp(`skills/(?:harness-)?(${HARNESS_SKILLS.join('|')
 const RUNS_E2E = /\b(?:playwright|cypress)\s+(?:test|run|open)\b|@playwright\/cli|\b(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?[\w:-]*e2e[\w:-]*/;
 const RUNS_TESTS = /\b(?:jest|vitest|mocha|pytest)\b|\b(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?test\b|\bnode\s+--test\b|\b(?:go|cargo)\s+test\b/;
 const STARTS_SESSION = /\bclaude\s+(?:-p|--print)\b|--agent\s+harness:orchestrator\b|\bcodex\s+exec\b/;
-const REFUSED = /denied by the Claude Code auto mode classifier|harness: ЗАПРЕТ|The user doesn't want to proceed with this tool use/;
+// Refusals of the tool itself or of the person; what the harness blocked is counted by rule.
+const REFUSED = /denied by the Claude Code auto mode classifier|The user doesn't want to proceed with this tool use/;
+const BLOCKED = /harness: ЗАПРЕТ \[([a-z-]+)\]/;
+const STOP_PUSH = /^Stop hook feedback:\s*harness:/;
+const RUNS_VERIFY = /scripts\/verify\.mjs"?(?![^|;&]*--list)/;
 const noKinds = () => ({ shell: 0, tests: 0, e2e: 0, edits: 0, reads: 0, other: 0 });
 
 function callKind(name, input) {
@@ -127,6 +131,11 @@ async function scanClaude(file, { subagent = false } = {}) {
     calls: [],
     kinds: noKinds(),
     denied: 0,
+    errors: 0,
+    questions: 0,
+    verify: 0,
+    stops: 0,
+    blocks: {},
     context: 0,
     skills: new Set(),
     files: new Set(),
@@ -155,8 +164,14 @@ async function scanClaude(file, { subagent = false } = {}) {
     const results = Array.isArray(content) ? content.filter((block) => block?.type === 'tool_result') : [];
     const isToolResult = results.length > 0;
     for (const result of results) {
-      if (REFUSED.test(textOf(result.content))) seen.denied += 1;
+      const text = textOf(result.content);
+      if (result.is_error) seen.errors += 1;
+      if (REFUSED.test(text)) seen.denied += 1;
+      const rule = result.is_error ? BLOCKED.exec(text)?.[1] : null;
+      if (rule) seen.blocks[rule] = (seen.blocks[rule] || 0) + 1;
     }
+    // the harness's own stop hook sent the session back to work
+    if (entry.type === 'user' && entry.isMeta && STOP_PUSH.test(textOf(content))) seen.stops += 1;
     // Notifications about finished background agents and hook feedback are written as user
     // messages too, but nobody was waited for: only a person's own message is a prompt.
     const fromTool = entry.isMeta || entry.promptSource === 'system' || entry.origin?.kind === 'task-notification';
@@ -214,6 +229,8 @@ async function scanClaude(file, { subagent = false } = {}) {
       seen.calls.push(time);
       if (turn) turn.calls += 1;
       if (block.name === 'Agent' || block.name === 'Task') seen.launches.push(time);
+      if (block.name === 'AskUserQuestion') seen.questions += 1;
+      if (block.name === 'Bash' && RUNS_VERIFY.test(String(block.input?.command || ''))) seen.verify += 1;
       if (block.name === 'Skill' && /^harness[:-]/.test(String(block.input?.skill || ''))) {
         seen.skills.add(roleName(block.input.skill));
         if (roleName(block.input.skill) === 'flow' && seen.flow_at === null) seen.flow_at = time;
@@ -255,6 +272,9 @@ export async function claudeRecord(file) {
   const files = new Set(main.files);
   let flow = false;
   let denied = main.denied;
+  let errors = main.errors;
+  let verify = main.verify;
+  const blocks = { ...main.blocks };
   const subDir = path.join(file.replace(/\.jsonl$/, ''), 'subagents');
   for (const name of list(subDir).filter((entry) => entry.endsWith('.jsonl'))) {
     const sub = await scanClaude(path.join(subDir, name), { subagent: true });
@@ -267,6 +287,9 @@ export async function claudeRecord(file) {
     add(agents[role].tokens, part);
     add(tokens, part);
     denied += sub.denied;
+    errors += sub.errors;
+    verify += sub.verify;
+    for (const [rule, times] of Object.entries(sub.blocks)) blocks[rule] = (blocks[rule] || 0) + times;
     for (const item of sub.files) files.add(item);
     steps.push({
       role,
@@ -278,6 +301,8 @@ export async function claudeRecord(file) {
       kinds: sub.kinds,
       context: sub.context,
       denied: sub.denied,
+      errors: sub.errors,
+      model: sub.model,
       runs: sub.turns.map((turn) => ({ started: turn.started, ms: turn.ms, calls: turn.calls })),
     });
     // inside the session a sub-agent's records are plain activity
@@ -308,6 +333,12 @@ export async function claudeRecord(file) {
     // what the main session did itself, and how much of it before the roles started
     main: { calls: total(main.kinds), kinds: main.kinds, context: main.context, before_flow: lead(main, main.flow_at), before_role: lead(main, main.launches[0]) },
     denied,
+    errors,
+    questions: main.questions,
+    // runs of the harness check, by anyone in the session
+    verify,
+    // what the harness itself did to the session: sent it back from a stop, blocked by a rule
+    hooks: { stop: main.stops, blocks },
     skills: [...main.skills].sort(),
     // files of the harness that were opened: a mode that was declared but not read shows here
     files: [...files].sort(),
@@ -830,13 +861,16 @@ export function renderSession(session, notes = []) {
     out.push(`  скиллы обвязки: ${(session.skills || []).join(', ') || 'нет'}`);
     out.push(`  файлы обвязки, которые открывались: ${(session.files || []).join(', ') || 'нет'}`);
     out.push(`  отдельных сессий запущено: ${session.sessions_started || 0}`);
+    const blocked = Object.entries(session.hooks?.blocks || {}).map(([rule, times]) => `${rule} ${times}`).join(', ');
+    out.push(`  обвязка вмешалась: стоп-хук вернул к работе ${session.hooks?.stop || 0} раз, запреты: ${blocked || 'нет'}`);
+    out.push(`  проверок запущено: ${session.verify || 0} · ошибок инструментов: ${session.errors || 0} · вопросов пользователю: ${session.questions || 0}`);
   }
   const steps = session.steps || [];
   if (steps.length) {
     out.push('', 'РОЛИ');
     out.push(
       ...table(
-        ['начало', 'роль', 'заходов', 'работа', 'вызовов', ...KIND_NAMES.map(([, name]) => name), 'контекст', 'ввод', 'кэш', 'вывод'],
+        ['начало', 'роль', 'заходов', 'работа', 'вызовов', ...KIND_NAMES.map(([, name]) => name), 'ошибок', 'контекст', 'ввод', 'кэш', 'вывод', 'модель'],
         steps.map((step) => [
           clock(Date.parse(step.started)),
           step.role,
@@ -844,10 +878,12 @@ export function renderSession(session, notes = []) {
           span(step.ms),
           step.calls ?? '',
           ...KIND_NAMES.map(([key]) => step.kinds?.[key] ?? ''),
+          step.errors ?? '',
           step.context ? count(step.context) : '',
           count(fresh(step.tokens)),
           count(step.tokens.cache_read),
           count(step.tokens.output),
+          String(step.model || '').replace(/^claude-/, ''),
         ]),
       ),
     );
@@ -858,7 +894,7 @@ export function renderSession(session, notes = []) {
       out.push(...table(['начало', 'роль', 'заход', 'длился', 'вызовов'], runs.map((run) => [clock(Date.parse(run.started)), run.role, run.turn, span(run.ms), run.calls])));
     }
   }
-  if (notes.length) out.push('', renderNotes([session], notes, { since: 0 }).trim());
+  out.push('', notes.length ? renderNotes([session], notes, { since: 0 }).trim() : 'Разбор задачи не записан.');
   return `${out.join('\n')}\n`;
 }
 
