@@ -9,6 +9,7 @@
 //
 //   node journal.mjs                 refresh, then print the last 7 days
 //   node journal.mjs --notes         the task notes of the period with the cost of each
+//   node journal.mjs --session 1f2e  one session step by step: who worked when, on what kind of calls
 //   node journal.mjs --days 30       another period (or --since 2026-11-01)
 //   node journal.mjs --repo shop     one repository
 //   node journal.mjs --all           also the sessions that ran without the harness
@@ -28,7 +29,7 @@ import { harnessHome } from './install.mjs';
 // harness was on in that session.
 export const MARKER = 'обвязкой harness';
 // Shape of a session record. A change here makes the next collection read the sessions again.
-const VERSION = 5;
+const VERSION = 6;
 const DAY = 24 * 3600 * 1000;
 const WINDOW_DAYS = 30;
 // A longer silence between two records is a wait for a person, not work of the agent.
@@ -96,9 +97,53 @@ function repoName(cwd) {
 // A session is <projects>/<folder>/<id>.jsonl; its sub-agents are separate files in
 // <id>/subagents/, each with a .meta.json that names the agent type.
 
+// What a tool call was, by its name and, for the shell, by the command. Only the kind is kept.
+const HARNESS_SKILLS = ['docs-sync', 'external-review', 'flow', 'journal', 'review', 'testing', 'verify'];
+const HARNESS_FILE = new RegExp(`skills/(?:harness-)?(${HARNESS_SKILLS.join('|')})/([A-Za-z0-9_/.-]+\\.md)`, 'g');
+const RUNS_E2E = /\b(?:playwright|cypress)\s+(?:test|run|open)\b|@playwright\/cli|\b(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?[\w:-]*e2e[\w:-]*/;
+const RUNS_TESTS = /\b(?:jest|vitest|mocha|pytest)\b|\b(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?test\b|\bnode\s+--test\b|\b(?:go|cargo)\s+test\b/;
+const STARTS_SESSION = /\bclaude\s+(?:-p|--print)\b|--agent\s+harness:orchestrator\b|\bcodex\s+exec\b/;
+const REFUSED = /denied by the Claude Code auto mode classifier|harness: ЗАПРЕТ|The user doesn't want to proceed with this tool use/;
+const noKinds = () => ({ shell: 0, tests: 0, e2e: 0, edits: 0, reads: 0, other: 0 });
+
+function callKind(name, input) {
+  if (name === 'Bash') {
+    const command = String(input?.command || '');
+    return RUNS_E2E.test(command) ? 'e2e' : RUNS_TESTS.test(command) ? 'tests' : 'shell';
+  }
+  if (name === 'Edit' || name === 'Write' || name === 'NotebookEdit') return 'edits';
+  if (name === 'Read' || name === 'Grep' || name === 'Glob') return 'reads';
+  return 'other';
+}
+
+const textOf = (content) => (typeof content === 'string' ? content : Array.isArray(content) ? content.map((block) => block?.text || '').join(' ') : '');
+
 async function scanClaude(file, { subagent = false } = {}) {
-  const seen = { replies: new Map(), marks: [], prompts: new Set(), turns: 0, harness: false, cwd: '', branch: '', model: '' };
+  const seen = {
+    replies: new Map(),
+    marks: [],
+    prompts: new Set(),
+    turns: [],
+    calls: [],
+    kinds: noKinds(),
+    denied: 0,
+    context: 0,
+    skills: new Set(),
+    files: new Set(),
+    launches: [],
+    sessions: 0,
+    asked_at: null,
+    flow_at: null,
+    harness: false,
+    cwd: '',
+    branch: '',
+    model: '',
+  };
   let asked = null;
+  let askedAt = null;
+  let instructed = null;
+  let turn = null;
+  const counted = new Set();
   await eachEntry(file, (entry) => {
     if (!seen.cwd && entry.cwd) seen.cwd = entry.cwd;
     if (entry.gitBranch) seen.branch = entry.gitBranch;
@@ -107,17 +152,35 @@ async function scanClaude(file, { subagent = false } = {}) {
     if (entry.type !== 'user' && entry.type !== 'assistant') return;
 
     const content = entry.message?.content;
-    const isToolResult = Array.isArray(content) && content.some((block) => block?.type === 'tool_result');
+    const results = Array.isArray(content) ? content.filter((block) => block?.type === 'tool_result') : [];
+    const isToolResult = results.length > 0;
+    for (const result of results) {
+      if (REFUSED.test(textOf(result.content))) seen.denied += 1;
+    }
     // Notifications about finished background agents and hook feedback are written as user
     // messages too, but nobody was waited for: only a person's own message is a prompt.
     const fromTool = entry.isMeta || entry.promptSource === 'system' || entry.origin?.kind === 'task-notification';
     const isPrompt = entry.type === 'user' && !subagent && !entry.isSidechain && !isToolResult && !fromTool;
-    if (isPrompt) asked = entry.promptId || entry.uuid;
-    // In a sub-agent file every message that is not a tool result is a new instruction to it.
-    const isTurn = entry.type === 'user' && !isToolResult;
-    if (isTurn) seen.turns += 1;
     const time = Date.parse(entry.timestamp);
-    if (Number.isFinite(time)) seen.marks.push({ time, prompt: isPrompt, turn: isTurn });
+    if (isPrompt) {
+      asked = entry.promptId || entry.uuid;
+      askedAt = time;
+    }
+    // In a sub-agent file every message that is not a tool result is an instruction to it.
+    // Several in a row (a preloaded skill, then the card) open one turn, not several.
+    const isTurn = entry.type === 'user' && !isToolResult;
+    if (isTurn) {
+      // the wait for the next instruction is not this run's time
+      turn = null;
+      if (instructed === null) instructed = time;
+    }
+    if (Number.isFinite(time)) {
+      seen.marks.push({ time, prompt: isPrompt, turn: isTurn });
+      if (turn && !isTurn) {
+        if (time - turn.last <= MAX_GAP_MS) turn.ms += time - turn.last;
+        turn.last = time;
+      }
+    }
 
     const usage = entry.message?.usage;
     if (entry.type !== 'assistant' || !usage || entry.message.model === '<synthetic>') return;
@@ -125,7 +188,13 @@ async function scanClaude(file, { subagent = false } = {}) {
     // a prompt is counted when the model answers it.
     if (asked && !subagent && !entry.isSidechain) {
       seen.prompts.add(asked);
+      if (seen.asked_at === null) seen.asked_at = askedAt;
       asked = null;
+    }
+    if (instructed !== null) {
+      turn = { started: iso(instructed), ms: Number.isFinite(time) && time - instructed <= MAX_GAP_MS ? time - instructed : 0, calls: 0, last: time };
+      seen.turns.push(turn);
+      instructed = null;
     }
     // One reply is stored as several lines that repeat its usage: the last snapshot wins.
     seen.replies.set(entry.message.id || entry.uuid, {
@@ -134,7 +203,27 @@ async function scanClaude(file, { subagent = false } = {}) {
       cache_read: usage.cache_read_input_tokens || 0,
       output: usage.output_tokens || 0,
     });
+    seen.context = Math.max(seen.context, (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0));
     if (entry.message.model) seen.model = entry.message.model;
+
+    for (const block of Array.isArray(content) ? content : []) {
+      if (block?.type !== 'tool_use' || counted.has(block.id)) continue;
+      counted.add(block.id);
+      const kind = callKind(block.name, block.input);
+      seen.kinds[kind] += 1;
+      seen.calls.push(time);
+      if (turn) turn.calls += 1;
+      if (block.name === 'Agent' || block.name === 'Task') seen.launches.push(time);
+      if (block.name === 'Skill' && /^harness[:-]/.test(String(block.input?.skill || ''))) {
+        seen.skills.add(roleName(block.input.skill));
+        if (roleName(block.input.skill) === 'flow' && seen.flow_at === null) seen.flow_at = time;
+      }
+      const where = block.name === 'Bash' ? String(block.input?.command || '') : String(block.input?.file_path || '');
+      if (block.name === 'Bash' && STARTS_SESSION.test(where)) seen.sessions += 1;
+      for (const match of where.matchAll(HARNESS_FILE)) {
+        if (match[2] !== 'SKILL.md') seen.files.add(`${match[1]}/${match[2]}`);
+      }
+    }
   });
   return seen;
 }
@@ -151,6 +240,11 @@ function activeMs(marks, pause) {
   return active;
 }
 
+// How long the session worked and how many calls it made before a moment, counted from the
+// first prompt the model answered.
+const lead = (scan, moment) => (Number.isFinite(moment) && scan.asked_at !== null ? { ms: Math.max(0, moment - scan.asked_at), calls: scan.calls.filter((time) => time < moment).length } : null);
+const total = (kinds) => Object.values(kinds).reduce((sum, value) => sum + value, 0);
+
 export async function claudeRecord(file) {
   const main = await scanClaude(file);
   if (!main.replies.size) return null;
@@ -158,7 +252,9 @@ export async function claudeRecord(file) {
   const marks = [...main.marks];
   const agents = {};
   const steps = [];
+  const files = new Set(main.files);
   let flow = false;
+  let denied = main.denied;
   const subDir = path.join(file.replace(/\.jsonl$/, ''), 'subagents');
   for (const name of list(subDir).filter((entry) => entry.endsWith('.jsonl'))) {
     const sub = await scanClaude(path.join(subDir, name), { subagent: true });
@@ -170,7 +266,20 @@ export async function claudeRecord(file) {
     agents[role].runs += 1;
     add(agents[role].tokens, part);
     add(tokens, part);
-    steps.push({ role, started: iso(sub.marks[0]?.time), ms: activeMs(sub.marks, 'turn'), turns: sub.turns, tokens: part });
+    denied += sub.denied;
+    for (const item of sub.files) files.add(item);
+    steps.push({
+      role,
+      started: iso(sub.marks[0]?.time),
+      ms: activeMs(sub.marks, 'turn'),
+      turns: sub.turns.length,
+      tokens: part,
+      calls: total(sub.kinds),
+      kinds: sub.kinds,
+      context: sub.context,
+      denied: sub.denied,
+      runs: sub.turns.map((turn) => ({ started: turn.started, ms: turn.ms, calls: turn.calls })),
+    });
     // inside the session a sub-agent's records are plain activity
     marks.push(...sub.marks.map((mark) => ({ time: mark.time, prompt: false })));
   }
@@ -196,6 +305,13 @@ export async function claudeRecord(file) {
     tokens,
     agents,
     steps,
+    // what the main session did itself, and how much of it before the roles started
+    main: { calls: total(main.kinds), kinds: main.kinds, context: main.context, before_flow: lead(main, main.flow_at), before_role: lead(main, main.launches[0]) },
+    denied,
+    skills: [...main.skills].sort(),
+    // files of the harness that were opened: a mode that was declared but not read shows here
+    files: [...files].sort(),
+    sessions_started: main.sessions,
   };
 }
 
@@ -635,8 +751,9 @@ export function render(sessions, { since = 0, repo = '', all = false } = {}) {
   out.push('', 'СЕССИИ');
   out.push(
     ...table(
-      ['начало', 'инструмент', 'обвязка', 'репозиторий', 'запр.', 'работа', 'ввод', 'кэш', 'вывод', 'роли', 'лимит'],
+      ['сессия', 'начало', 'инструмент', 'обвязка', 'репозиторий', 'запр.', 'работа', 'ввод', 'кэш', 'вывод', 'роли', 'лимит'],
       picked.map((session) => [
+        session.session.slice(0, 8),
         minute(Date.parse(session.started)),
         session.tool,
         harnessUse(session),
@@ -693,6 +810,58 @@ export function renderNotes(sessions, notes, { since = 0, repo = '' } = {}) {
   return `${out.join('\n')}\n`;
 }
 
+const KIND_NAMES = [['shell', 'оболочка'], ['tests', 'тесты'], ['e2e', 'e2e'], ['edits', 'правки'], ['reads', 'чтение'], ['other', 'прочее']];
+const clock = (time) => new Date(time).toTimeString().slice(0, 5);
+const leadText = (value) => (value ? `${span(value.ms)}, вызовов ${value.calls}` : 'не было');
+
+// One session step by step: what the main session did itself, then every run of every role.
+export function renderSession(session, notes = []) {
+  const out = [];
+  out.push(`Сессия ${session.session.slice(0, 8)} · ${session.tool} · ${session.repo} · ${session.branch || 'без ветки'} · обвязка: ${harnessUse(session)} · ${session.model || ''}`);
+  const refused = session.denied ? ` · отказов инструментам: ${session.denied}` : '';
+  out.push(`${minute(Date.parse(session.started))} → ${clock(Date.parse(session.ended))} · работа ${span(session.active_ms || 0)} · запросов ${session.prompts || 0}${refused}`);
+  out.push(`Расход: ввод ${count(fresh(session.tokens))}, кэш ${count(session.tokens.cache_read)}, вывод ${count(session.tokens.output)}${session.limit ? `, лимит ${percent(session.limit)}` : ''}`);
+  const main = session.main;
+  if (main) {
+    const kinds = KIND_NAMES.filter(([key]) => main.kinds[key]).map(([key, name]) => `${name} ${main.kinds[key]}`).join(', ');
+    out.push('', `Основная сессия: вызовов ${main.calls}${kinds ? ` (${kinds})` : ''}, контекст до ${count(main.context)}`);
+    out.push(`  до загрузки флоу: ${leadText(main.before_flow)}`);
+    out.push(`  до первой роли:   ${leadText(main.before_role)}`);
+    out.push(`  скиллы обвязки: ${(session.skills || []).join(', ') || 'нет'}`);
+    out.push(`  файлы обвязки, которые открывались: ${(session.files || []).join(', ') || 'нет'}`);
+    out.push(`  отдельных сессий запущено: ${session.sessions_started || 0}`);
+  }
+  const steps = session.steps || [];
+  if (steps.length) {
+    out.push('', 'РОЛИ');
+    out.push(
+      ...table(
+        ['начало', 'роль', 'заходов', 'работа', 'вызовов', ...KIND_NAMES.map(([, name]) => name), 'контекст', 'ввод', 'кэш', 'вывод'],
+        steps.map((step) => [
+          clock(Date.parse(step.started)),
+          step.role,
+          step.turns,
+          span(step.ms),
+          step.calls ?? '',
+          ...KIND_NAMES.map(([key]) => step.kinds?.[key] ?? ''),
+          step.context ? count(step.context) : '',
+          count(fresh(step.tokens)),
+          count(step.tokens.cache_read),
+          count(step.tokens.output),
+        ]),
+      ),
+    );
+    const runs = steps.flatMap((step) => (step.runs || []).map((run, index) => ({ ...run, role: step.role, turn: `${index + 1} из ${step.runs.length}` })));
+    if (runs.length) {
+      runs.sort((a, b) => String(a.started).localeCompare(String(b.started)));
+      out.push('', 'ХОД');
+      out.push(...table(['начало', 'роль', 'заход', 'длился', 'вызовов'], runs.map((run) => [clock(Date.parse(run.started)), run.role, run.turn, span(run.ms), run.calls])));
+    }
+  }
+  if (notes.length) out.push('', renderNotes([session], notes, { since: 0 }).trim());
+  return `${out.join('\n')}\n`;
+}
+
 // --- command line ----------------------------------------------------------------------
 
 function noteCommand() {
@@ -735,6 +904,17 @@ async function main(argv) {
   const notes = readNotes();
   const repo = option('--repo') || '';
   const all = argv.includes('--all');
+  const wanted = option('--session');
+  if (wanted) {
+    const found = sessions.filter((session) => (session.threads || [session.session]).some((id) => id.startsWith(wanted)));
+    if (found.length !== 1) {
+      console.error(found.length ? `journal: под «${wanted}» подходит несколько сессий, уточни` : `journal: сессии «${wanted}» в журнале нет`);
+      return 2;
+    }
+    const find = sessionOf(sessions);
+    process.stdout.write(renderSession(found[0], notes.filter((note) => find(note) === found[0])));
+    return 0;
+  }
   if (argv.includes('--json')) {
     const find = sessionOf(sessions);
     for (const session of sessions) {

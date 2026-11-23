@@ -73,6 +73,16 @@ describe('generated files', () => {
     }
   });
 
+  test('files of a skill the texts point to exist next to the installed skill', () => {
+    const flow = fs.readFileSync(path.join(target.skills, 'harness-flow', 'SKILL.md'), 'utf8');
+    const files = [...flow.matchAll(/`([^`\s]+\.md)`/g)].map((match) => match[1]).filter((file) => path.isAbsolute(file));
+    assert.ok(files.length >= 12, `only ${files.length} full paths in the flow map`);
+    for (const file of files) assert.ok(fs.existsSync(file), file);
+    assert.ok(files.some((file) => file === path.join(target.skills, 'harness-flow', 'modes', 'cross-package.md')));
+    assert.ok(files.some((file) => file === path.join(target.skills, 'harness-testing', 'repro-ladder.md')));
+    assert.equal(flow.includes('CLAUDE_PLUGIN_ROOT'), false);
+  });
+
   test('scripts the texts point to exist in the runtime', () => {
     const flow = read(path.join(target.skills, 'harness-flow', 'SKILL.md'));
     const scripts = [...flow.matchAll(/node "([^"]+\.mjs)"/g)].map((match) => match[1]);

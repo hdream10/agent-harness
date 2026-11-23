@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, newDir, newRepo } from './helpers.mjs';
-import { MARKER, checkNote, claudeRecord, codexRecord, collect, readNotes, render, renderNotes, rollup, writeNote } from '../plugin/scripts/journal.mjs';
+import { MARKER, checkNote, claudeRecord, codexRecord, collect, readNotes, render, renderNotes, renderSession, rollup, writeNote } from '../plugin/scripts/journal.mjs';
 import { install, uninstall, userTarget } from '../adapters/codex/build.mjs';
 
 after(cleanup);
@@ -77,7 +77,20 @@ describe('journal: a Claude Code session', () => {
 
   test('every sub-agent run is a step of the process log', async () => {
     const record = await claudeRecord(claudeSession(newDir('claude')));
-    assert.deepEqual(record.steps, [{ role: 'developer', started: at(12), ms: 6_000, turns: 1, tokens: { input: 7, cache_write: 0, cache_read: 500, output: 40 } }]);
+    assert.deepEqual(record.steps, [
+      {
+        role: 'developer',
+        started: at(12),
+        ms: 6_000,
+        turns: 1,
+        tokens: { input: 7, cache_write: 0, cache_read: 500, output: 40 },
+        calls: 0,
+        kinds: { shell: 0, tests: 0, e2e: 0, edits: 0, reads: 0, other: 0 },
+        context: 507,
+        denied: 0,
+        runs: [{ started: at(12), ms: 6_000, calls: 0 }],
+      },
+    ]);
   });
 
   test('waiting for the next prompt is not agent time', async () => {
@@ -134,6 +147,115 @@ describe('journal: a Claude Code session', () => {
     const file = path.join(newDir('claude'), '-work-shop', `${SID}.jsonl`);
     writeLines(file, [{ type: 'mode', mode: 'default', sessionId: SID }, prompt(0, 'привет', 'p1')]);
     assert.equal(await claudeRecord(file), null);
+  });
+});
+
+// What the numbers of one session must show to find a bottleneck without opening its record:
+// how long the main session worked alone, what kind of calls every role made, run by run.
+const call = (sec, id, name, input) => ({ ...reply(sec, id, usage(10, 0, 1000, 5)), message: { id, model: 'claude-fable-5-2', role: 'assistant', content: [{ type: 'tool_use', id: `tool-${id}`, name, input }], usage: usage(10, 0, 1000, 5) } });
+const refusal = (sec, promptId) => ({ ...toolResult(sec, promptId), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'Permission for this action was denied by the Claude Code auto mode classifier.' }] } });
+
+function flowSession(projects) {
+  const file = path.join(projects, '-work-shop', `${SID}.jsonl`);
+  writeLines(file, [
+    startHook(0),
+    prompt(0, 'почини баг', 'p1', { origin: { kind: 'human' }, promptSource: 'typed' }),
+    call(5, 'm1', 'Bash', { command: 'grep -rn "limit" src' }),
+    toolResult(6, 'p1'),
+    call(8, 'm2', 'Bash', { command: 'git reset --hard FETCH_HEAD' }),
+    refusal(9, 'p1'),
+    call(20, 'm3', 'Skill', { skill: 'harness:flow' }),
+    toolResult(21, 'p1'),
+    call(30, 'm4', 'Read', { file_path: '/opt/agent-harness/plugin/skills/flow/modes/critical.md' }),
+    toolResult(31, 'p1'),
+    call(40, 'm5', 'Agent', { subagent_type: 'harness:tester', prompt: 'карточка' }),
+    toolResult(140, 'p1'),
+    reply(150, 'm6', usage(10, 0, 1000, 5)),
+  ]);
+  const sub = path.join(projects, '-work-shop', SID, 'subagents');
+  const inside = (entry) => ({ ...entry, isSidechain: true, agentId: 'b1' });
+  writeLines(path.join(sub, 'agent-b1.jsonl'), [
+    // a preloaded skill and the card arrive as two messages: one run, not two
+    inside(prompt(41, 'текст скилла', 'p1')),
+    inside(prompt(41, 'карточка', 'p1')),
+    inside(call(45, 's1', 'Bash', { command: 'yarn test src/a.test.ts' })),
+    inside(toolResult(50, 'p1')),
+    inside(call(55, 's2', 'Edit', { file_path: '/work/shop/src/a.test.ts' })),
+    inside(toolResult(56, 'p1')),
+    inside(reply(60, 's3', usage(10, 0, 2000, 5))),
+    // the orchestrator came back forty seconds later
+    inside(prompt(100, 'правки после ревью', 'p1')),
+    inside(call(110, 's4', 'Bash', { command: 'cat /opt/agent-harness/plugin/skills/testing/e2e.md && npx playwright test e2e/a.spec.ts' })),
+    inside(toolResult(130, 'p1')),
+    inside(reply(135, 's5', usage(10, 0, 2000, 5))),
+  ]);
+  fs.writeFileSync(path.join(sub, 'agent-b1.meta.json'), JSON.stringify({ agentType: 'harness:tester', description: 'Тесты' }));
+  return file;
+}
+
+describe('journal: one session step by step', () => {
+  test('the main session: its own calls, what it did before the flow and before the first role', async () => {
+    const record = await claudeRecord(flowSession(newDir('claude')));
+    assert.deepEqual(record.main, {
+      calls: 5,
+      kinds: { shell: 2, tests: 0, e2e: 0, edits: 0, reads: 1, other: 2 },
+      context: 1010,
+      before_flow: { ms: 20_000, calls: 2 },
+      before_role: { ms: 40_000, calls: 4 },
+    });
+    assert.equal(record.denied, 1);
+    assert.deepEqual(record.skills, ['flow']);
+    assert.equal(record.sessions_started, 0);
+  });
+
+  test('harness files that were opened are listed, whoever opened them', async () => {
+    const record = await claudeRecord(flowSession(newDir('claude')));
+    assert.deepEqual(record.files, ['flow/modes/critical.md', 'testing/e2e.md']);
+  });
+
+  test('a role: kinds of calls and every run with its own time', async () => {
+    const [step] = (await claudeRecord(flowSession(newDir('claude')))).steps;
+    assert.equal(step.role, 'tester');
+    assert.equal(step.turns, 2);
+    assert.equal(step.calls, 3);
+    assert.deepEqual(step.kinds, { shell: 0, tests: 1, e2e: 1, edits: 1, reads: 0, other: 0 });
+    assert.equal(step.context, 2010);
+    assert.deepEqual(step.runs, [
+      { started: at(41), ms: 19_000, calls: 2 },
+      { started: at(100), ms: 35_000, calls: 1 },
+    ]);
+  });
+
+  test('a session without the flow and without roles has nothing before them', async () => {
+    const record = await claudeRecord(claudeSession(newDir('claude')));
+    assert.equal(record.main.before_flow, null);
+    assert.equal(record.main.before_role, null);
+    assert.deepEqual(record.files, []);
+  });
+
+  test('a separate session started from the shell is counted', async () => {
+    const file = path.join(newDir('claude'), '-work-shop', `${SID}.jsonl`);
+    writeLines(file, [prompt(0, 'задача', 'p1'), call(5, 'm1', 'Bash', { command: 'cd ../api && claude -p "карточка" --agent harness:orchestrator --output-format json' }), toolResult(90, 'p1'), reply(95, 'm2', usage(1, 0, 0, 1))]);
+    assert.equal((await claudeRecord(file)).sessions_started, 1);
+  });
+
+  test('the view of one session shows all of it and nothing of the talk', async () => {
+    const [session] = rollup([await claudeRecord(flowSession(newDir('claude')))]);
+    const text = renderSession(session);
+    for (const piece of ['Сессия 11111111', 'обвязка: флоу', 'отказов инструментам: 1', 'до загрузки флоу: <1 м, вызовов 2', 'до первой роли:   1 м, вызовов 4', 'flow/modes/critical.md', 'отдельных сессий запущено: 0', 'РОЛИ', 'ХОД', 'tester', '1 из 2', '2 из 2']) {
+      assert.ok(text.includes(piece), `no "${piece}" in:\n${text}`);
+    }
+    for (const secret of ['почини баг', 'карточка', 'grep', 'a.test.ts']) assert.equal(text.includes(secret), false, secret);
+  });
+
+  test('the command line finds a session by the start of its id', () => {
+    const box = machine();
+    flowSession(path.join(box.home, '.claude', 'projects'));
+    const run = (...args) => spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), ...args], { env: { ...baseEnv, ...box.env }, encoding: 'utf8' });
+    const found = run('--since', '2026-11-01', '--session', '1111');
+    assert.equal(found.status, 0, found.stderr);
+    assert.match(found.stdout, /Сессия 11111111/);
+    assert.equal(run('--since', '2026-11-01', '--session', 'zzzz').status, 2);
   });
 });
 
@@ -353,15 +475,15 @@ describe('journal: only the harness is counted', () => {
     const text = render(rollup(await records()), { since: 0 });
     assert.ok(text.includes('сессий: 1'), text);
     assert.ok(text.includes('codex'));
-    assert.equal(/^\d\d-\d\d \d\d:\d\d\s+claude/m.test(text), false, text);
+    assert.equal(/^\S+\s+\d\d-\d\d \d\d:\d\d\s+claude/m.test(text), false, text);
     assert.match(text, /Без обвязки: 1/);
   });
 
   test('they are shown for comparison on request', async () => {
     const text = render(rollup(await records()), { since: 0, all: true });
     assert.ok(text.includes('сессий: 2 (с обвязкой: 1)'), text);
-    assert.match(text, /^\d\d-\d\d \d\d:\d\d\s+claude\s+нет/m);
-    assert.match(text, /^\d\d-\d\d \d\d:\d\d\s+codex\s+флоу/m);
+    assert.match(text, /^11111111\s+\d\d-\d\d \d\d:\d\d\s+claude\s+нет/m);
+    assert.match(text, /^root-1\s+\d\d-\d\d \d\d:\d\d\s+codex\s+флоу/m);
   });
 
   test('the command line follows the same rule', () => {
@@ -602,6 +724,30 @@ describe('journal: task notes', () => {
     assert.match(fresh, /Локально можно всё/);
     assert.match(fresh, /Удалённый репозиторий не ломается/);
     assert.equal(/[Вв]опрос пользователю/.test(fresh), false);
+  });
+
+  test('every file the plugin texts send the agent to exists and is named by its full path', () => {
+    // seen on the first real task: the modes were declared, their files were never opened
+    const texts = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) walk(path.join(dir, entry.name));
+        else if (entry.name.endsWith('.md')) texts.push(path.join(dir, entry.name));
+      }
+    };
+    walk(path.join(plugin, 'skills'));
+    walk(path.join(plugin, 'agents'));
+    let seen = 0;
+    for (const file of texts) {
+      for (const match of fs.readFileSync(file, 'utf8').matchAll(/\$\{CLAUDE_PLUGIN_ROOT\}\/([A-Za-z0-9_\/.-]+\.(?:md|mjs))/g)) {
+        seen += 1;
+        assert.ok(fs.existsSync(path.join(plugin, match[1])), `${path.relative(plugin, file)} points to a missing ${match[1]}`);
+      }
+    }
+    assert.ok(seen >= 20, `only ${seen} full paths found`);
+    const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
+    assert.equal(/`(modes|flows|templates)\//.test(flow), false, 'a flow file is named without its full path');
+    assert.match(flow, /Режим, файл которого ты не читал, не включён/);
   });
 
   test('the flow tells the orchestrator to write the note and gives the template', () => {
