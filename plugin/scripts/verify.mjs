@@ -6,6 +6,7 @@
 //   node verify.mjs --list     show which commands would run and where they come from
 //   node verify.mjs --cwd DIR  run for a package directory (partial check, no stamp)
 //   node verify.mjs --install  put the dependencies in place exactly as the lockfile says
+//   node verify.mjs --install --clean  delete what is installed first, then install
 //
 // Commands come from <git-common-dir>/harness/verify when that file exists
 // (one per line, optional "label: " prefix, "#" comments), otherwise from the
@@ -77,6 +78,28 @@ function installCommand(dir, top) {
   const root = path.dirname(lock.file);
   const modern = fs.existsSync(path.join(root, '.yarnrc.yml')) || /^yarn@(?:[2-9]|\d\d)/.test(readManifest(root)?.packageManager || '');
   return lock.pm === 'yarn' && modern ? 'yarn install --immutable' : INSTALL[lock.pm];
+}
+
+// Installed dependencies of a project: node_modules of the root and of every package in it.
+// A directory with tracked files is somebody's source, not an install, and is left alone.
+function installedDirs(root) {
+  const found = [];
+  const walk = (dir, depth) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.name === 'node_modules') found.push(full);
+      else if (depth < 5 && !entry.name.startsWith('.')) walk(full, depth + 1);
+    }
+  };
+  walk(root, 0);
+  return found.filter((dir) => !spawnSync('git', ['ls-files', '--', dir], { cwd: root, encoding: 'utf8' }).stdout?.trim());
 }
 
 // Why failed checks may be about the setup and not about the code, strongest evidence first.
@@ -156,11 +179,19 @@ function main(argv) {
       console.log(`  install: ${command}`);
       return 0;
     }
+    const clean = argv.includes('--clean');
+    if (clean) {
+      const lock = lockfile(cwd, info?.top || cwd);
+      const stale = installedDirs(lock ? path.dirname(lock.file) : cwd);
+      console.log(`verify: удаляю установленные зависимости (каталогов node_modules: ${stale.length})`);
+      for (const dir of stale) fs.rmSync(dir, { recursive: true, force: true });
+    }
     if (run({ label: 'install', command }).ok) {
       console.log('verify: зависимости установлены');
       return 0;
     }
     console.log('verify: зависимости НЕ установлены. Прочитай полный вывод, устрани причину и повтори: это подготовка рабочего места, её делаешь ты, а не пользователь.');
+    if (!clean) console.log(`Ставилось поверх старого дерева? Менеджер пакетов мог оставить в нём устаревшие копии: повтори начисто — ${verifyCommand()} --install --clean`);
     console.log('Команда ставит строго по lock-файлу. Если ты сам менял версии в манифесте, обнови lock-файл обычной установкой менеджера пакетов.');
     return 1;
   }
@@ -190,6 +221,7 @@ function main(argv) {
     if (trouble) {
       console.log(`verify: возможно, дело в окружении, а не в коде — ${trouble}.`);
       console.log(`Если ошибка не в файлах, которые ты менял, поставь зависимости сам: ${verifyCommand()} --install — и запусти проверку снова. Пользователя об этом не спрашивай.`);
+      console.log('Установка прошла, а ошибка та же — в дереве остались устаревшие копии пакетов: повтори с --install --clean.');
     }
     return 1;
   }

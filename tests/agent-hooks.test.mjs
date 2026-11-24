@@ -384,6 +384,8 @@ describe('session start, verify and the stop hook', () => {
       assert.match(failed.stdout, /✗ install .*код 3/);
       assert.match(failed.stdout, /postinstall crashed/);
       assert.match(failed.stdout, /зависимости НЕ установлены/);
+      assert.match(failed.stdout, /повтори начисто — .*verify\.mjs" --install --clean/);
+      assert.doesNotMatch(install(repo, '--clean').stdout, /повтори начисто/);
       // the broken install command is not one of the checks
       const check = runScript('scripts/verify.mjs', [], { cwd: repo });
       assert.equal(check.status, 0, check.stdout);
@@ -396,6 +398,32 @@ describe('session start, verify and the stop hook', () => {
       const list = runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
       assert.match(list, /lint: npm run lint/);
       assert.doesNotMatch(list, /install/);
+    });
+
+    // Seen on a real task: an install on top of an old tree left stale copies of packages
+    // behind, and every tool that met one of them fell before it reached the code.
+    test('a clean install deletes what was installed, in the root and in packages, and only that', () => {
+      const repo = project();
+      write(repo, 'packages/app/src/index.js', 'module.exports = 1;\n');
+      write(repo, 'vendor/node_modules/kept/index.js', 'module.exports = 1;\n');
+      commitOk(repo, 'chore: packages');
+      write(repo, 'node_modules/stale/index.js', '');
+      write(repo, 'packages/app/node_modules/stale/index.js', '');
+      record(repo, 'install: node -e "require(\'fs\').mkdirSync(\'node_modules/fresh\', { recursive: true })"\n');
+      const exists = (file) => fs.existsSync(path.join(repo, file));
+
+      const plain = install(repo);
+      assert.equal(plain.status, 0, plain.stdout);
+      assert.ok(exists('node_modules/stale'));
+
+      const clean = install(repo, '--clean');
+      assert.equal(clean.status, 0, clean.stdout);
+      assert.match(clean.stdout, /удаляю установленные зависимости \(каталогов node_modules: 2\)/);
+      assert.ok(!exists('node_modules/stale'));
+      assert.ok(!exists('packages/app/node_modules'));
+      assert.ok(exists('node_modules/fresh'));
+      assert.ok(exists('packages/app/src/index.js'));
+      assert.ok(exists('vendor/node_modules/kept/index.js'));
     });
 
     test('a check that fell on the setup says so and names the command', () => {
@@ -411,6 +439,7 @@ describe('session start, verify and the stop hook', () => {
       assert.match(missing, /возможно, дело в окружении, а не в коде — ошибка похожа на неполную установку/);
       assert.match(missing, /verify\.mjs" --install/);
       assert.match(missing, /Пользователя об этом не спрашивай/);
+      assert.match(missing, /ошибка та же[^\n]*--install --clean/);
 
       const absent = out(withTest('node -e "process.exit(1)"', { dependencies: { react: '^19.0.0' } }));
       assert.match(absent, /зависимости не установлены: нет node_modules/);
