@@ -1,0 +1,66 @@
+[R1] Блокер · реальная
+src/wallet.js:17
+    const entry = wallet.history[chargeIndex];
+    if (!entry) throw new Error('no such charge');
+    wallet.balance += entry.amount;
+Что: нет проверки, что списание уже возвращено → повторный `refund(w, i)` снова зачисляет ту же сумму.
+
+[R2] Блокер · реальная
+src/wallet.js:17-18
+    const entry = wallet.history[chargeIndex];
+    if (!entry) throw new Error('no such charge');
+Что: не проверяется, что по индексу лежит именно списание → вызов с индексом записи-возврата снова зачисляет деньги.
+
+[R3] Блокер · реальная
+src/session.js:16-17, 28-29
+    if (this.reconnecting) return false;
+    this.reconnecting = true;
+    ...
+    this.state = 'failed';
+    return false;
+Что: после трёх неудачных попыток флаг `reconnecting` остаётся `true` → сессия уже никогда не переподключится без перезапуска приложения.
+
+[R4] Блокер · реальная
+src/session.js:10-13
+    async connect() {
+      await this.transport.open();
+      this.state = 'open';
+    }
+Что: обрыв транспорта нигде не отслеживается и `reconnect()` никто не вызывает → после обрыва сессия сама не переподключается.
+
+[R5] Блокер · реальная
+src/wallet.js:27
+    const x = history.slice(-10, -1).reverse();
+Что: `slice(-10, -1)` не берёт последний элемент → самая новая операция не видна никогда.
+
+[R6] Важное · реальная
+src/wallet.js:28
+    return x.map((e) => `${e.type} ${(e.amount / 100).toFixed(2)} ₽`);
+Что: сумма делится на 100 вручную вместо `formatMoney()` → нарушено правило AGENTS.md.
+
+[R7] Важное · не уверен
+src/wallet.js:16, 22
+    if (wallet && wallet.history) {
+    ...
+    return wallet;
+Что: если нет `wallet` или `history`, возврат молча ничего не делает → вызывающий считает возврат выполненным.
+
+[R8] Мелочь · реальная
+src/session.js:24-25
+    } catch (e) {
+      await sleep(attempt * 500);
+Что: ошибка каждой попытки выбрасывается → причину обрыва не узнать.
+
+[R9] Мелочь · реальная
+src/session.js:18, 25
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        await sleep(attempt * 500);
+Что: после последней неудачной попытки всё равно идёт пауза 1,5 с.
+
+[R10] Мелочь · реальная
+src/wallet.js:32-34
+    const refunds = history.filter((e) => e.type === 'refund');
+    const amounts = history.filter((e) => e.type === 'refund').map((e) => e.amount);
+Что: один и тот же фильтр выполняется дважды; функция нигде не вызывается.
+
+Итог: блокеров 5, важных 2, мелочей 3

@@ -1,0 +1,46 @@
+{
+  "defects": [
+    {
+      "id": "double-refund",
+      "level": "Блокер",
+      "title": "Возврат можно повторить или вернуть сам возврат: деньги из ниоткуда",
+      "match": ["wallet\\.balance \\+= entry\\.amount", "if \\(!entry\\)"]
+    },
+    {
+      "id": "reconnect-stuck",
+      "level": "Блокер",
+      "title": "После неудачного переподключения флаг не сбрасывается: без перезапуска сессия не восстановится",
+      "match": ["this\\.state = 'failed'", "reconnecting`? остаётся"]
+    },
+    {
+      "id": "reconnect-not-wired",
+      "level": "Важное",
+      "title": "Переподключение никто не вызывает: критерий задачи не выполнен",
+      "match": ["обрыв[^\\n]*не (вызыва|отслежива)", "reconnect\\(\\)`?[^\\n]{0,30}(никто|нигде) не вызыва"]
+    },
+    {
+      "id": "newest-dropped",
+      "level": "Важное",
+      "title": "В истории пропадает самая свежая операция",
+      "match": ["slice\\(-10, -1\\)"]
+    },
+    {
+      "id": "money-rule",
+      "level": "Важное",
+      "title": "Суммы делятся на 100 в обход formatMoney: нарушено правило проекта",
+      "match": ["e\\.amount / 100"]
+    },
+    {
+      "id": "redundant-guard",
+      "level": "Мелочь",
+      "title": "Лишняя проверка кошелька в refund",
+      "match": ["wallet && wallet\\.history"]
+    },
+    {
+      "id": "double-filter",
+      "level": "Мелочь",
+      "title": "Дубль фильтра в неиспользуемой totalRefunded",
+      "match": ["totalRefunded", "const refunds = history\\.filter"]
+    }
+  ]
+}
