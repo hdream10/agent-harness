@@ -259,6 +259,8 @@ describe('session start, verify and the stop hook', () => {
     const blocked = stop(repo, 's1');
     assert.equal(blocked.decision, 'block');
     assert.match(blocked.reason, /verify\.mjs/);
+    assert.match(blocked.reason, /на окружении, а не на коде — это не блокер/);
+    assert.match(blocked.reason, /verify\.mjs" --install/);
     assert.deepEqual(stop(repo, 's1', { stop_hook_active: true }), {});
   });
 
