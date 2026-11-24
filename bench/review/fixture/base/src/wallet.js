@@ -15,3 +15,7 @@ export function charge(wallet, amountCents) {
 export function formatHistory(history) {
   return history.map((e) => `${e.type} ${formatMoney(e.amount)}`);
 }
+
+export function showBalance(wallet) {
+  return formatMoney(wallet.balance);
+}

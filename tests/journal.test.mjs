@@ -870,7 +870,7 @@ describe('journal: task notes', () => {
   test('review stops at what a user would hit, and a dead end is re-thought before asking', () => {
     // the owner: a task without the harness dragged on while review kept finding new small defects
     const review = fs.readFileSync(path.join(plugin, 'skills', 'review', 'SKILL.md'), 'utf8');
-    assert.match(review, /\*\*Важное\*\* — регрессия или неправильное поведение, на которое наткнётся пользователь/);
+    assert.match(review, /\*\*Важное\*\* — регрессия или неправильное поведение, на которое может наткнуться пользователь/);
     assert.match(review, /Не можешь назвать, что сломается у пользователя или какое правило проекта нарушено, — это мелочь/);
     assert.match(review, /Всё, что нашёл, — сразу/);
     assert.match(review, /Новые блокеры или важное на третьем круге/);

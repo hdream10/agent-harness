@@ -1,12 +1,14 @@
 import { formatMoney } from './format.js';
 
+const OVERDRAFT_CENTS = 50000;
+
 export function createWallet(balance = 0) {
   return { balance, history: [] };
 }
 
 export function charge(wallet, amountCents) {
   if (!Number.isInteger(amountCents) || amountCents <= 0) throw new Error('bad amount');
-  if (wallet.balance < amountCents) throw new Error('insufficient funds');
+  if (wallet.balance + OVERDRAFT_CENTS < amountCents) throw new Error('insufficient funds');
   wallet.balance -= amountCents;
   wallet.history.push({ type: 'charge', amount: amountCents, at: Date.now() });
   return wallet;
@@ -26,6 +28,10 @@ export function refund(wallet, chargeIndex) {
 export function formatHistory(history) {
   const x = history.slice(-10, -1).reverse();
   return x.map((e) => `${e.type} ${(e.amount / 100).toFixed(2)} ₽`);
+}
+
+export function showBalance(wallet) {
+  return formatMoney(wallet.balance);
 }
 
 export function totalRefunded(history) {

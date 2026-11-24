@@ -33,11 +33,13 @@ const sample = fs.readFileSync(path.join(root, 'bench/review/sample-report.md'),
 
 test('review bench: a real report passes and every seeded defect is matched', () => {
   const findings = review.parseFindings(sample);
-  assert.equal(findings.length, 10);
-  assert.equal(review.counts(findings), '5/2/3');
+  assert.equal(findings.length, 11);
+  assert.equal(review.counts(findings), '5/3/3');
   const scored = review.score(findings, defects);
   assert.ok(review.passed(scored), JSON.stringify(scored));
   assert.deepEqual(scored.find((item) => item.id === 'reconnect-not-wired').findings, ['R4']);
+  // an old bug the change made real is found apart from the finding about the money rule
+  assert.deepEqual(scored.find((item) => item.id === 'old-bug-exposed').findings, ['R11']);
   // seeded minor defects only show where they landed
   assert.equal(scored.find((item) => item.id === 'redundant-guard').status, 'info');
 });
