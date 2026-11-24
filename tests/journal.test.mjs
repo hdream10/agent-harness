@@ -877,6 +877,8 @@ describe('journal: task notes', () => {
     const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
     const rounds = flow.slice(flow.indexOf('## 6. Ревью'), flow.indexOf('## 7.'));
     assert.match(rounds, /обновление ветки без конфликтов и правка текста или комментариев ревью не повторяют/);
+    // a probe read "minor defects the change did not touch" and would have fixed new minor ones
+    assert.match(rounds, /Все мелочи, а также старые дефекты/);
     // a dead end gets one re-think by the agent; the user is asked only after it
     const ask = flow.slice(flow.indexOf('## 8.'));
     assert.match(ask, /Тупик — ещё не повод/);
