@@ -867,6 +867,25 @@ describe('journal: task notes', () => {
     assert.match(rule, /решения прежнего не пересматривай, а его «тесты проходят» — не доказательство, прогони сам/);
   });
 
+  test('review stops at what a user would hit, and a dead end is re-thought before asking', () => {
+    // the owner: a task without the harness dragged on while review kept finding new small defects
+    const review = fs.readFileSync(path.join(plugin, 'skills', 'review', 'SKILL.md'), 'utf8');
+    assert.match(review, /\*\*Важное\*\* — регрессия или неправильное поведение, на которое наткнётся пользователь/);
+    assert.match(review, /Не можешь назвать, что сломается у пользователя или какое правило проекта нарушено, — это мелочь/);
+    assert.match(review, /Всё, что нашёл, — сразу/);
+    assert.match(review, /Новые блокеры или важное на третьем круге/);
+    const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
+    const rounds = flow.slice(flow.indexOf('## 6. Ревью'), flow.indexOf('## 7.'));
+    assert.match(rounds, /обновление ветки без конфликтов и правка текста или комментариев ревью не повторяют/);
+    // a dead end gets one re-think by the agent; the user is asked only after it
+    const ask = flow.slice(flow.indexOf('## 8.'));
+    assert.match(ask, /Тупик — ещё не повод/);
+    assert.match(ask, /запиши, что предполагали все попытки, и проверь это напрямую/);
+    assert.match(ask, /Перезаход один/);
+    assert.match(ask, /1\. Перезаход после тупика не помог/);
+    assert.equal(/зови пользователя/i.test(rounds), false);
+  });
+
   test('the review of notes names what holds each proposal and keeps texts short', () => {
     // the owner: every extra line of rules loads every agent and makes them worse
     const journal = fs.readFileSync(path.join(plugin, 'skills', 'journal', 'SKILL.md'), 'utf8');

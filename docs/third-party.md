@@ -17,6 +17,8 @@
 | [pstack](https://github.com/cursor/plugins/tree/main/pstack) | 0.15.48, коммит `ca782ed`, сверено 2026-11-24 | MIT, © 2026 Lauren Tan | correct, reflect: правка предлагается с уровнем, который её держит, текст — последним; разовое отбрасывается | `plugin/skills/journal/SKILL.md`, раздел «Разбор» |
 | | | | session-pickup: решения прежнего агента не пересматривать, его «проходит» — не доказательство | `plugin/skills/flow/SKILL.md`, передача роли |
 | | | | poteto-mode, правила ответа: у утверждения доказательство или пометка | `plugin/skills/flow/templates/report.md` |
+| | | | autopilot-full, swarm, shipping: блокирует только реальный вред; всё доказанное — за один круг; вердикт к патчу, а не к коммиту | `plugin/skills/review/SKILL.md`, `plugin/skills/flow/SKILL.md`, раздел «Ревью» |
+| | | | attack-the-premise: в тупике проверить общую предпосылку попыток, а не писать ещё одну правку | `plugin/skills/flow/SKILL.md`, раздел «Когда звать пользователя» |
 | Личный скилл `code-reviewer` | — | — | Политика доказательств, эвристики логики, глубина контекста | `plugin/skills/review/` |
 
-Не взято: brainstorming из Superpowers как обязательный шаг, полный цикл Spec Kit, BMAD целиком. Из pstack — пока всё остальное, включая правила остановки ревью: см. `docs/decisions.md`, 2026-11-24.
+Не взято: brainstorming из Superpowers как обязательный шаг, полный цикл Spec Kit, BMAD целиком. Из pstack — пока всё остальное: см. `docs/decisions.md`, 2026-11-24.
