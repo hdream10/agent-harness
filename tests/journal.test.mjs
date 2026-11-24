@@ -852,6 +852,19 @@ describe('journal: task notes', () => {
     assert.match(flow, /Одним ходом запусти разведку \(`harness:scout`\) и отправь пересказ/);
   });
 
+  test('the flow gives a role that has grown past 200k tokens to a new agent', () => {
+    // seen on the first real task: roles were continued up to 360k, and after every pause
+    // between rounds their whole context was written to the cache again
+    const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
+    const rule = flow.slice(flow.indexOf('**Продолжать или звать нового.**'));
+    assert.match(rule, /контекст агента больше 200 тысяч токенов/);
+    // the orchestrator is told where to see the size, and when the rule is checked
+    assert.match(rule, /`subagent_tokens`/);
+    assert.match(rule, /на границе заходов: работающего агента не прерывают/);
+    // a threshold in shares of the window never fired with a window of a million
+    assert.equal(/половин\S+ окна/.test(flow), false);
+  });
+
   test('the flow makes the orchestrator bring branches up to date on its own', () => {
     const flow = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'SKILL.md'), 'utf8');
     const start = flow.slice(flow.indexOf('## 1. Старт'), flow.indexOf('### Свежесть веток'));
