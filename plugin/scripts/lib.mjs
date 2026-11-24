@@ -149,6 +149,7 @@ export function onlyDocs(files) {
 // and the hook that reads its result may be given different TMPDIR values.
 export function stateDirs(state) {
   const key = crypto.createHash('sha256').update(state.gitDir).digest('hex').slice(0, 16);
+  /* node:coverage ignore next 2 */ // another platform: no getuid and no /tmp on Windows
   const user = typeof process.getuid === 'function' ? process.getuid() : 'user';
   const roots = process.platform === 'win32' ? [os.tmpdir()] : ['/tmp', os.tmpdir()];
   return [path.join(state.gitDir, 'harness'), ...[...new Set(roots)].map((root) => path.join(root, `harness-${user}`, key))];

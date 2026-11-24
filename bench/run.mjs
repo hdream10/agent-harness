@@ -109,9 +109,9 @@ function runOnce(task, taskDir, tool, variant, index, dryRun) {
       tokens_in: measured.tokens_in,
       tokens_out: measured.tokens_out,
       cost_usd: measured.cost_usd,
-      review_rounds: Number(/кругов ревью:\s*(\d+)/i.exec(measured.report)?.[1] ?? NaN) || null,
+      review_rounds: Number(/кругов ревью:\s*(\d+)/i.exec(measured.report)?.[1]) || null,
       escalated: /НУЖНО ТВОЁ РЕШЕНИЕ/.test(measured.report),
-      harness: sh('git', ['-C', REPO_ROOT, 'describe', '--always', '--dirty']).stdout.trim() || 'uncommitted',
+      harness: sh('git', ['-C', REPO_ROOT, 'describe', '--always', '--dirty']).stdout.trim(),
       at: new Date().toISOString(),
     };
   } finally {
@@ -131,7 +131,7 @@ function main(argv) {
   const runs = Number(option(argv, '--runs', '1'));
   const dryRun = argv.includes('--dry-run');
   const variants = variant === 'both' ? ['bare', 'plugin'] : [variant];
-  const resultsFile = path.join(REPO_ROOT, 'bench', 'results', `${new Date().toISOString().slice(0, 10)}.jsonl`);
+  const resultsFile = path.join(process.env.BENCH_RESULTS || path.join(REPO_ROOT, 'bench', 'results'), `${new Date().toISOString().slice(0, 10)}.jsonl`);
 
   for (let index = 1; index <= runs; index += 1) {
     for (const current of variants) {

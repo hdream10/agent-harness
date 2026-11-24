@@ -27,6 +27,12 @@ function sh(command, args, options = {}) {
   return spawnSync(command, args, { encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, ...options });
 }
 
+// Names of the failed tests in the output of `node --test`: tap ("not ok") or spec ("✖").
+export function failedTests(output) {
+  const names = [...output.matchAll(/^\s*(?:not ok \d+ - |✖ )(?!failing tests)(.+?)(?: \([\d.]+m?s\))?$/gm)].map((match) => match[1]);
+  return [...new Set(names)].join('; ');
+}
+
 export function prompt(variant) {
   const task = fs.readFileSync(path.join(HERE, 'task.md'), 'utf8').trim();
   return `${task}\n\n${fs.readFileSync(path.join(HERE, `${variant}.md`), 'utf8').trim()}`;
@@ -47,7 +53,7 @@ function runOnce(variant, index, dryRun) {
     const duration = Date.now() - started;
     let data = {};
     try {
-      data = JSON.parse(run.stdout || '{}');
+      data = JSON.parse(run.stdout);
     } catch {
       // not JSON: the hidden tests still decide
     }
@@ -58,7 +64,7 @@ function runOnce(variant, index, dryRun) {
       variant,
       run: index,
       pass: check.status === 0,
-      failed: (check.stdout.match(/^not ok .*$/gm) || []).join('; '),
+      failed: failedTests(check.stdout),
       turns: data.num_turns ?? null,
       duration_ms: duration,
       tokens: ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'].reduce((sum, key) => sum + (usage[key] || 0), 0),
@@ -78,7 +84,7 @@ function main(argv) {
   const variant = option(argv, '--variant', 'both');
   const dryRun = argv.includes('--dry-run');
   const variants = variant === 'both' ? ['plain', 'map'] : [variant];
-  const resultsFile = path.join(REPO_ROOT, 'bench', 'results', `contract-${new Date().toISOString().slice(0, 10)}.jsonl`);
+  const resultsFile = path.join(process.env.BENCH_RESULTS || path.join(REPO_ROOT, 'bench', 'results'), `contract-${new Date().toISOString().slice(0, 10)}.jsonl`);
   for (let index = 1; index <= runs; index += 1) {
     for (const current of variants) {
       const row = runOnce(current, index, dryRun);

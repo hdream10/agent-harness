@@ -105,7 +105,7 @@ function runOnce(variant, ref, index, defects, { dryRun, uncommitted, diff }) {
     const run = sh('claude', args, { cwd: repo, input: '' });
     let data = {};
     try {
-      data = JSON.parse(run.stdout || '{}');
+      data = JSON.parse(run.stdout);
     } catch {
       // not JSON: the report stays empty and the run fails below
     }
@@ -155,7 +155,7 @@ function main(argv) {
   const diff = option(argv, '--diff', null);
   const { defects } = JSON.parse(fs.readFileSync(path.join(HERE, 'expected.json'), 'utf8'));
   const variants = base ? [['base', base], ['current', null]] : [['current', null]];
-  const resultsFile = path.join(REPO_ROOT, 'bench', 'results', `review-${new Date().toISOString().slice(0, 10)}.jsonl`);
+  const resultsFile = path.join(process.env.BENCH_RESULTS || path.join(REPO_ROOT, 'bench', 'results'), `review-${new Date().toISOString().slice(0, 10)}.jsonl`);
 
   const rows = [];
   for (let index = 1; index <= runs; index += 1) {

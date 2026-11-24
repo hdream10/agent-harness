@@ -46,9 +46,11 @@ try {
 if (process.env.HARNESS_JOURNAL !== 'off') {
   try {
     spawn(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'journal.mjs'), 'collect'], { detached: true, stdio: 'ignore' }).unref();
+    /* node:coverage disable */ // spawning node itself fails only when the system is out of processes
   } catch {
     // the journal is optional
   }
+  /* node:coverage enable */
 }
 
 if (parts.length) {

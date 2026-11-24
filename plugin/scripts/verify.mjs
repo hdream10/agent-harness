@@ -54,13 +54,11 @@ function recordedCommands(info) {
 }
 
 // The nearest lockfile from the directory up to the repository root.
-function lockfile(dir, top) {
-  for (let current = dir; ; current = path.dirname(current)) {
-    for (const [name, pm] of LOCKFILES) {
-      if (fs.existsSync(path.join(current, name))) return { pm, file: path.join(current, name) };
-    }
-    if (current === top || current === path.dirname(current)) return null;
+function lockfile(current, top) {
+  for (const [name, pm] of LOCKFILES) {
+    if (fs.existsSync(path.join(current, name))) return { pm, file: path.join(current, name) };
   }
+  return current === top || current === path.dirname(current) ? null : lockfile(path.dirname(current), top);
 }
 
 const packageManager = (dir, top) => lockfile(dir, top)?.pm || 'npm';
@@ -164,6 +162,7 @@ function main(argv) {
       env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
     });
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
+    /* node:coverage ignore next */ // an error comes only when sh is missing or the output passes 256 MB
     const output = `${res.stdout || ''}${res.error ? `\n${res.error.message}` : ''}`;
     const logFile = logDir ? path.join(logDir, `verify-${step.label}.log`) : null;
     if (logFile) fs.writeFileSync(logFile, output);

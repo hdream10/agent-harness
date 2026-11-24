@@ -1,0 +1,8 @@
+{
+  "name": "agent-harness",
+  "private": true,
+  "description": "Development harness for Claude Code and Codex. No third-party packages.",
+  "scripts": {
+    "test": "node tests/coverage.mjs"
+  }
+}

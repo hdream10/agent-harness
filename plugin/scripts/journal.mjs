@@ -44,6 +44,7 @@ const add = (sum, part) => {
 const roleName = (raw) => String(raw || 'subagent').replace(/^harness[:-]/, '');
 const isHarnessRole = (raw) => /^harness[:-]/.test(String(raw || ''));
 const iso = (time) => (Number.isFinite(time) ? new Date(time).toISOString() : null);
+/* node:coverage ignore next */ // another platform: no /tmp on Windows
 const TMP_ROOTS = process.platform === 'win32' ? [os.tmpdir()] : [...new Set(['/tmp', os.tmpdir()])];
 const tilde = (file) => (file && file.startsWith(os.homedir()) ? `~${file.slice(os.homedir().length)}` : file);
 
@@ -593,6 +594,7 @@ export function checkNote(note) {
 // The journal folder first; a temp folder when a sandbox closes the home folder for
 // writing. The next collection moves such notes into the journal.
 function noteDirs(env, tmpRoots) {
+  /* node:coverage ignore next */ // another platform: no getuid on Windows
   const user = typeof process.getuid === 'function' ? process.getuid() : 'user';
   return [path.join(journalDir(env), 'notes'), ...tmpRoots.map((root) => path.join(root, `harness-${user}`, 'notes'))];
 }
@@ -858,7 +860,7 @@ export function render(sessions, { since = 0, repo = '', all = false } = {}) {
 const sessionOf = (sessions) => {
   const index = new Map();
   for (const session of sessions) {
-    for (const thread of session.threads || [session.session]) index.set(`${session.tool}:${thread}`, session);
+    for (const thread of session.threads) index.set(`${session.tool}:${thread}`, session);
   }
   return (note) => index.get(`${note.tool}:${note.session}`) || null;
 };
@@ -872,7 +874,7 @@ export function renderNotes(sessions, notes, { since = 0, repo = '' } = {}) {
   const items = (title, lines) => (lines.length ? [`  ${title}:`, ...lines.map((line) => `    - ${line}`)] : []);
   for (const note of picked) {
     const session = find(note);
-    const head = [minute(Date.parse(note.at)), note.tool, note.repo, note.branch, NOTE_TYPES[note.type] || note.type, NOTE_OUTCOMES[note.outcome] || note.outcome, `режимы: ${note.modes.join(', ')}`];
+    const head = [minute(Date.parse(note.at)), note.tool, note.repo, note.branch, NOTE_TYPES[note.type], NOTE_OUTCOMES[note.outcome], `режимы: ${note.modes.join(', ')}`];
     out.push('', head.filter(Boolean).join(' · '));
     out.push(`  Задача: ${note.task}`);
     out.push(`  Структура: репозиториев ${note.scope.repos}; пакеты: ${note.scope.packages.join(', ') || 'нет'}; файлов ${note.scope.files}. ${note.scope.shape}`);
@@ -918,7 +920,7 @@ export function renderSession(session, notes = []) {
     if (inside) out.push(`  запреты внутри команд (хук остановил то, что команда запускала сама, например тест проекта): ${inside}`);
     out.push(`  проверок запущено: ${session.verify || 0} · ошибок инструментов: ${session.errors || 0} · вопросов пользователю: ${session.questions || 0}`);
   }
-  const steps = session.steps || [];
+  const steps = session.steps;
   if (steps.length) {
     out.push('', 'РОЛИ');
     out.push(
@@ -1027,7 +1029,7 @@ export function renderLimits(records, { since = 0 } = {}) {
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(item);
     }
-    out.push('', `ОКНО ${minute(window.start)} → ${clock(window.end)} · лимит (${window.kind || 'без названия'}) сработал в ${clock(window.at)} · всего ≈ $${money(whole)}`);
+    out.push('', `ОКНО ${minute(window.start)} → ${clock(window.end)} · лимит (${window.kind}) сработал в ${clock(window.at)} · всего ≈ $${money(whole)}`);
     const lines = [...groups.values()]
       .sort((a, b) => sum(b) - sum(a))
       .map((items) => {
@@ -1079,6 +1081,7 @@ function noteCommand() {
     console.error(problems.join('\n'));
     return 2;
   }
+  /* node:coverage ignore next */ // every folder closed, /tmp included: not something a test may do to the machine
   console.log(writeNote(note) ? 'journal: разбор записан' : 'journal: разбор записать некуда (всё закрыто на запись). Упомяни это в отчёте.');
   return 0;
 }
@@ -1104,7 +1107,7 @@ async function main(argv) {
   const all = argv.includes('--all');
   const wanted = option('--session');
   if (wanted) {
-    const found = sessions.filter((session) => (session.threads || [session.session]).some((id) => id.startsWith(wanted)));
+    const found = sessions.filter((session) => session.threads.some((id) => id.startsWith(wanted)));
     if (found.length !== 1) {
       console.error(found.length ? `journal: под «${wanted}» подходит несколько сессий, уточни` : `journal: сессии «${wanted}» в журнале нет`);
       return 2;

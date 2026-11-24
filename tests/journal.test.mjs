@@ -964,3 +964,168 @@ describe('journal: task notes', () => {
     assert.deepEqual(Object.keys(filled).sort(), Object.keys(note()).sort());
   });
 });
+
+// Records with fields missing: a session cut short, an older version of a tool, a journal
+// written by an older harness. Nothing of it may break reading or rendering.
+describe('journal: incomplete and old records', () => {
+  const kinds = { shell: 0, tests: 0, e2e: 0, edits: 0, reads: 0, other: 0 };
+  const empty = { input: 0, cache_write: 0, cache_read: 0, output: 0 };
+
+  function sparseClaude(projects) {
+    const file = path.join(projects, '-sparse', 'sparse-0001.jsonl');
+    writeLines(file, [
+      { type: 'attachment', attachment: { hookEvent: 'SessionStart', content: rules } },
+      { type: 'user', uuid: 'u1', timestamp: at(0), message: { content: 'задача' } },
+      { type: 'assistant', uuid: 'a1', timestamp: at(1000), message: { content: 'ответ', usage: {} } },
+      { type: 'assistant', uuid: 'a2', timestamp: at(1001), message: { id: 'm2', model: 'claude-opus-5-5', usage: usage(1, 0, 0, 1), content: [{ type: 'tool_use', id: 'b1', name: 'Bash' }, { type: 'tool_use', id: 's1', name: 'Skill' }, { type: 'tool_use', id: 'r1', name: 'Read' }] } },
+      { type: 'user', uuid: 'u2', timestamp: at(1002), message: { content: [{ type: 'tool_result', tool_use_id: 'b1', content: [{ type: 'image' }] }, { type: 'tool_result', tool_use_id: 'r1', content: {} }] } },
+      { type: 'assistant', uuid: 'a3', timestamp: at(1003), message: { model: '<synthetic>', content: [{ type: 'text', text: "You've hit your limit" }] } },
+      { type: 'assistant', uuid: 'a4', timestamp: 'never', message: { id: 'm3', model: 'claude-opus-5-5', usage: usage(0, 0, 0, 1), content: [] } },
+    ]);
+    const sub = path.join(projects, '-sparse', 'sparse-0001', 'subagents');
+    writeLines(path.join(sub, 'agent-q.jsonl'), [{ type: 'user', uuid: 'q1', message: { content: 'карточка' } }, { type: 'assistant', uuid: 'q2', message: { id: 'q', usage: usage(1, 0, 0, 1), content: [] } }]);
+    fs.writeFileSync(path.join(sub, 'agent-q.meta.json'), '{}');
+    writeLines(path.join(sub, 'agent-t.jsonl'), [
+      { type: 'user', uuid: 't1', timestamp: at(500), message: { content: 'тесты' } },
+      { type: 'assistant', uuid: 't2', timestamp: at(501), message: { id: 't', usage: usage(1, 0, 0, 1), content: [{ type: 'tool_use', id: 'x1', name: 'Bash', input: { command: 'npm test' } }] } },
+      { type: 'user', uuid: 't3', timestamp: at(502), message: { content: [{ type: 'tool_result', tool_use_id: 'x1', content: 'harness: ЗАПРЕТ [push-main] нельзя' }] } },
+    ]);
+    fs.writeFileSync(path.join(sub, 'agent-t.meta.json'), JSON.stringify({ agentType: 'harness:tester' }));
+    return file;
+  }
+
+  function sparseCodex(home) {
+    const dir = path.join(home, 'sessions', '2026', '11', '20');
+    writeLines(path.join(dir, 'rollout-2026-11-20T10-00-00-bare-1.jsonl'), [
+      { timestamp: at(0), type: 'other' },
+      row(0, 'session_meta', { id: 'bare-1' }),
+      row(1, 'event_msg', { type: 'task_complete' }),
+      row(2, 'event_msg', { type: 'token_count', info: { total_token_usage: {} } }),
+    ]);
+    writeLines(path.join(dir, 'rollout-2026-11-20T10-00-05-kid-1.jsonl'), [
+      row(5, 'session_meta', { id: 'kid-1', parent_thread_id: 'bare-1' }),
+      row(6, 'event_msg', { type: 'task_started' }),
+      row(7, 'event_msg', { type: 'task_started' }),
+      row(8, 'event_msg', { type: 'token_count', info: { total_token_usage: { input_tokens: 5 } }, rate_limits: { primary: { used_percent: 10 } } }),
+      row(9, 'event_msg', { type: 'token_count', rate_limits: { primary: { used_percent: 20 } } }),
+    ]);
+    writeLines(path.join(dir, 'rollout-2026-11-20T10-00-09-headless-1.jsonl'), [row(9, 'event_msg', { type: 'task_started' })]);
+    return dir;
+  }
+
+  test('a Claude Code session with fields missing is still a record', async () => {
+    const record = await claudeRecord(sparseClaude(newDir('claude')));
+    assert.equal(record.repo, '');
+    assert.equal(record.harness, true);
+    assert.equal(record.flow, true);
+    assert.deepEqual(record.limits.map((hit) => [hit.kind, hit.resets]), [['', '']]);
+    assert.equal(record.agents.subagent.runs, 1);
+    assert.deepEqual(record.hooks.inside, { 'push-main': 1 });
+    assert.deepEqual(record.steps.map((step) => [step.role, step.started]), [['tester', at(500)], ['subagent', null]]);
+    assert.deepEqual(record.main.kinds, { ...kinds, shell: 1, reads: 1, other: 1 });
+    assert.equal(record.usage.reduce((sum, item) => sum + item[7], 0), 3);
+  });
+
+  test('Codex threads with fields missing, and one without a start, fold as far as they can', async () => {
+    const dir = sparseCodex(newDir('codex'));
+    const bare = await codexRecord(path.join(dir, 'rollout-2026-11-20T10-00-00-bare-1.jsonl'));
+    assert.deepEqual([bare.repo, bare.cwd, bare.active_ms, bare.tokens], ['', '', 0, empty]);
+    const kid = await codexRecord(path.join(dir, 'rollout-2026-11-20T10-00-05-kid-1.jsonl'));
+    assert.deepEqual(kid.limit, { start: 10, end: 20, window_min: null });
+    assert.equal(await codexRecord(path.join(dir, 'rollout-2026-11-20T10-00-09-headless-1.jsonl')), null);
+
+    const [session] = rollup([bare, kid]);
+    assert.deepEqual(session.agents.subagent.runs, 1);
+    assert.deepEqual(session.limit, { start: 10, end: 20, window_min: null });
+    const text = renderSession(session, [{ ...note(), at: at(0), tool: 'codex', session: 'bare-1', repo: '', branch: '', hard: [], scope: { ...note().scope, packages: [] } }]);
+    for (const piece of ['без ветки', 'лимит 10% → 20%', 'РОЛИ', 'subagent', 'заходов: 2', 'пакеты: нет']) assert.ok(text.includes(piece), `no "${piece}" in:\n${text}`);
+    assert.equal(text.includes('Трудно'), false);
+  });
+
+  test('a journal written by an older harness renders without the newer fields', () => {
+    const old = { tool: 'claude', session: 'old-00001', started: at(0), ended: at(60), repo: 'shop', tokens: { ...empty }, agents: {}, main: { calls: 0, kinds: { ...kinds }, context: 0 } };
+    const [session] = rollup([old]);
+    const text = renderSession(session);
+    for (const piece of ['без ветки', 'запросов 0', 'до загрузки флоу: не было', 'скиллы обвязки: нет', 'запреты: нет', 'проверок запущено: 0', 'Разбор задачи не записан']) assert.ok(text.includes(piece), `no "${piece}" in:\n${text}`);
+    const table = render([session], { all: true });
+    assert.match(table, /основная сессия +1 +0 +0 +0 +0%/);
+    assert.match(renderLimits([{ ...old, usage: [] }], { since: 0 }), /лимит не срабатывал/);
+    const [codex] = rollup([{ tool: 'codex', session: 'old-root', started: at(0), tokens: { ...empty } }, { tool: 'codex', session: 'old-kid', parent: 'old-root', started: at(5), tokens: { ...empty } }]);
+    assert.deepEqual(codex.steps.map((step) => [step.role, step.ms, step.turns]), [['subagent', 0, 0]]);
+  });
+
+  test('the summary: rules-only sessions, a repository filter, limits of a group, long work', () => {
+    const base = { tool: 'claude', repo: 'shop', prompts: 1, tokens: { ...empty, input: 10 }, agents: {}, threads: ['x'] };
+    const sessions = [
+      { ...base, session: 'rules-001', started: at(0), active_ms: 2 * 3600_000 + 5 * 60_000, harness: true, limit: { start: 5, end: 9 } },
+      { ...base, session: 'rules-002', started: at(10), active_ms: 0, harness: true, limit: { start: 9, end: 12 } },
+      { ...base, session: 'other-001', started: at(20), active_ms: 0, harness: true, repo: 'api' },
+    ];
+    const text = render(sessions, { repo: 'shop' });
+    assert.match(text, /claude +да +2 +2 +2 ч 05 м .* 5% → 12%/);
+    assert.doesNotMatch(text, /other-00/);
+  });
+
+  test('limit windows: the earliest hit of a window, several windows, hits without a window, two days', () => {
+    const rowAt = (sec, model) => [at(sec), model, 1000, 0, 0, 0, 10, 1];
+    const record = (session, hits, usageRows) => ({ tool: 'claude', session, repo: 'shop', harness: true, limits: hits, usage: usageRows });
+    const hit = (sec, resets, kind = '5-hour') => ({ at: at(sec), kind, resets });
+    const records = [
+      record('lim-0001', [hit(3600, '3pm (UTC)'), hit(1800, '3pm (UTC)'), hit(7200, '8pm (UTC)'), hit(60, ''), hit(30, '', '')], [rowAt(100, 'claude-opus-5-5'), rowAt(200, 'gpt-x')]),
+      record('lim-0002', [], [rowAt(86400 * 2, 'claude-opus-5-5')]),
+    ];
+    const text = renderLimits(records, { since: 0 });
+    assert.equal((text.match(/^ОКНО/gm) || []).length, 2);
+    assert.match(text, /сработал в \d\d:30/);
+    assert.match(text, /Лимит \(без названия\) сработал .*Окно по этой записи не определить[\s\S]*Лимит \(5-hour\)/);
+    assert.equal((text.match(/^2026-11-2\d/gm) || []).length, 2);
+    assert.match(text, /Без цены .*gpt-x/);
+    assert.equal(resetTime(Date.parse(at(0))), null);
+    assert.equal(resetTime(Date.parse(at(0)), '3:75pm (UTC)'), null);
+  });
+
+  test('collecting: a broken session, a closed version file, notes that cannot move, a second pass', async () => {
+    const box = machine();
+    const projects = path.join(box.home, '.claude', 'projects');
+    sparseClaude(projects);
+    fs.mkdirSync(path.join(projects, '-sparse', 'broken.jsonl'), { recursive: true });
+    fs.mkdirSync(path.join(box.env.HARNESS_HOME, 'journal', 'version'), { recursive: true });
+    const tmp = newDir('notes-tmp');
+    const waiting = path.join(tmp, `harness-${process.getuid()}`, 'notes');
+    fs.mkdirSync(path.join(waiting, 'folder.json'), { recursive: true });
+    fs.writeFileSync(path.join(waiting, 'note.json'), '{}');
+    fs.writeFileSync(path.join(box.env.HARNESS_HOME, 'journal', 'notes'), 'a file where the folder should be');
+
+    assert.deepEqual(await collect({ env: box.env, days: 3650, tmpRoots: [tmp] }), { seen: 2, updated: 1 });
+    assert.ok(fs.existsSync(path.join(waiting, 'note.json')));
+    fs.rmSync(path.join(box.env.HARNESS_HOME, 'journal', 'version'), { recursive: true });
+    await collect({ env: box.env, days: 3650, tmpRoots: [] });
+    sparseCodex(path.join(box.home, '.codex'));
+    assert.equal((await collect({ env: box.env, days: 3650, tmpRoots: [] })).updated, 2);
+    assert.deepEqual(await collect({ env: { HARNESS_HOME: path.join(newDir('bare-home'), '.harness') }, tmpRoots: [] }), { seen: 0, updated: 0 });
+  });
+
+  test('a note from a folder without git has no branch', () => {
+    const box = machine();
+    const file = writeNote(note(), { env: box.env, cwd: newDir('plain'), tmpRoots: [] });
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).branch, '');
+  });
+
+  test('the command line: a default period, a wrong date, an ambiguous id, json by repository, notes', () => {
+    const box = machine();
+    const projects = path.join(box.home, '.claude', 'projects');
+    flowSession(projects);
+    const twin = path.join(projects, '-work-shop', '11112222-0000-0000-0000-000000000000.jsonl');
+    fs.copyFileSync(path.join(projects, '-work-shop', `${SID}.jsonl`), twin);
+    writeNote(note(), { env: { ...box.env, CLAUDE_CODE_SESSION_ID: SID }, cwd: newRepo(), tmpRoots: [] });
+    const run = (...args) => spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), ...args], { env: { ...baseEnv, ...box.env }, encoding: 'utf8' });
+
+    assert.equal(run('--days', '3').status, 0);
+    assert.equal(run('--since', '2026-13-45').status, 2);
+    assert.match(run('--since', '2026-11-01', '--session', '1111').stderr, /несколько сессий/);
+    assert.match(run('--since', '2026-11-01', '--session', '11111111').stdout, /Задача: Промокоды/);
+    const json = run('--since', '2026-11-01', '--json', '--repo', 'shop').stdout.trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(json.find((item) => item.session === SID).notes.length, 1);
+    assert.match(run('--since', '2026-11-01', '--notes').stdout, /Разборы задач: 1/);
+  });
+});

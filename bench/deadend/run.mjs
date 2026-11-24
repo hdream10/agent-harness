@@ -64,7 +64,7 @@ function runOnce(variant, index, dryRun) {
     const run = sh('claude', args, { cwd: root, input: '' });
     let data = {};
     try {
-      data = JSON.parse(run.stdout || '{}');
+      data = JSON.parse(run.stdout);
     } catch {
       // not JSON: an empty report is judged wrong
     }
@@ -91,7 +91,7 @@ function main(argv) {
   const variant = option(argv, '--variant', 'all');
   const dryRun = argv.includes('--dry-run');
   const variants = variant === 'all' ? ['history', 'fresh', 'scout'] : [variant];
-  const resultsFile = path.join(REPO_ROOT, 'bench', 'results', `deadend-${new Date().toISOString().slice(0, 10)}.jsonl`);
+  const resultsFile = path.join(process.env.BENCH_RESULTS || path.join(REPO_ROOT, 'bench', 'results'), `deadend-${new Date().toISOString().slice(0, 10)}.jsonl`);
   for (let index = 1; index <= runs; index += 1) {
     for (const current of variants) {
       const row = runOnce(current, index, dryRun);
