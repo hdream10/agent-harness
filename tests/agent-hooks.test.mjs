@@ -394,6 +394,21 @@ describe('session start, verify and the stop hook', () => {
       assert.match(check.stdout, /ПРОЙДЕН \(1 из 1\)/);
     });
 
+    // Seen on a real task: the root script "tsc" was the compiler under a short name, the
+    // real type check called it with arguments, and the bare run gave thousands of false errors.
+    test('a script other scripts call with arguments is a tool, not a check', () => {
+      const list = (scripts) => {
+        const repo = newRepo();
+        write(repo, 'package.json', JSON.stringify({ name: 'x', scripts }));
+        return runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
+      };
+      const alias = list({ lint: 'eslint .', 'lint:ts': 'yarn tsc -b tsconfig.lint.json', tsc: 'node ./node_modules/typescript/bin/tsc', test: 'node --test' });
+      assert.match(alias, /lint: npm run lint/);
+      assert.doesNotMatch(alias, /types:/);
+      assert.match(list({ lint: 'eslint .', tsc: 'tsc --noEmit', test: 'node --test' }), /types: npm run tsc/);
+      assert.match(list({ typecheck: 'yarn tsc --noEmit', tsc: 'tsc', test: 'node --test' }), /types: npm run typecheck/);
+    });
+
     test('a recorded install alone leaves the checks to the project', () => {
       const repo = project();
       record(repo, 'install: make deps\n');
@@ -456,6 +471,10 @@ describe('session start, verify and the stop hook', () => {
       // a plain failure of the code gets no such hint
       const code = withTest('node -e "process.exit(1)"');
       assert.doesNotMatch(out(code), /окружени/);
+      // nor does a missing file of the project itself, whatever alias it is imported by
+      const own = withTest('node -e "console.log(\\"src/a.ts(1,1): error TS2307: Cannot find module \'@/shared/ui\' or its corresponding type declarations.\\"); process.exit(1)"');
+      assert.match(out(own), /НЕ ПРОЙДЕН/);
+      assert.doesNotMatch(out(own), /окружени/);
     });
   });
 

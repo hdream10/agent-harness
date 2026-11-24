@@ -33,6 +33,8 @@ const INSTALL = { pnpm: 'pnpm install --frozen-lockfile', yarn: 'yarn install --
 const INSTALLED = ['node_modules/.yarn-integrity', 'node_modules/.yarn-state.yml', 'node_modules/.package-lock.json', 'node_modules/.modules.yaml'];
 // Output of a check that never reached the code: the dependencies are missing or incomplete.
 const BROKEN_SETUP = /Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND|does not provide an export named|command not found|: not found$|Couldn't find the node_modules state file/m;
+// A path the project maps itself ('./x', '@/x', '~/x', '#x') is its own code, not a package.
+const OWN_MODULE = /Cannot find module '(?:\.|@\/|~\/|#)/;
 
 function recordedCommands(info) {
   if (!info) return null;
@@ -111,8 +113,15 @@ function setupTrouble(dir, top, outputs) {
   if (wants && !fs.existsSync(path.join(root, 'node_modules')) && !fs.existsSync(path.join(root, '.pnp.cjs'))) return 'зависимости не установлены: нет node_modules';
   const marker = INSTALLED.map((name) => path.join(root, name)).find((file) => fs.existsSync(file));
   if (lock && marker && fs.statSync(lock.file).mtimeMs > fs.statSync(marker).mtimeMs) return `${path.basename(lock.file)} новее установленных зависимостей`;
-  const line = outputs.join('\n').split('\n').find((text) => BROKEN_SETUP.test(text));
+  const line = outputs.join('\n').split('\n').find((text) => BROKEN_SETUP.test(text) && !OWN_MODULE.test(text));
   return line ? `ошибка похожа на неполную установку зависимостей («${line.trim().slice(0, 160)}»)` : null;
+}
+
+// A script that other scripts call with arguments is the tool itself under a short name
+// ("tsc": "node …/bin/tsc", used as "yarn tsc -b tsconfig.lint.json"), not a check.
+function isToolAlias(scripts, name) {
+  const called = new RegExp(`\\b(?:yarn|pnpm|bun)(?:\\s+run)?\\s+${name}\\s+-|\\bnpm\\s+run\\s+${name}\\s+--\\s`);
+  return Object.entries(scripts).some(([other, body]) => other !== name && called.test(String(body)));
 }
 
 function detectedCommands(dir, top) {
@@ -124,7 +133,7 @@ function detectedCommands(dir, top) {
   const pm = packageManager(dir, top || dir);
   const steps = [];
   if (scripts.lint) steps.push({ label: 'lint', command: `${pm} run lint` });
-  const types = TYPE_SCRIPTS.find((name) => scripts[name]);
+  const types = TYPE_SCRIPTS.find((name) => scripts[name] && !isToolAlias(scripts, name));
   if (types) steps.push({ label: 'types', command: `${pm} run ${types}` });
   if (scripts.test && !/no test specified/.test(scripts.test)) steps.push({ label: 'test', command: `${pm} run test` });
   return steps.length ? { steps, source: manifestPath } : null;
