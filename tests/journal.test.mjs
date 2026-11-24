@@ -863,6 +863,21 @@ describe('journal: task notes', () => {
     assert.match(rule, /на границе заходов: работающего агента не прерывают/);
     // a threshold in shares of the window never fired with a window of a million
     assert.equal(/половин\S+ окна/.test(flow), false);
+    // the new agent builds on the old one's decisions but proves the result itself
+    assert.match(rule, /решения прежнего не пересматривай, а его «тесты проходят» — не доказательство, прогони сам/);
+  });
+
+  test('the review of notes names what holds each proposal and keeps texts short', () => {
+    // the owner: every extra line of rules loads every agent and makes them worse
+    const journal = fs.readFileSync(path.join(plugin, 'skills', 'journal', 'SKILL.md'), 'utf8');
+    const review = journal.slice(journal.indexOf('## Разбор'), journal.indexOf('## Одна сессия'));
+    assert.match(review, /хук или скрипт, тест, строка в правилах\. Текст — последним/);
+    assert.match(review, /предлагай уровень выше, а не ещё одну фразу/);
+    assert.match(review, /Новый текст сначала ищет, что заменить или убрать/);
+    assert.match(review, /Отбрось разовое/);
+    // a report written by the agent that did the work marks what it did not prove
+    const report = fs.readFileSync(path.join(plugin, 'skills', 'flow', 'templates', 'report.md'), 'utf8');
+    assert.match(report, /доказательство \(команда, файл и строка\) или пометка «вывод» или «догадка»/);
   });
 
   test('the flow makes the orchestrator bring branches up to date on its own', () => {

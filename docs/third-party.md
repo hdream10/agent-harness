@@ -14,6 +14,9 @@
 | [Spec Kit](https://github.com/github/spec-kit) | 1.4.4.dev0, коммит `a4d5712` | MIT, © GitHub, Inc. | constitution-template: набор разделов файла принципов | `plugin/skills/docs-sync/templates/AGENTS.md` |
 | [Conduct](https://github.com/twbrandon7/spec-kit-conduct-ext) (расширение Spec Kit) | 1.0.1 | MIT | Фазы через саб-агентов, чтобы не засорять контекст | карточка задачи: `plugin/skills/flow/templates/card.md` |
 | [BMAD](https://github.com/bmad-code-org/BMAD-METHOD) | коммит `e435a22` | MIT, © 2025 BMad Code, LLC | Только для сверки: лёгкий путь для мелких задач | уже есть как правка без ролей |
+| [pstack](https://github.com/cursor/plugins/tree/main/pstack) | 0.15.48, коммит `ca782ed`, сверено 2026-11-24 | MIT, © 2026 Lauren Tan | correct, reflect: правка предлагается с уровнем, который её держит, текст — последним; разовое отбрасывается | `plugin/skills/journal/SKILL.md`, раздел «Разбор» |
+| | | | session-pickup: решения прежнего агента не пересматривать, его «проходит» — не доказательство | `plugin/skills/flow/SKILL.md`, передача роли |
+| | | | poteto-mode, правила ответа: у утверждения доказательство или пометка | `plugin/skills/flow/templates/report.md` |
 | Личный скилл `code-reviewer` | — | — | Политика доказательств, эвристики логики, глубина контекста | `plugin/skills/review/` |
 
-Не взято: brainstorming из Superpowers как обязательный шаг, полный цикл Spec Kit, BMAD целиком.
+Не взято: brainstorming из Superpowers как обязательный шаг, полный цикл Spec Kit, BMAD целиком. Из pstack — пока всё остальное, включая правила остановки ревью: см. `docs/decisions.md`, 2026-11-24.

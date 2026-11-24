@@ -308,4 +308,4 @@ node --test "tests/*.test.mjs"
 
 [MIT](LICENSE).
 
-Отдельные идеи взяты из Superpowers, Spec Kit, Conduct и BMAD (все под MIT) и переписаны под правила harness. Источники и версии перечислены в [docs/third-party.md](docs/third-party.md).
+Отдельные идеи взяты из Superpowers, Spec Kit, Conduct, BMAD и pstack (все под MIT) и переписаны под правила harness. Источники и версии перечислены в [docs/third-party.md](docs/third-party.md).
