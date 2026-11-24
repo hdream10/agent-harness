@@ -22,6 +22,15 @@ harness_agent_session() {
   [ -n "${AI_AGENT:-}${CLAUDECODE:-}${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}" ]
 }
 
+# A repository in a directory of this machine is not the remote: the project's own tests
+# build such "remotes" in temporary folders. Locally the agent is free; a URL is guarded.
+harness_local_target() {
+  case "$1" in
+    *://*) return 1 ;;
+  esac
+  [ -d "$1" ]
+}
+
 _harness_listed() {
   tr ', ' '\n\n' | grep -qxF -e all -e "$1"
 }

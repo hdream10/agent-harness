@@ -155,6 +155,18 @@ function checkBypass(raw, gitCalls) {
 
 const PUSH_OPTS_WITH_VALUE = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 
+// A repository in a directory of this machine is not the remote (the same rule as in
+// git-hooks/checks/lib.sh): only a URL is guarded.
+function localTarget(remote, cwd) {
+  const target = gitOut(['remote', 'get-url', '--push', remote], cwd) || remote;
+  if (target.includes('://')) return false;
+  try {
+    return fs.statSync(path.resolve(cwd, target)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function checkPush(call) {
   const positional = [];
   let force = false;
@@ -172,6 +184,7 @@ function checkPush(call) {
   if (refspecs.some((spec) => spec.startsWith('+'))) force = true;
   // ":branch" pushes nothing into the branch, which deletes it
   if (refspecs.some((spec) => spec.startsWith(':'))) remove = true;
+  if (localTarget(remote, call.cwd)) return null;
   if (force && !isAllowed('force-push', call.cwd)) {
     return { rule: 'force-push', reason: 'Force push запрещён: он перезаписывает чужую историю. Добавь новый коммит вместо переписывания или позови человека.' };
   }

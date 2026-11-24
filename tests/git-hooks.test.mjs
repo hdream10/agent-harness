@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { after, describe, test } from 'node:test';
 import { agentMarkers, cleanup, commit, commitOk, git, newDir, newRemotePair, newRepo, remove, write } from './helpers.mjs';
 
@@ -306,7 +307,7 @@ describe('pre-push', () => {
     const repo = newRepo();
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
-    git(repo, ['remote', 'add', 'origin', remote]);
+    git(repo, ['remote', 'add', 'origin', pathToFileURL(remote).href]);
     blocked(git(repo, ['push', '-q', '-u', 'origin', 'main'], agent), 'push-main');
     passed(git(repo, ['push', '-q', '-u', 'origin', 'main']));
   });
@@ -345,13 +346,25 @@ describe('pre-push', () => {
   });
 
   test('the default branch is asked from the remote when origin/HEAD is not recorded', () => {
-    const { remote } = newRemotePair('develop');
+    const { url } = newRemotePair('develop');
     const repo = newRepo();
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
-    git(repo, ['remote', 'add', 'origin', remote]);
+    git(repo, ['remote', 'add', 'origin', url]);
     assert.notEqual(git(repo, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD']).status, 0);
     blocked(git(repo, ['push', '-q', '--force', 'origin', 'main:develop'], agent), 'push-main');
+  });
+
+  // Seen on a real task: the project's own test pushed main into a "remote" it had just
+  // created in a temporary folder, and the hook stopped it as a push to the default branch.
+  test('a repository in a directory of this machine is not the remote', () => {
+    const { repo, remote } = newRemotePair('main');
+    git(repo, ['remote', 'set-url', 'origin', remote]);
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    passed(git(repo, ['push', '-q', 'origin', 'main'], agent));
+    git(repo, ['commit', '-q', '--amend', '-m', 'feat: a again']);
+    passed(git(repo, ['push', '-q', '--force', 'origin', 'main'], agent));
   });
 
   test('an agent session cannot force push', () => {

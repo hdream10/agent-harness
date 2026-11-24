@@ -1,13 +1,15 @@
 #!/bin/sh
 # harness pre-push: an agent session does not push to the remote's default branch, does not
 # force push and deletes nothing on the remote; nobody publishes commits with AI signatures.
-# Local branches are the agent's own business: only the remote is guarded here.
+# Local branches are the agent's own business: only the remote is guarded here, and a
+# repository in a directory of this machine is not the remote.
 # Usage (git hook protocol): pre-push <remote> <url>, ref updates on stdin.
 . "$(dirname -- "$0")/lib.sh"
 
 _pp_remote=${1:-origin}
 # Take the ref list first: git commands below may read stdin and swallow it.
 _pp_updates=$(cat)
+harness_local_target "${2:-}" && exit 0
 _pp_default=$(harness_default_branch "$_pp_remote")
 _pp_hint=
 _pp_agent=no

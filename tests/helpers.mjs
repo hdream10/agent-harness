@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { copyGitHooks } from '../plugin/scripts/install.mjs';
 
 export const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-test-'));
@@ -88,7 +89,10 @@ export function newRemotePair(defaultBranch = 'main') {
   const repo = newDir('clone');
   mustGit(tmpRoot, ['clone', '-q', remote, repo]);
   configure(repo);
-  return { repo, remote };
+  // A URL, as a real server has: a plain directory is local and is not guarded.
+  const url = pathToFileURL(remote).href;
+  mustGit(repo, ['remote', 'set-url', 'origin', url]);
+  return { repo, remote, url };
 }
 
 export function write(repo, file, content) {

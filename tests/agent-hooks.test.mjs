@@ -124,11 +124,18 @@ describe('guard: push', () => {
   });
 
   test('without a recorded origin/HEAD the remote is asked, then the usual names apply', () => {
-    const { remote } = newRemotePair('develop');
+    const { url } = newRemotePair('develop');
     const repo = newRepo();
-    git(repo, ['remote', 'add', 'origin', remote]);
+    git(repo, ['remote', 'add', 'origin', url]);
     assert.match(verdict(repo, 'git push origin main:develop').reason, /\[push-main\].*origin\/develop/);
     assert.equal(verdict(repo, 'git push origin main:feature/x'), null);
+
+    // a repository in a directory of this machine is not the remote
+    const local = newRemotePair('main');
+    git(local.repo, ['remote', 'set-url', 'origin', local.remote]);
+    assert.equal(verdict(local.repo, 'git push origin main'), null);
+    assert.equal(verdict(local.repo, 'git push --force origin main'), null);
+    assert.equal(verdict(local.repo, `git push ${local.remote} main`), null);
 
     const offline = newRepo();
     git(offline, ['remote', 'add', 'origin', '/nonexistent/remote.git']);
