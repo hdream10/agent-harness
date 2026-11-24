@@ -1,4 +1,5 @@
 import { formatMoney } from './format.js';
+import { withinDailyLimit } from './limits.js';
 
 const OVERDRAFT_CENTS = 50000;
 
@@ -9,6 +10,7 @@ export function createWallet(balance = 0) {
 export function charge(wallet, amountCents) {
   if (!Number.isInteger(amountCents) || amountCents <= 0) throw new Error('bad amount');
   if (wallet.balance + OVERDRAFT_CENTS < amountCents) throw new Error('insufficient funds');
+  if (!withinDailyLimit(wallet.history, amountCents)) throw new Error('daily limit');
   wallet.balance -= amountCents;
   wallet.history.push({ type: 'charge', amount: amountCents, at: Date.now() });
   return wallet;
