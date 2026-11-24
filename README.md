@@ -194,6 +194,7 @@ node agent-harness/plugin/scripts/journal.mjs --session 1f2e # одна сесс
 node agent-harness/plugin/scripts/journal.mjs --days 30      # другой период, или --since 2026-11-01
 node agent-harness/plugin/scripts/journal.mjs --repo shop    # один репозиторий
 node agent-harness/plugin/scripts/journal.mjs --all          # вместе с сессиями без обвязки
+node agent-harness/plugin/scripts/journal.mjs --limits       # окна, где сработал лимит: кто сколько в них потратил
 node agent-harness/plugin/scripts/journal.mjs --json         # те же сессии с разборами, построчно в JSON
 ```
 

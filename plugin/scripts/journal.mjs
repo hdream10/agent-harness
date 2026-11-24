@@ -13,6 +13,7 @@
 //   node journal.mjs --days 30       another period (or --since 2026-11-01)
 //   node journal.mjs --repo shop     one repository
 //   node journal.mjs --all           also the sessions that ran without the harness
+//   node journal.mjs --limits        what every session spent in the windows where the usage limit was hit
 //   node journal.mjs --json          the same sessions with their notes, one JSON object per line
 //   node journal.mjs collect         refresh only (the session start hook runs this)
 //   node journal.mjs note < x.json   store a task note (see skills/flow/templates/retro.md)
@@ -29,7 +30,7 @@ import { harnessHome } from './install.mjs';
 // harness was on in that session.
 export const MARKER = 'обвязкой harness';
 // Shape of a session record. A change here makes the next collection read the sessions again.
-const VERSION = 7;
+const VERSION = 8;
 const DAY = 24 * 3600 * 1000;
 const WINDOW_DAYS = 30;
 // A longer silence between two records is a wait for a person, not work of the agent.
@@ -106,6 +107,9 @@ const STARTS_SESSION = /\bclaude\s+(?:-p|--print)\b|--agent\s+harness:orchestrat
 // Refusals of the tool itself or of the person; what the harness blocked is counted by rule.
 const REFUSED = /denied by the Claude Code auto mode classifier|The user doesn't want to proceed with this tool use/;
 const BLOCKED = /harness: ЗАПРЕТ \[([a-z-]+)\]/;
+const BLOCKED_ALL = new RegExp(BLOCKED.source, 'g');
+// Claude Code writes the limit as a reply of its own: "You've hit your 5-hour limit · resets 3:30pm (Europe/Moscow)".
+const LIMIT_HIT = /hit your (.{0,40}?)\s*limit\b(?:[^\n]*?\bresets\s+([^\n]{1,60}))?/i;
 const STOP_PUSH = /^Stop hook feedback:\s*harness:/;
 const RUNS_VERIFY = /scripts\/verify\.mjs"?(?![^|;&]*--list)/;
 const noKinds = () => ({ shell: 0, tests: 0, e2e: 0, edits: 0, reads: 0, other: 0 });
@@ -136,6 +140,8 @@ async function scanClaude(file, { subagent = false } = {}) {
     verify: 0,
     stops: 0,
     blocks: {},
+    inside: {},
+    limits: [],
     context: 0,
     skills: new Set(),
     files: new Set(),
@@ -153,6 +159,7 @@ async function scanClaude(file, { subagent = false } = {}) {
   let instructed = null;
   let turn = null;
   const counted = new Set();
+  const shell = new Set();
   await eachEntry(file, (entry) => {
     if (!seen.cwd && entry.cwd) seen.cwd = entry.cwd;
     if (entry.gitBranch) seen.branch = entry.gitBranch;
@@ -169,6 +176,12 @@ async function scanClaude(file, { subagent = false } = {}) {
       if (REFUSED.test(text)) seen.denied += 1;
       const rule = result.is_error ? BLOCKED.exec(text)?.[1] : null;
       if (rule) seen.blocks[rule] = (seen.blocks[rule] || 0) + 1;
+      // A hook can also stop what the command itself started, such as a test of the project
+      // that commits or pushes: the call does not fail, the block is only in its output.
+      // Only the output of a shell command counts: a file that quotes a block is not one.
+      if (!result.is_error && shell.has(result.tool_use_id)) {
+        for (const inner of new Set([...text.matchAll(BLOCKED_ALL)].map((match) => match[1]))) seen.inside[inner] = (seen.inside[inner] || 0) + 1;
+      }
     }
     // the harness's own stop hook sent the session back to work
     if (entry.type === 'user' && entry.isMeta && STOP_PUSH.test(textOf(content))) seen.stops += 1;
@@ -197,6 +210,10 @@ async function scanClaude(file, { subagent = false } = {}) {
       }
     }
 
+    if (entry.type === 'assistant' && entry.message?.model === '<synthetic>' && Number.isFinite(time)) {
+      const hit = LIMIT_HIT.exec(textOf(content));
+      if (hit) seen.limits.push({ at: iso(time), kind: hit[1].trim(), resets: (hit[2] || '').trim() });
+    }
     const usage = entry.message?.usage;
     if (entry.type !== 'assistant' || !usage || entry.message.model === '<synthetic>') return;
     // A local command such as /model is stored as a message too, but the model never saw it:
@@ -217,6 +234,10 @@ async function scanClaude(file, { subagent = false } = {}) {
       cache_write: usage.cache_creation_input_tokens || 0,
       cache_read: usage.cache_read_input_tokens || 0,
       output: usage.output_tokens || 0,
+      // for the view by limit windows: when, on which model, and how long the write lives
+      write_1h: usage.cache_creation?.ephemeral_1h_input_tokens || 0,
+      time,
+      model: entry.message.model || '',
     });
     seen.context = Math.max(seen.context, (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0));
     if (entry.message.model) seen.model = entry.message.model;
@@ -230,6 +251,7 @@ async function scanClaude(file, { subagent = false } = {}) {
       if (turn) turn.calls += 1;
       if (block.name === 'Agent' || block.name === 'Task') seen.launches.push(time);
       if (block.name === 'AskUserQuestion') seen.questions += 1;
+      if (block.name === 'Bash') shell.add(block.id);
       if (block.name === 'Bash' && RUNS_VERIFY.test(String(block.input?.command || ''))) seen.verify += 1;
       if (block.name === 'Skill' && /^harness[:-]/.test(String(block.input?.skill || ''))) {
         seen.skills.add(roleName(block.input.skill));
@@ -246,6 +268,28 @@ async function scanClaude(file, { subagent = false } = {}) {
 }
 
 const spent = (replies) => [...replies.values()].reduce(add, zero());
+
+// Spending by ten-minute slots and models, so that it can be laid over a limit window:
+// [slot start, model, input, 5-minute cache write, 1-hour cache write, cache read, output, requests].
+const SLOT_MS = 10 * 60 * 1000;
+function slots(scans) {
+  const rows = new Map();
+  for (const scan of scans) {
+    for (const reply of scan.replies.values()) {
+      if (!Number.isFinite(reply.time)) continue;
+      const key = `${Math.floor(reply.time / SLOT_MS) * SLOT_MS}|${reply.model}`;
+      const row = rows.get(key) || [0, 0, 0, 0, 0, 0];
+      rows.set(key, row);
+      row[0] += reply.input;
+      row[1] += reply.cache_write - reply.write_1h;
+      row[2] += reply.write_1h;
+      row[3] += reply.cache_read;
+      row[4] += reply.output;
+      row[5] += 1;
+    }
+  }
+  return [...rows].sort(([a], [b]) => a.localeCompare(b)).map(([key, row]) => [iso(Number(key.split('|')[0])), key.split('|')[1], ...row]);
+}
 
 // Time between records, without the waits that start at `pause` marks and without long silences.
 function activeMs(marks, pause) {
@@ -275,6 +319,8 @@ export async function claudeRecord(file) {
   let errors = main.errors;
   let verify = main.verify;
   const blocks = { ...main.blocks };
+  const inside = { ...main.inside };
+  const scans = [main];
   const subDir = path.join(file.replace(/\.jsonl$/, ''), 'subagents');
   for (const name of list(subDir).filter((entry) => entry.endsWith('.jsonl'))) {
     const sub = await scanClaude(path.join(subDir, name), { subagent: true });
@@ -290,6 +336,8 @@ export async function claudeRecord(file) {
     errors += sub.errors;
     verify += sub.verify;
     for (const [rule, times] of Object.entries(sub.blocks)) blocks[rule] = (blocks[rule] || 0) + times;
+    for (const [rule, times] of Object.entries(sub.inside)) inside[rule] = (inside[rule] || 0) + times;
+    scans.push(sub);
     for (const item of sub.files) files.add(item);
     steps.push({
       role,
@@ -337,8 +385,11 @@ export async function claudeRecord(file) {
     questions: main.questions,
     // runs of the harness check, by anyone in the session
     verify,
-    // what the harness itself did to the session: sent it back from a stop, blocked by a rule
-    hooks: { stop: main.stops, blocks },
+    // what the harness itself did to the session: sent it back from a stop, blocked by a rule;
+    // inside: its hooks stopped something a command of the session had started on its own
+    hooks: { stop: main.stops, blocks, inside },
+    usage: slots(scans),
+    limits: scans.flatMap((scan) => scan.limits),
     skills: [...main.skills].sort(),
     // files of the harness that were opened: a mode that was declared but not read shows here
     files: [...files].sort(),
@@ -863,6 +914,8 @@ export function renderSession(session, notes = []) {
     out.push(`  отдельных сессий запущено: ${session.sessions_started || 0}`);
     const blocked = Object.entries(session.hooks?.blocks || {}).map(([rule, times]) => `${rule} ${times}`).join(', ');
     out.push(`  обвязка вмешалась: стоп-хук вернул к работе ${session.hooks?.stop || 0} раз, запреты: ${blocked || 'нет'}`);
+    const inside = Object.entries(session.hooks?.inside || {}).map(([rule, times]) => `${rule} ${times}`).join(', ');
+    if (inside) out.push(`  запреты внутри команд (хук остановил то, что команда запускала сама, например тест проекта): ${inside}`);
     out.push(`  проверок запущено: ${session.verify || 0} · ошибок инструментов: ${session.errors || 0} · вопросов пользователю: ${session.questions || 0}`);
   }
   const steps = session.steps || [];
@@ -899,6 +952,115 @@ export function renderSession(session, notes = []) {
 }
 
 // --- command line ----------------------------------------------------------------------
+
+// --- limit windows ------------------------------------------------------------------------
+// $ per million tokens: input, output, cache read, 5-minute cache write, 1-hour cache write.
+// API prices of November 2026. A subscription counts its limit in its own way and does not
+// publish it: this is only one scale to put sessions on different models side by side.
+const PRICES = [
+  ['claude-fable-5-2', [8, 40, 0.2, 10, 16]],
+  ['claude-opus-5-5', [4, 20, 0.2, 5, 8]],
+  ['claude-sonnet-5-5', [2, 10, 0.1, 2.5, 4]],
+];
+const priceOf = (model) => PRICES.find(([id]) => String(model).startsWith(id))?.[1] || null;
+const costOf = (row) => {
+  const price = priceOf(row[1]);
+  return price ? (row[2] * price[0] + row[3] * price[3] + row[4] * price[4] + row[5] * price[2] + row[6] * price[1]) / 1e6 : null;
+};
+const money = (value) => (value >= 10 ? value.toFixed(0) : value.toFixed(1));
+
+// "3:30pm (Europe/Moscow)" written at a hit: the first minute after the hit that shows this time there.
+export function resetTime(hit, text) {
+  const match = /(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)/i.exec(text || '');
+  if (!match || !Number.isFinite(hit)) return null;
+  const want = `${two((Number(match[1]) % 12) + (match[3].toLowerCase() === 'pm' ? 12 : 0))}:${match[2] || '00'}`;
+  let wall;
+  try {
+    wall = new Intl.DateTimeFormat('en-GB', { timeZone: match[4].trim(), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  } catch {
+    return null;
+  }
+  const from = Math.ceil(hit / 60000) * 60000;
+  for (let time = from; time <= from + DAY; time += 60000) {
+    if (wall.format(time) === want) return time;
+  }
+  return null;
+}
+
+// Every session counts here, with the harness or without: the limit is one for all of them.
+export function renderLimits(records, { since = 0 } = {}) {
+  const claude = records.filter((record) => record.tool === 'claude' && Array.isArray(record.usage));
+  const rows = claude.flatMap((record) => record.usage.map((row) => ({ record, row, time: Date.parse(row[0]), cost: costOf(row) })));
+  const out = [];
+  const unknown = new Set(rows.filter((item) => item.cost === null).map((item) => item.row[1]));
+  const sum = (items) => items.reduce((total, item) => total + (item.cost || 0), 0);
+  const tokens = (items, index) => count(items.reduce((total, item) => total + item.row[index], 0));
+
+  // one window per reset moment: several sessions run into the same limit one after another
+  const windows = new Map();
+  const loose = [];
+  for (const record of claude) {
+    for (const hit of record.limits || []) {
+      const at = Date.parse(hit.at);
+      if (at < since) continue;
+      const hours = Number(/(\d+)\s*-?\s*hour/i.exec(hit.kind)?.[1]);
+      const end = hours ? resetTime(at, hit.resets) : null;
+      if (!end) {
+        loose.push({ at, kind: hit.kind, resets: hit.resets });
+        continue;
+      }
+      const known = windows.get(end);
+      if (!known || at < known.at) windows.set(end, { at, kind: hit.kind, start: end - hours * 3600 * 1000, end });
+    }
+  }
+
+  out.push(`Лимиты Claude Code с ${day(since)}. Считаются все сессии, с обвязкой и без: лимит у них общий.`);
+  out.push('≈ $ — расход по ценам API. Это общая шкала для сессий на разных моделях, а не формула лимита: подписка считает его по-своему.');
+  const ordered = [...windows.values()].sort((a, b) => a.start - b.start);
+  if (!ordered.length && !loose.length) out.push('', 'За период лимит не срабатывал.');
+  for (const window of ordered) {
+    const inside = rows.filter((item) => item.time >= window.start && item.time < window.end);
+    const whole = sum(inside);
+    const groups = new Map();
+    for (const item of inside) {
+      const key = `${item.record.session}|${item.row[1]}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    out.push('', `ОКНО ${minute(window.start)} → ${clock(window.end)} · лимит (${window.kind || 'без названия'}) сработал в ${clock(window.at)} · всего ≈ $${money(whole)}`);
+    const lines = [...groups.values()]
+      .sort((a, b) => sum(b) - sum(a))
+      .map((items) => {
+        const { record, row } = items[0];
+        const cost = items[0].cost === null ? '?' : money(sum(items));
+        const share = items[0].cost === null || !whole ? '' : `${Math.round((100 * sum(items)) / whole)}%`;
+        return [record.session.slice(0, 8), record.repo, harnessUse(record), row[1].replace(/^claude-/, ''), cost, share, items.reduce((total, item) => total + item.row[7], 0), count(items.reduce((total, item) => total + item.row[3] + item.row[4], 0)), tokens(items, 5), tokens(items, 6)];
+      });
+    out.push(...table(['сессия', 'репозиторий', 'обвязка', 'модель', '≈ $', 'доля', 'запросов', 'запись кэша', 'чтение кэша', 'вывод'], lines));
+  }
+  for (const hit of loose.sort((a, b) => a.at - b.at)) {
+    out.push('', `Лимит (${hit.kind || 'без названия'}) сработал ${minute(hit.at)}${hit.resets ? `, сброс: ${hit.resets}` : ''}. Окно по этой записи не определить.`);
+  }
+
+  const days = new Map();
+  for (const item of rows) {
+    if (item.time < since) continue;
+    const key = day(item.time);
+    if (!days.has(key)) days.set(key, []);
+    days.get(key).push(item);
+  }
+  if (days.size) {
+    out.push('', 'ПО ДНЯМ');
+    out.push(
+      ...table(
+        ['день', '≈ $', 'сессий', 'запросов', 'запись кэша', 'чтение кэша', 'вывод'],
+        [...days].sort(([a], [b]) => a.localeCompare(b)).map(([key, items]) => [key, money(sum(items)), new Set(items.map((item) => item.record.session)).size, items.reduce((total, item) => total + item.row[7], 0), count(items.reduce((total, item) => total + item.row[3] + item.row[4], 0)), tokens(items, 5), tokens(items, 6)]),
+      ),
+    );
+  }
+  if (unknown.size) out.push('', `Без цены (в суммы не вошли): ${[...unknown].sort().join(', ')}.`);
+  return `${out.join('\n')}\n`;
+}
 
 function noteCommand() {
   if (process.env.HARNESS_JOURNAL === 'off') {
@@ -949,6 +1111,10 @@ async function main(argv) {
     }
     const find = sessionOf(sessions);
     process.stdout.write(renderSession(found[0], notes.filter((note) => find(note) === found[0])));
+    return 0;
+  }
+  if (argv.includes('--limits')) {
+    process.stdout.write(renderLimits(readRecords(), { since }));
     return 0;
   }
   if (argv.includes('--json')) {

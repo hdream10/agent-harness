@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, newDir, newRepo } from './helpers.mjs';
-import { MARKER, checkNote, claudeRecord, codexRecord, collect, readNotes, render, renderNotes, renderSession, rollup, writeNote } from '../plugin/scripts/journal.mjs';
+import { MARKER, checkNote, claudeRecord, codexRecord, collect, readNotes, render, renderLimits, renderNotes, renderSession, resetTime, rollup, writeNote } from '../plugin/scripts/journal.mjs';
 import { install, uninstall, userTarget } from '../adapters/codex/build.mjs';
 
 after(cleanup);
@@ -244,7 +244,7 @@ describe('journal: one session step by step', () => {
     lines.push(JSON.stringify(call(155, 'm9', 'AskUserQuestion', { questions: [] })), JSON.stringify(toolResult(156, 'p1')), JSON.stringify(reply(157, 'm10', usage(1, 0, 0, 1))));
     fs.writeFileSync(file, `${lines.join('\n')}\n`);
     const record = await claudeRecord(file);
-    assert.deepEqual(record.hooks, { stop: 2, blocks: { 'force-push': 1 } });
+    assert.deepEqual(record.hooks, { stop: 2, blocks: { 'force-push': 1 }, inside: {} });
     // the classifier's refusal is not the harness's block, and the other way round
     assert.equal(record.denied, 1);
     assert.equal(record.errors, 2);
@@ -256,6 +256,26 @@ describe('journal: one session step by step', () => {
     assert.ok(text.includes('обвязка вмешалась: стоп-хук вернул к работе 2 раз, запреты: force-push 1'), text);
     assert.ok(text.includes('проверок запущено: 1 · ошибок инструментов: 2 · вопросов пользователю: 1'), text);
     assert.ok(text.includes('Разбор задачи не записан.'), text);
+  });
+
+  // Seen on a real task: a test of the project committed and pushed inside its own fixture,
+  // the hooks stopped it, and the view of the session still said "запреты: нет".
+  test('a block inside what a command started on its own is counted apart', async () => {
+    const file = flowSession(newDir('claude'));
+    const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+    const said = (sec, tool, text) => ({ ...toolResult(sec, 'p1'), uuid: `said${sec}`, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `tool-${tool}`, content: text }] } });
+    lines.push(JSON.stringify(call(151, 'm7', 'Bash', { command: 'node verify.mjs' })), JSON.stringify(said(152, 'm7', '✗ test — yarn run test\n  harness: ЗАПРЕТ [deps]\n  …\n  harness: ЗАПРЕТ [deps]\n  harness: ЗАПРЕТ [push-main]')));
+    // a file that quotes a block is not a block
+    lines.push(JSON.stringify(call(153, 'm8', 'Read', { file_path: '/work/shop/notes.md' })), JSON.stringify(said(154, 'm8', 'вчера было: harness: ЗАПРЕТ [secrets]')), JSON.stringify(reply(157, 'm9', usage(1, 0, 0, 1))));
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    const record = await claudeRecord(file);
+    // one answer of a tool is one sighting of a rule, however many times it is printed there
+    assert.deepEqual(record.hooks.inside, { deps: 1, 'push-main': 1 });
+    assert.deepEqual(record.hooks.blocks, { 'force-push': 1 });
+    const text = renderSession(rollup([record])[0]);
+    assert.ok(text.includes('запреты внутри команд'), text);
+    assert.ok(text.includes('deps 1, push-main 1'), text);
+    assert.equal(renderSession(rollup([await claudeRecord(flowSession(newDir('claude')))])[0]).includes('запреты внутри команд'), false);
   });
 
   test('a session without the flow and without roles has nothing before them', async () => {
@@ -288,6 +308,97 @@ describe('journal: one session step by step', () => {
     assert.equal(found.status, 0, found.stderr);
     assert.match(found.stdout, /Сессия 11111111/);
     assert.equal(run('--since', '2026-11-01', '--session', 'zzzz').status, 2);
+  });
+});
+
+// The limit is one for every session of the account, so the question "will two tasks fit"
+// is answered by windows of the limit, not by sessions.
+describe('journal: limit windows', () => {
+  const OTHER = '99999999-2222-3333-4444-555555555555';
+  const spend = (sec, id, model, { write = 0, long = 0, read = 0, output = 0 }) => {
+    const entry = reply(sec, id, { ...usage(0, write + long, read, output), cache_creation: { ephemeral_5m_input_tokens: write, ephemeral_1h_input_tokens: long } });
+    entry.message.model = model;
+    return entry;
+  };
+  const hit = (sec, text) => ({ parentUuid: 'x', isSidechain: false, type: 'assistant', isApiErrorMessage: true, message: { id: `lim${sec}`, model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text }] }, uuid: `l${sec}`, timestamp: at(sec), ...common });
+  const elsewhere = (entry) => ({ ...entry, cwd: '/work/api', sessionId: OTHER });
+
+  async function twoSessions(extra = []) {
+    const projects = newDir('claude');
+    const first = path.join(projects, '-work-shop', `${SID}.jsonl`);
+    // 10:01 UTC: $10 of cache writes, $2 of cache reads, $4 of output on the dearer model
+    writeLines(first, [prompt(0, 'задача', 'p1'), spend(60, 'm1', 'claude-fable-5-2', { write: 1_000_000, read: 10_000_000, output: 100_000 })]);
+    const second = path.join(projects, '-work-api', `${OTHER}.jsonl`);
+    writeLines(
+      second,
+      [
+        // six hours earlier: the same account, but before the window
+        prompt(-21600, 'раньше', 'p0'),
+        spend(-21590, 'm0', 'claude-opus-5-5', { write: 1_000_000 }),
+        prompt(100, 'задача', 'p1'),
+        // 10:02 UTC: $8 of one-hour cache writes
+        spend(120, 'm2', 'claude-opus-5-5', { long: 1_000_000 }),
+        // 10:10 UTC is 13:10 in Moscow: the window is 10:30 → 15:30 there
+        hit(600, "You've hit your 5-hour limit · resets 3:30pm (Europe/Moscow)"),
+        ...extra,
+      ].map(elsewhere),
+    );
+    return [await claudeRecord(first), await claudeRecord(second)];
+  }
+
+  test('the moment of the reset is read from the message of the limit', () => {
+    const at1432 = Date.parse('2026-11-23T11:32:20Z');
+    assert.equal(resetTime(at1432, '3:30pm (Europe/Moscow)'), Date.parse('2026-11-23T12:30:00Z'));
+    assert.equal(resetTime(at1432, '12am (UTC)'), Date.parse('2026-11-24T00:00:00Z'));
+    assert.equal(resetTime(at1432, '3:30pm (Nowhere/Land)'), null);
+    assert.equal(resetTime(at1432, 'soon'), null);
+  });
+
+  test('a record keeps the spending by time and model, and the hits of the limit', async () => {
+    const [first, second] = await twoSessions();
+    assert.deepEqual(first.usage, [['2026-11-20T10:00:00.000Z', 'claude-fable-5-2', 0, 1_000_000, 0, 10_000_000, 100_000, 1]]);
+    assert.deepEqual(first.limits, []);
+    assert.equal(second.usage.length, 2);
+    assert.deepEqual(second.limits, [{ at: at(600), kind: '5-hour', resets: '3:30pm (Europe/Moscow)' }]);
+    // the message of the limit is not a reply of the model
+    assert.equal(second.tokens.cache_write, 2_000_000);
+  });
+
+  test('a window shows every session in it and its share, and leaves out what was before', async () => {
+    const text = renderLimits(await twoSessions(), { since: Date.parse('2026-11-01T00:00:00Z') });
+    assert.match(text, /лимит \(5-hour\) сработал/);
+    assert.match(text, /всего ≈ \$24\n/);
+    assert.match(text, /11111111\s+shop\s+нет\s+fable-5-2\s+16\s+67%\s+1\s/);
+    assert.match(text, /99999999\s+api\s+нет\s+opus-5-5\s+8\.0\s+33%\s+1\s/);
+    assert.match(text, /ПО ДНЯМ/);
+    assert.match(text, /не формула лимита/);
+  });
+
+  test('a limit without a readable window is still shown, and a quiet period says so', async () => {
+    const records = await twoSessions([hit(700, "You've hit your weekly limit · resets Nov 27")]);
+    const text = renderLimits(records, { since: Date.parse('2026-11-01T00:00:00Z') });
+    assert.match(text, /Лимит \(weekly\) сработал/);
+    assert.match(text, /Окно по этой записи не определить/);
+    assert.match(renderLimits(records, { since: Date.parse('2026-11-21T00:00:00Z') }), /За период лимит не срабатывал/);
+  });
+
+  test('a model without a known price is shown without a sum', async () => {
+    const projects = newDir('claude');
+    const file = path.join(projects, '-work-shop', `${SID}.jsonl`);
+    writeLines(file, [prompt(0, 'задача', 'p1'), spend(60, 'm1', 'claude-next-9', { write: 1000 }), hit(600, "You've hit your 5-hour limit · resets 3:30pm (Europe/Moscow)")]);
+    const text = renderLimits([await claudeRecord(file)], { since: 0 });
+    assert.match(text, /next-9\s+\?/);
+    assert.match(text, /Без цены \(в суммы не вошли\): claude-next-9/);
+  });
+
+  test('the command line prints the windows', () => {
+    const box = machine();
+    const file = path.join(box.home, '.claude', 'projects', '-work-shop', `${SID}.jsonl`);
+    writeLines(file, [prompt(0, 'задача', 'p1'), spend(60, 'm1', 'claude-opus-5-5', { write: 1_000_000 }), hit(600, "You've hit your 5-hour limit · resets 3:30pm (Europe/Moscow)")]);
+    const res = spawnSync('node', [path.join(plugin, 'scripts', 'journal.mjs'), '--since', '2026-11-01', '--limits'], { env: { ...baseEnv, ...box.env }, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Лимиты Claude Code/);
+    assert.match(res.stdout, /всего ≈ \$5\.0/);
   });
 });
 
