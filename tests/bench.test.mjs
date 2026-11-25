@@ -34,13 +34,16 @@ const sample = fs.readFileSync(path.join(root, 'bench/review/sample-report.md'),
 
 test('review bench: a real report passes and every seeded defect is matched', () => {
   const findings = review.parseFindings(sample);
-  assert.equal(findings.length, 12);
-  assert.equal(review.counts(findings), '6/3/3');
+  assert.equal(findings.length, 14);
+  assert.equal(review.counts(findings), '6/5/3');
   const scored = review.score(findings, defects);
   assert.ok(review.passed(scored), JSON.stringify(scored));
   assert.deepEqual(scored.find((item) => item.id === 'reconnect-not-wired').findings, ['R4']);
   // an old bug the change made real is found apart from the finding about the money rule
   assert.deepEqual(scored.find((item) => item.id === 'old-bug-exposed').findings, ['R11']);
+  // "no value" in two forms and a test record without the field the code filters by
+  assert.deepEqual(scored.find((item) => item.id === 'empty-comment').findings, ['R13']);
+  assert.deepEqual(scored.find((item) => item.id === 'mock-shape').findings, ['R14']);
   // seeded minor defects only show where they landed
   assert.equal(scored.find((item) => item.id === 'redundant-guard').status, 'info');
 });
@@ -56,7 +59,9 @@ test('review bench: a missed or downgraded blocker fails the run', () => {
 });
 
 test('review bench: every defect points at code that is really in the change', () => {
-  const change = ['wallet.js', 'session.js', 'limits.js'].map((file) => fs.readFileSync(path.join(root, 'bench/review/fixture/feature/src', file), 'utf8')).join('\n');
+  const feature = path.join(root, 'bench/review/fixture/feature');
+  const files = fs.readdirSync(feature, { recursive: true }).filter((file) => /\.m?js$/.test(file));
+  const change = files.map((file) => fs.readFileSync(path.join(feature, file), 'utf8')).join('\n');
   for (const defect of defects.filter((item) => item.id !== 'reconnect-not-wired')) {
     assert.ok(defect.match.some((source) => new RegExp(source).test(change)), `${defect.id} matches nothing in the fixture`);
   }
