@@ -409,11 +409,24 @@ describe('session start, verify and the stop hook', () => {
         write(repo, 'package.json', JSON.stringify({ name: 'x', scripts }));
         return runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
       };
-      const alias = list({ lint: 'eslint .', 'lint:ts': 'yarn tsc -b tsconfig.lint.json', tsc: 'node ./node_modules/typescript/bin/tsc', test: 'node --test' });
+      const alias = list({ lint: 'yarn tsc -p tsconfig.lint.json && eslint .', tsc: 'node ./node_modules/typescript/bin/tsc', test: 'node --test' });
       assert.match(alias, /lint: npm run lint/);
       assert.doesNotMatch(alias, /types:/);
       assert.match(list({ lint: 'eslint .', tsc: 'tsc --noEmit', test: 'node --test' }), /types: npm run tsc/);
       assert.match(list({ typecheck: 'yarn tsc --noEmit', tsc: 'tsc', test: 'node --test' }), /types: npm run typecheck/);
+    });
+
+    // Seen on a real task: a monorepo root had "tsc": "tsc", which checks every package as one
+    // program and fails on any branch, while the project checks types package by package in lint:ts.
+    test('the project lint:ts goes before the bare compiler', () => {
+      const list = (scripts) => {
+        const repo = newRepo();
+        write(repo, 'package.json', JSON.stringify({ name: 'x', scripts }));
+        return runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
+      };
+      assert.match(list({ lint: 'lerna run lint', 'lint:ts': 'lerna run lint:ts', tsc: 'tsc', test: 'node --test' }), /types: npm run lint:ts\n/);
+      assert.match(list({ 'lint:ts': 'yarn tsc -b tsconfig.lint.json', tsc: 'node ./node_modules/typescript/bin/tsc' }), /types: npm run lint:ts\n/);
+      assert.match(list({ 'lint:ts': 'tsc', typecheck: 'tsc --noEmit' }), /types: npm run typecheck\n/);
     });
 
     test('a recorded install alone leaves the checks to the project', () => {

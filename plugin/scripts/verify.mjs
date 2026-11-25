@@ -20,7 +20,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir, repoInfo, repoState, verifyCommand } from './lib.mjs';
 
-const TYPE_SCRIPTS = ['typecheck', 'type-check', 'types', 'check-types', 'check:types', 'tsc'];
+// By priority: a named check, then the project's own lint:ts, the bare compiler last.
+const TYPE_SCRIPTS = ['typecheck', 'type-check', 'types', 'check-types', 'check:types', 'lint:ts', 'tsc'];
 const LOCKFILES = [
   ['pnpm-lock.yaml', 'pnpm'],
   ['yarn.lock', 'yarn'],
