@@ -429,6 +429,18 @@ describe('session start, verify and the stop hook', () => {
       assert.match(list({ 'lint:ts': 'tsc', typecheck: 'tsc --noEmit' }), /types: npm run typecheck\n/);
     });
 
+    // Seen on a real task: verify ran the plain jest and passed, while CI ran test:ci with a
+    // coverage threshold and failed on a function no test called.
+    test('the test run CI makes goes before the plain one', () => {
+      const list = (scripts) => {
+        const repo = newRepo();
+        write(repo, 'package.json', JSON.stringify({ name: 'x', scripts }));
+        return runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
+      };
+      assert.match(list({ test: 'jest', 'test:ci': 'jest --coverage' }), /test: npm run test:ci$/m);
+      assert.match(list({ test: 'jest' }), /test: npm run test$/m);
+    });
+
     test('a recorded install alone leaves the checks to the project', () => {
       const repo = project();
       record(repo, 'install: make deps\n');

@@ -22,6 +22,8 @@ import { harnessDir, repoInfo, repoState, verifyCommand } from './lib.mjs';
 
 // By priority: a named check, then the project's own lint:ts, the bare compiler last.
 const TYPE_SCRIPTS = ['typecheck', 'type-check', 'types', 'check-types', 'check:types', 'lint:ts', 'tsc'];
+// The run CI makes goes first: it may hold a coverage threshold the plain run skips.
+const TEST_SCRIPTS = ['test:ci', 'test'];
 const LOCKFILES = [
   ['pnpm-lock.yaml', 'pnpm'],
   ['yarn.lock', 'yarn'],
@@ -134,7 +136,8 @@ function detectedCommands(dir, top) {
   if (scripts.lint) steps.push({ label: 'lint', command: `${pm} run lint` });
   const types = TYPE_SCRIPTS.find((name) => scripts[name] && !isToolAlias(scripts, name));
   if (types) steps.push({ label: 'types', command: `${pm} run ${types}` });
-  if (scripts.test && !/no test specified/.test(scripts.test)) steps.push({ label: 'test', command: `${pm} run test` });
+  const tests = TEST_SCRIPTS.find((name) => scripts[name] && !/no test specified/.test(scripts[name]));
+  if (tests) steps.push({ label: 'test', command: `${pm} run ${tests}` });
   return steps.length ? { steps, source: manifestPath } : null;
 }
 
