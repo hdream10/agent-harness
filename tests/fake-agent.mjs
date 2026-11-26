@@ -1,9 +1,12 @@
 // Stands in for `claude` and `codex` in the bench tests. FAKE_REPLY is the agent's answer,
 // FAKE_RAW replaces the whole output, FAKE_COPY is a folder copied into the working copy.
+// {branches} in FAKE_REPLY becomes the branches of the working copy: what the runner built.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const args = process.argv.slice(2);
-const reply = process.env.FAKE_REPLY || '';
+const branches = () => execFileSync('git', ['branch', '--format=%(refname:short)'], { encoding: 'utf8' }).trim().split('\n').join(',');
+const reply = (process.env.FAKE_REPLY || '').replace('{branches}', branches);
 if (process.env.FAKE_COPY) fs.cpSync(process.env.FAKE_COPY, process.cwd(), { recursive: true });
 if (args[0] === 'exec') {
   if (reply) fs.writeFileSync(args[args.indexOf('-o') + 1], reply);

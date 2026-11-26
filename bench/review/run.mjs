@@ -2,13 +2,16 @@
 // Review bench: does the reviewer still catch the seeded defects after a change to the review rules?
 // Node >= 18, no dependencies. See bench/README.md, section "Стенд ревью".
 //
-//   node bench/review/run.mjs [--base <git ref>] [--runs N] [--uncommitted [--diff <command>]] [--dry-run]
+//   node bench/review/run.mjs [--base <git ref>] [--runs N] [--uncommitted [--diff <command>]] [--case <dir>] [--dry-run]
 //
 // A run: a throwaway repository is built from fixture/ (main = base, feature = the change),
 // the reviewer reads its role and the review rules from a snapshot (the working tree, and the
 // given ref with --base), reviews main...feature headless, and its findings are scored
 // against expected.json. With --uncommitted the change is left in the working tree, its new
 // files untracked: in the flow, review runs before the commit. One JSON line per run goes to bench/results/review-<date>.jsonl.
+//
+// --case takes a real change from outside this repository: <dir>/repo.git with branches `base` and
+// `change`, plus task.md and expected.json. Work code stays on the machine, the runner is shared.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -52,11 +55,18 @@ function snapshot(ref, dir) {
   return /^model:\s*(\S+)/m.exec(fs.readFileSync(path.join(dir, 'reviewer.md'), 'utf8'))?.[1];
 }
 
-function buildRepo(dir, uncommitted) {
+function buildRepo(dir, uncommitted, caseDir) {
   const git = (...args) => {
     const res = sh('git', ['-C', dir, '-c', 'user.name=bench', '-c', 'user.email=bench@localhost', ...args]);
     if (res.status !== 0) throw new Error(`git ${args.join(' ')}: ${res.stderr}`);
   };
+  if (caseDir) {
+    git('clone', '-q', '--no-checkout', path.join(caseDir, 'repo.git'), '.');
+    git('checkout', '-q', '-b', 'main', 'origin/base');
+    git('checkout', '-q', '-b', 'feature', 'origin/change');
+    git('remote', 'remove', 'origin');
+    return;
+  }
   fs.cpSync(path.join(HERE, 'fixture', 'base'), dir, { recursive: true });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
@@ -68,15 +78,15 @@ function buildRepo(dir, uncommitted) {
   git('commit', '-q', '-m', 'feat: refunds, recent history and session reconnect');
 }
 
-function prompt(rules, uncommitted, diff) {
+function prompt(rules, uncommitted, diff, caseDir) {
   return [
     `Ты ревьюер. Сначала прочитай описание своей роли: ${path.join(rules, 'reviewer.md')}.`,
     `Скилл harness:review в этом прогоне лежит файлом ${path.join(rules, 'review.md')}: читай его вместо загрузки скилла. Чек-лист — по пути, указанному в нём.`,
-    `Репозиторий — текущая папка. ${uncommitted ? (diff ? `Дифф: ${diff}.` : 'Изменения — в рабочей копии ветки feature относительно main, ещё не закоммичены.') : 'Дифф: git diff main...feature.'} Правила проекта: AGENTS.md в корне.`,
+    `Репозиторий — текущая папка. ${uncommitted ? (diff ? `Дифф: ${diff}.` : 'Изменения — в рабочей копии ветки feature относительно main, ещё не закоммичены.') : 'Дифф: git diff main...feature.'} Правила проекта: ${caseDir ? 'AGENTS.md или CLAUDE.md в корне, если есть' : 'AGENTS.md в корне'}.`,
     '',
-    fs.readFileSync(path.join(HERE, 'task.md'), 'utf8').trim(),
+    fs.readFileSync(path.join(caseDir || HERE, 'task.md'), 'utf8').trim(),
     '',
-    'Круг 1. Ничего не правь. Тестов в проекте нет, запускать нечего. Верни только находки в формате правил и строку итога.',
+    `Круг 1. Ничего не правь. ${caseDir ? 'Зависимости не установлены: тесты не запускай, проверяй чтением.' : 'Тестов в проекте нет, запускать нечего.'} Верни только находки в формате правил и строку итога.`,
   ].join('\n');
 }
 
@@ -86,21 +96,21 @@ function claudeArgs(text, rules, model) {
   return [...args, ...(process.env.BENCH_CLAUDE_FLAGS || '').split(/\s+/).filter(Boolean)];
 }
 
-function runOnce(variant, ref, index, defects, { dryRun, uncommitted, diff }) {
+function runOnce(variant, ref, index, defects, { dryRun, uncommitted, diff, caseDir }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-review-bench-'));
   const rules = path.join(root, 'rules');
   const repo = path.join(root, 'repo');
   try {
     const model = snapshot(ref, rules);
-    const args = claudeArgs(prompt(rules, uncommitted, diff), rules, model);
+    const args = claudeArgs(prompt(rules, uncommitted, diff, caseDir), rules, model);
     if (dryRun) {
       console.log(`[${variant} · прогон ${index}] правила: ${ref ? `коммит ${ref}` : 'рабочая копия'}`);
-      console.log(`  репозиторий из bench/review/fixture: main — base, feature — изменение${uncommitted ? ' (не закоммичено, новые файлы не отслеживаются)' : ''}`);
+      console.log(`  репозиторий из ${caseDir || 'bench/review/fixture'}: main — base, feature — изменение${uncommitted ? ' (не закоммичено, новые файлы не отслеживаются)' : ''}`);
       console.log(`  (в репозитории) claude ${args.map((arg) => (arg === args[1] ? '<prompt>' : arg)).join(' ')}`);
       return null;
     }
     fs.mkdirSync(repo);
-    buildRepo(repo, uncommitted);
+    buildRepo(repo, uncommitted, caseDir);
     const started = Date.now();
     const run = sh('claude', args, { cwd: repo, input: '' });
     let data = {};
@@ -115,6 +125,7 @@ function runOnce(variant, ref, index, defects, { dryRun, uncommitted, diff }) {
     const usage = data.usage || {};
     return {
       variant,
+      case: caseDir ? path.basename(caseDir) : null,
       rules: ref || 'working tree',
       uncommitted,
       diff,
@@ -153,14 +164,17 @@ function main(argv) {
   const dryRun = argv.includes('--dry-run');
   const uncommitted = argv.includes('--uncommitted');
   const diff = option(argv, '--diff', null);
-  const { defects } = JSON.parse(fs.readFileSync(path.join(HERE, 'expected.json'), 'utf8'));
+  const caseArg = option(argv, '--case', null);
+  const caseDir = caseArg ? path.resolve(caseArg) : null;
+  if (caseDir && uncommitted) throw new Error('--uncommitted с --case не поддерживается: изменение случая берётся из коммита');
+  const { defects } = JSON.parse(fs.readFileSync(path.join(caseDir || HERE, 'expected.json'), 'utf8'));
   const variants = base ? [['base', base], ['current', null]] : [['current', null]];
   const resultsFile = path.join(process.env.BENCH_RESULTS || path.join(REPO_ROOT, 'bench', 'results'), `review-${new Date().toISOString().slice(0, 10)}.jsonl`);
 
   const rows = [];
   for (let index = 1; index <= runs; index += 1) {
     for (const [variant, ref] of variants) {
-      const row = runOnce(variant, ref, index, defects, { dryRun, uncommitted, diff });
+      const row = runOnce(variant, ref, index, defects, { dryRun, uncommitted, diff, caseDir });
       if (!row) continue;
       rows.push(row);
       fs.mkdirSync(path.dirname(resultsFile), { recursive: true });

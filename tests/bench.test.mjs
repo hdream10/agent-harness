@@ -204,6 +204,35 @@ describe('bench runners with a stand-in agent', () => {
     assert.match(missing.stderr, /нет plugin\/agents\/reviewer\.md в no-such-ref/);
   });
 
+  test('review bench: a case from outside the repository is cloned into main and feature', () => {
+    const dir = path.join(tmp, 'outside-case');
+    const work = path.join(tmp, 'outside-work');
+    fs.mkdirSync(work);
+    const commit = (file, message) => {
+      fs.writeFileSync(path.join(work, file), `${message}\n`);
+      git(work, 'add', '-A');
+      git(work, '-c', 'user.name=t', '-c', 'user.email=t@localhost', 'commit', '-q', '-m', message);
+    };
+    git(work, 'init', '-q', '-b', 'trunk');
+    commit('a.js', 'base');
+    git(work, 'checkout', '-q', '-b', 'topic');
+    commit('b.js', 'change');
+    fs.mkdirSync(dir);
+    git(dir, 'init', '-q', '--bare', 'repo.git');
+    git(path.join(dir, 'repo.git'), 'fetch', '-q', work, 'trunk:refs/heads/base', 'topic:refs/heads/change');
+    fs.writeFileSync(path.join(dir, 'task.md'), 'Задача из рабочего проекта.');
+    fs.writeFileSync(path.join(dir, 'expected.json'), JSON.stringify({ defects: [{ id: 'built', level: 'Важное', title: 'репозиторий собран', match: ['ветки: feature,main'] }] }));
+
+    const run = bench('review/run.mjs', ['--case', dir, '--runs', '1'], { FAKE_REPLY: '[R1] Важное · реальная\nветки: {branches}\n\nИтог: блокеров 0, важных 1, мелочей 0' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /built +Важное +Важное/);
+    assert.equal(rows('review-').at(-1).case, 'outside-case');
+    assert.match(bench('review/run.mjs', ['--case', dir, '--runs', '1', '--dry-run']).stdout, /репозиторий из .*outside-case: main — base/);
+    const mixed = bench('review/run.mjs', ['--case', dir, '--uncommitted']);
+    assert.notEqual(mixed.status, 0);
+    assert.match(mixed.stderr, /--uncommitted с --case не поддерживается/);
+  });
+
   test('dead-end bench: the cause is judged and recorded per variant', () => {
     const right = bench('deadend/run.mjs', ['--runs', '1'], { FAKE_REPLY: 'ПРИЧИНА: src/profile.js:8 — промис в переменной модуля' });
     assert.equal(right.status, 0, right.stderr);
