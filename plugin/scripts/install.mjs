@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // Hooks that carry a harness check.
-export const CHECKS = ['pre-commit', 'commit-msg', 'pre-push'];
+export const CHECKS = ['pre-commit', 'commit-msg', 'pre-push', 'post-rewrite'];
 
 // Every client-side hook a repository may define: with a global core.hooksPath git stops
 // looking into .git/hooks, so the dispatcher has to stand in for all of them.

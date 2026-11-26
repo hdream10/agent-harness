@@ -195,7 +195,8 @@ function flowSession(projects) {
     inside(failed(132, 'p1', 'harness: ЗАПРЕТ [force-push] Удаление веток и тегов на удалённом репозитории запрещено.')),
     inside(reply(135, 's6', usage(10, 0, 2000, 5))),
   ]);
-  fs.writeFileSync(path.join(sub, 'agent-b1.meta.json'), JSON.stringify({ agentType: 'harness:tester', description: 'Тесты' }));
+  // A role started under a name of its own: the type field carries the name, the role is kept aside.
+  fs.writeFileSync(path.join(sub, 'agent-b1.meta.json'), JSON.stringify({ agentType: 'tester-x', name: 'tester-x', spawnedAgentType: 'harness:tester', description: 'Тесты' }));
   return file;
 }
 

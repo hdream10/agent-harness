@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, describe, test } from 'node:test';
-import { agentMarkers, cleanup, commit, commitOk, git, newDir, newRemotePair, newRepo, remove, write } from './helpers.mjs';
+import { agentMarkers, cleanup, commit, commitOk, git, newDir, newRemotePair, newRepo, rebaseFeature, remove, write } from './helpers.mjs';
 
 after(cleanup);
 
@@ -418,6 +418,33 @@ describe('pre-push', () => {
     passed(git(repo, ['branch', '-m', 'feature/y'], agent));
     passed(git(repo, ['checkout', '-q', 'main'], agent));
     passed(git(repo, ['branch', '-D', 'feature/y'], agent));
+  });
+});
+
+describe('post-rewrite', () => {
+  const agent = { CLAUDECODE: '1' };
+
+  test('an agent session is told which commits changed while being replayed', () => {
+    const res = rebaseFeature(agent, { 10: 'TEN' });
+    passed(res);
+    assert.match(res.stderr, /harness: при ребейзе изменились правки коммитов/);
+    assert.match(res.stderr, /[0-9a-f]{7} feat: ten\n {4}git range-diff [0-9a-f]{7}\^! [0-9a-f]{7}\^!/);
+  });
+
+  test('a clean replay is silent, even next to a line changed upstream', () => {
+    const res = rebaseFeature(agent, { 8: 'EIGHT' });
+    passed(res);
+    assert.doesNotMatch(res.stderr, /harness/);
+  });
+
+  test('a person and an amend are left alone', () => {
+    const person = rebaseFeature({}, { 10: 'TEN' });
+    passed(person);
+    assert.doesNotMatch(person.stderr, /harness/);
+    const repo = newRepo();
+    const amend = git(repo, ['commit', '-q', '--amend', '-m', 'chore: init again'], agent);
+    passed(amend);
+    assert.doesNotMatch(amend.stderr, /harness/);
   });
 });
 

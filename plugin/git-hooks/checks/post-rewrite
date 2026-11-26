@@ -1,0 +1,29 @@
+#!/bin/sh
+# harness post-rewrite: after a rebase, names to an agent session the commits whose own
+# changes are not what they were. That is where conflicts were resolved: new code no
+# reviewer has seen. Changes are compared without context, so a clean replay is silent.
+# Usage: post-rewrite <rebase|amend>, with "<old> <new>" pairs on stdin.
+. "$(dirname -- "$0")/lib.sh"
+
+[ "${1:-}" = rebase ] || exit 0
+harness_agent_session || exit 0
+
+_pr_changes() {
+  git diff-tree -p -U0 --root --no-commit-id "$1" | git patch-id --stable | cut -d' ' -f1
+}
+
+_pr_list=
+while read -r _pr_old _pr_new _pr_rest; do
+  [ "$(_pr_changes "$_pr_old")" = "$(_pr_changes "$_pr_new")" ] && continue
+  _pr_list="$_pr_list$(git log -1 --format='  %h %s' "$_pr_new")
+    git range-diff $(git rev-parse --short "$_pr_old")^! $(git rev-parse --short "$_pr_new")^!
+"
+done
+
+[ -n "$_pr_list" ] || exit 0
+{
+  echo "harness: при ребейзе изменились правки коммитов — здесь разрешали конфликты."
+  echo "Это новый код, его не видел ни один ревьюер. До push отдай его на ревью, дифф — командой под коммитом:"
+  printf '%s' "$_pr_list"
+} >&2
+exit 0

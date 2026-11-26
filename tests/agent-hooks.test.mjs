@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, write } from './helpers.mjs';
+import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, rebaseFeature, write } from './helpers.mjs';
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
 import { claudeSettingsPath, gitHooksStatus, installGitHooks, setClaudeAttribution, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
 import { repoState, stateDirs } from '../plugin/scripts/lib.mjs';
@@ -591,6 +591,8 @@ describe('installer', () => {
     const blocked = git(repo, ['commit', '-q', '-m', 'ci: x'], env);
     assert.notEqual(blocked.status, 0);
     assert.match(blocked.stderr, /ЗАПРЕТ \[protected\]/);
+    const rebased = rebaseFeature({ ...env, CLAUDECODE: '1' }, { 10: 'TEN' }, { hooks: false });
+    assert.match(rebased.stderr, /изменились правки коммитов[\s\S]*feat: ten/);
 
     if (result.mode === 'hookspath') {
       const husky = newRepo({ hooks: false });

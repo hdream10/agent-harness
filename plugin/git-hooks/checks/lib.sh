@@ -1,7 +1,7 @@
 #!/bin/sh
 # Shared helpers for the harness git hooks.
 # POSIX sh on purpose: the hooks must run from any git client with nothing but
-# git, grep, sed and awk on PATH. Sourced by pre-commit, commit-msg and pre-push.
+# git, grep, sed and awk on PATH. Sourced by every check next to it.
 
 LC_ALL=C
 export LC_ALL

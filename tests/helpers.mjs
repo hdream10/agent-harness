@@ -116,3 +116,26 @@ export function commitOk(repo, message, env) {
   if (res.status !== 0) throw new Error(`setup commit failed:\n${res.out}`);
   return res;
 }
+
+// Twenty numbered lines on `main`; `feature` rewrites line 10, then `main` moves on with
+// `upstream` (an edit to its lines). The feature is rebased onto it in the given session,
+// and a conflict is resolved by keeping both edits of line 10.
+export function rebaseFeature(env, upstream, repoOptions) {
+  const repo = newRepo(repoOptions);
+  const lines = Array.from({ length: 20 }, (_, i) => `${i + 1}`);
+  const text = (edit) => `${lines.map((line, i) => edit[i + 1] ?? line).join('\n')}\n`;
+  write(repo, 'f.txt', text({}));
+  commitOk(repo, 'chore: lines');
+  git(repo, ['checkout', '-q', '-b', 'feature']);
+  write(repo, 'f.txt', text({ 10: 'ten' }));
+  commitOk(repo, 'feat: ten');
+  git(repo, ['checkout', '-q', 'main']);
+  write(repo, 'f.txt', text(upstream));
+  commitOk(repo, 'feat: upstream');
+  git(repo, ['checkout', '-q', 'feature']);
+  const res = git(repo, ['rebase', 'main'], env);
+  if (res.status === 0) return res;
+  write(repo, 'f.txt', text({ ...upstream, 10: `ten ${upstream[10]}` }));
+  git(repo, ['add', '-A']);
+  return git(repo, ['rebase', '--continue'], { ...env, GIT_EDITOR: 'true' });
+}

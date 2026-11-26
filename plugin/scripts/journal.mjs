@@ -325,7 +325,9 @@ export async function claudeRecord(file) {
   const subDir = path.join(file.replace(/\.jsonl$/, ''), 'subagents');
   for (const name of list(subDir).filter((entry) => entry.endsWith('.jsonl'))) {
     const sub = await scanClaude(path.join(subDir, name), { subagent: true });
-    const type = readJson(path.join(subDir, name.replace(/\.jsonl$/, '.meta.json')))?.agentType;
+    // A role started under a name of its own keeps the name in agentType and the role aside.
+    const meta = readJson(path.join(subDir, name.replace(/\.jsonl$/, '.meta.json')));
+    const type = meta?.spawnedAgentType || meta?.agentType;
     const role = roleName(type);
     if (isHarnessRole(type)) flow = true;
     const part = spent(sub.replies);
