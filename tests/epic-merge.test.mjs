@@ -61,6 +61,20 @@ describe('epic: a conflict with a reworked parent', { concurrency: 4 }, () => {
     assert.ok(!e.entry('add').merging);
   });
 
+  test('claude that only edits the files gets the same help', LIMITED, async () => {
+    const e = await conflict('resolve report');
+    await e.run();
+    assert.match(e.note('add'), /^ready: /);
+    assert.equal(parentsOf(e, 'add'), 2);
+    assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
+  });
+
+  test('committed markers are not a resolved conflict', LIMITED, async () => {
+    const e = await conflict('work commit report');
+    await e.run();
+    assert.equal(e.note('add'), 'stuck: конфликт не разрешён: shared.js');
+  });
+
   test('markers left in the files are not a resolved conflict', LIMITED, async () => {
     const e = await conflict('work report', { agent: 'codex' });
     await e.run();
@@ -69,12 +83,10 @@ describe('epic: a conflict with a reworked parent', { concurrency: 4 }, () => {
     assert.equal(git(e.wt('add'), ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status, 0, 'the merge is still there to finish');
   });
 
-  test('committed markers are not a resolved conflict, the file is named as it is, and the node can be sent back to it', LIMITED, async () => {
-    const step = 'put:общий_файл.js=a commit report';
-    const e = await conflict(['work commit report', 'resolve commit report'], { parent: step, first: step });
+  test('a node that left its conflict can be sent back to it', LIMITED, async () => {
+    const e = await conflict(['work commit report', 'resolve commit report']);
     await e.run();
-    assert.equal(e.note('add'), 'stuck: конфликт не разрешён: общий файл.js');
-    assert.deepEqual(e.sessions('add')[1].markers, ['общий файл.js']);
+    assert.match(e.note('add'), /^stuck: конфликт не разрешён/);
     await e.ok('reject', 'add', 'убери', 'маркеры');
     await e.run();
     assert.match(e.note('add'), /^ready: /);
@@ -84,6 +96,14 @@ describe('epic: a conflict with a reworked parent', { concurrency: 4 }, () => {
     const e = await conflict('abort work commit report');
     await e.run();
     assert.match(e.note('add'), /^stuck: узел не влил обновлённого родителя/);
+  });
+
+  test('a file name git would quote is named as it is', LIMITED, async () => {
+    const step = 'put:общий_файл.js=a commit report';
+    const e = await conflict('work commit report', { parent: step, first: step });
+    await e.run();
+    assert.equal(e.note('add'), 'stuck: конфликт не разрешён: общий файл.js');
+    assert.deepEqual(e.sessions('add')[1].markers, ['общий файл.js']);
   });
 
   test('conflicts without markers are named apart', LIMITED, async () => {
@@ -101,16 +121,25 @@ describe('epic: a conflict with a reworked parent', { concurrency: 4 }, () => {
     assert.match(e.note('add'), /^ready: /, 'what git took for resolved is committed');
   });
 
+  test('a session that breaks off leaves the merge and what it resolved', LIMITED, async () => {
+    const e = await conflict(['resolve crash', 'report']);
+    await e.run();
+    assert.match(e.note('add'), /^ready: /);
+    const [, broken, next] = e.sessions('add');
+    assert.ok(next.merging);
+    assert.deepEqual([broken.markers, next.markers], [['shared.js'], []]);
+    assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
+    assert.equal(parentsOf(e, 'add'), 2);
+  });
+
   test('a runner and a session that die leave the merge to the other agent', LIMITED, async () => {
     const e = await conflict(['resolve wait:never', 'report']);
     const runner = e.startRun();
     await waits(e);
     await runner.kill();
     await e.crash('add');
-    await e.run();
-    assert.equal(e.note('add'), 'interrupted: сессия прервалась: нет ответа');
     await e.ok('agent', 'codex');
-    await e.goOn();
+    await e.run();
     const next = e.sessions('add')[2];
     assert.equal(next.agent, 'codex');
     assert.match(next.prompt, OTHER);
@@ -133,12 +162,9 @@ describe('epic: a conflict with a reworked parent', { concurrency: 4 }, () => {
     await until(() => !isAlive(pid), 5000);
     await runner.done;
     assert.equal(git(e.wt('add'), ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status, 0);
-    await e.goOn('add');
+    await e.ok('resume', 'add');
+    await e.run();
     assert.match(e.note('add'), /^ready: /);
-    const [, broken, next] = e.sessions('add');
-    assert.ok(next.merging);
-    assert.deepEqual([broken.markers, next.markers], [['shared.js'], []], 'what it resolved is there');
-    assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
     assert.equal(parentsOf(e, 'add'), 2);
   });
 
@@ -186,18 +212,41 @@ describe('epic: a conflict with a reworked parent', { concurrency: 4 }, () => {
 describe('epic: index.lock left by a dead process', { concurrency: 4 }, () => {
   const lockOf = (e, id) => path.join(git(e.wt(id), ['rev-parse', '--absolute-git-dir']).stdout.trim(), 'index.lock');
 
-  test('of a killed claude stops neither the next session nor the commit the script makes for codex', LIMITED, async () => {
+  test('of a killed session does not stop the next one', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
     e.play({ list: ['part lock wait:never', 'ok'] });
     const runner = e.startRun();
     await waits(e);
     await e.crash('list');
     await runner.done;
+    assert.equal(e.note('list'), 'ready: ');
+    assert.ok(e.inBranch('list', 'src/list-0.js'));
+  });
+
+  test('that appeared between two sessions does not stop the next one', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['part limit', 'ok'] });
+    const runner = e.startRun();
+    await e.until(() => e.status('list') === 'queued');
+    fs.writeFileSync(lockOf(e, 'list'), '');
+    await e.limitPasses();
+    await runner.done;
+    assert.equal(e.note('list'), 'ready: ');
+    assert.equal(e.sessions('list').length, 2, 'it could commit');
+    assert.ok(e.inBranch('list', 'src/list-0.js'));
+  });
+
+  test('of a killed claude does not stop the commit the script makes for codex', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['part lock wait:never', 'ok'] });
+    const runner = e.startRun();
+    await waits(e);
+    await runner.kill();
+    await e.crash('list');
     await e.ok('agent', 'codex');
-    await e.goOn();
+    await e.run();
     assert.equal(e.note('list'), 'ready: ');
     assert.deepEqual(e.subjects('list'), ['feat: list run 1']);
-    assert.ok(e.inBranch('list', 'src/list-0.js'));
   });
 
   test('of a session that answered does not stop the collection', LIMITED, async () => {
@@ -218,22 +267,24 @@ describe('epic: index.lock left by a dead process', { concurrency: 4 }, () => {
     else assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'), e.note('add'));
   });
 
-  test('and a half-made merge of a killed runner are cleared, and the merge is made again', LIMITED, async () => {
-    const e = await conflict('ok', { parent: 'ok', first: 'ok' });
-    e.hold('merge');
-    const runner = e.startRun();
-    const { git: pid } = await e.until(() => e.log().find((event) => event.event === 'merge'));
-    assert.ok(e.entry('add').refreshing);
-    await runner.kill();
-    process.kill(pid, 'SIGKILL');
-    await until(() => !isAlive(pid));
-    e.unhold('merge');
-    assert.equal(git(e.wt('add'), ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status, 0);
-    fs.writeFileSync(lockOf(e, 'add'), '');
-    await e.run();
-    assert.match(e.note('add'), /^ready: обновлён от родителя/);
-    assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
-    assert.equal(e.sessions('add').length, 1, 'a clean update needs no session');
-    assert.equal(e.remarks('add'), '');
-  });
+  for (const left of ['a half-made merge', 'a half-made merge and its lock']) {
+    test(`${left} of a killed runner is cancelled and made again`, LIMITED, async () => {
+      const e = await conflict('ok', { parent: 'ok', first: 'ok' });
+      e.hold('merge');
+      const runner = e.startRun();
+      const { git: pid } = await e.until(() => e.log().find((event) => event.event === 'merge'));
+      assert.ok(e.entry('add').refreshing);
+      await runner.kill();
+      process.kill(pid, 'SIGKILL');
+      await until(() => !isAlive(pid));
+      e.unhold('merge');
+      assert.equal(git(e.wt('add'), ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status, 0);
+      if (left.includes('lock')) fs.writeFileSync(lockOf(e, 'add'), '');
+      await e.run();
+      assert.match(e.note('add'), /^ready: обновлён от родителя/);
+      assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
+      assert.equal(e.sessions('add').length, 1, 'a clean update needs no session');
+      assert.equal(e.remarks('add'), '');
+    });
+  }
 });

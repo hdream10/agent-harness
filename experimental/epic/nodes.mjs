@@ -5,14 +5,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { repoState } from '../../plugin/scripts/lib.mjs';
 import { command, outcome } from './agents.mjs';
 import { appeared, baseRef, branchGone, branchOf, buildBase, commitWork, conflicts, dirty, dropMerge, endMerge, hasMarkers, hasWorktree, isStale, mergeHead, mergeParent, prepareWorktree, sizeOf, unlock, untracked, worktreeOf } from './branches.mjs';
 import { EpicError, firstLine, git, order, readIf } from './plan.mjs';
-import { ACCEPTED, SETTLED, STATUS, endSessions, entryOf, held, helperAlive, helperMark, processes, readState, sameAgent, sessionAlive, withState } from './state.mjs';
+import { ACCEPTED, SETTLED, STATUS, endSessions, entryOf, held, helperAlive, helperMark, limitedUntil, processes, readState, sameAgent, sessionAlive, withState } from './state.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VERIFY = path.resolve(HERE, '../../plugin/scripts/verify.mjs');
 const NODE_RULES = path.join(HERE, 'node.md');
+const MINUTE = Number(process.env.HARNESS_EPIC_MINUTE_MS || 60000);
+const WAITS = [1, 5, 15];
+const FALLS = 3;
+const wait = (tries) => ({ tries, retry_at: Date.now() + WAITS[Math.min(tries, WAITS.length) - 1] * MINUTE });
+const offline = (tries = 0, text) => ({ ...wait(tries + 1), note: `нет связи: ${text}` });
 
 const folderOf = (dir, id) => path.join(dir, 'nodes', id);
 const inFolder = (dir, id, name) => path.join(folderOf(dir, id), name);
@@ -36,7 +42,7 @@ function openReport(dir, id) {
 export function giveWork(dir, id, entry, { text, author, note }) {
   remark(dir, id, text, author);
   openReport(dir, id);
-  Object.assign(entry, { status: 'rework', rework: true, note });
+  Object.assign(entry, { status: 'rework', rework: true, tries: 0, fails: 0, retry_at: null, stuck_by: null, note });
 }
 
 const LISTED = 100;
@@ -77,6 +83,9 @@ function prompt(dir, node, { run, agent, first, resumed, status, rework, ended, 
   return `${flow}Ты продолжаешь узел эпика за другой сессией. Прочитай ${NODE_RULES}, потом handoff.md и progress.md, и сверь с git. Сделанное не переделывай, решения не пересматривай, «тесты проходят» проверь прогоном.${again}${where}${card}${disk}\nХод работы: ${file('progress.md')}${remarks}`;
 }
 
+// A session that changes neither the code nor its notes has not moved on.
+const progressOf = (dir, id) => `${repoState(worktreeOf(dir, id))?.hash} ${crypto.createHash('sha256').update(readIf(inFolder(dir, id, 'progress.md'))).digest('hex')}`;
+
 // --- checks and dependencies -----------------------------------------------------------------
 
 const script = (run, wt, args = []) => spawnSync(process.execPath, [`--title=${helperMark(run)}`, VERIFY, ...args], { cwd: wt, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -98,6 +107,8 @@ function keep(dir, node, entry, facts) {
   Object.assign(entry, facts);
 }
 
+const OFFLINE = /ECONN|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|(?<![\w/-])network(?![\w/-])|fetch failed/i;
+
 // What an install leaves behind is not the node's work: what there was before is written down, so
 // that it is told apart even when the runner dies halfway.
 function sweep(dir, node, entry) {
@@ -106,23 +117,23 @@ function sweep(dir, node, entry) {
   keep(dir, node, entry, { installing: null, installed: [...new Set([...(entry.installed || []), ...made])] });
 }
 
-// Installs what the manifests ask for now; ones with conflict markers wait for the session. Says why
-// the dependencies are not there, and decides nothing about the node.
+// Installs what the manifests ask for now; ones with conflict markers wait for the session. It decides
+// nothing about the node: `later` — no network, try again, `failed` — why the dependencies are not there.
 function install(dir, node, entry, run) {
   const wt = worktreeOf(dir, node.id);
-  if (entry.deps === wanted(wt) || manifests(wt).some((name) => hasMarkers(wt, name))) return '';
+  if (entry.deps === wanted(wt) || manifests(wt).some((name) => hasMarkers(wt, name))) return {};
   keep(dir, node, entry, { installing: untracked(wt, entry.installed) });
   const done = script(run, wt, ['--install']);
   sweep(dir, node, entry);
   const ok = [0, 2].includes(done.status); // 2: nothing to install here
   keep(dir, node, entry, { deps: ok ? wanted(wt) : '' });
-  if (ok) return '';
+  if (ok) return {};
   const said = `${done.stdout || ''}\n${done.stderr || ''}`;
   // What the package manager said stands indented under the line of the step, the path of the log last.
   const lines = said.split('\n').filter((line) => /^ {4}/.test(line)).map((line) => line.trim());
   const log = lines.pop();
   const why = lines.find((line) => /\berror\b|ERR[!_]/i.test(line) && !/\bwarn/i.test(line)) || lines.find((line) => !/^…?$/.test(line)) || firstLine(said);
-  return [why, log].filter(Boolean).join('; ');
+  return OFFLINE.test(said) ? { later: offline(entry.tries, why) } : { failed: [why, log].filter(Boolean).join('; ') };
 }
 
 // --- starting --------------------------------------------------------------------------------
@@ -149,7 +160,7 @@ function launch(dir, plan, node, permissionMode) {
     for (const name of ['run.json', 'run.err']) fs.rmSync(file(name), { force: true });
     const entry = edit(node.id);
     const old = structuredClone(entry);
-    const reserved = { status: 'running', run, agent: state.agent.name, home: state.agent.home, pid: null, note: '' };
+    const reserved = { status: 'running', run, agent: state.agent.name, home: state.agent.home, pid: null, note: '', retry_at: null };
     const before = Object.fromEntries([...Object.keys(reserved), 'session'].map((name) => [name, old[name] ?? null]));
     Object.assign(entry, reserved, { before });
     return { ...old, by: state.agent, resumed: sameSession(state, old) };
@@ -173,14 +184,16 @@ function launch(dir, plan, node, permissionMode) {
   // A worktree made anew has nothing installed.
   if (was.deps && !hasWorktree(wt)) keep(dir, node, was, { deps: null });
   const broken = prepareWorktree(dir, plan, node, run, first);
-  if (broken) return giveUp({ status: 'stuck', note: broken });
+  if (broken) return giveUp({ status: 'stuck', stuck_by: null, note: broken });
   sweep(dir, node, was);
   // Codex cannot install: its sandbox has no network.
-  const failed = agent === 'codex' && install(dir, node, was, run);
+  const { later, failed } = agent === 'codex' ? install(dir, node, was, run) : {};
+  if (later) return giveUp({ status: 'interrupted', ...later });
   const bare = failed && `Зависимости не встали: ${failed}`;
   if (first) openReport(dir, node.id);
   else handoff(dir, plan, node, was, bare);
   const text = prompt(dir, node, { run, agent, first, resumed, status: was.status, rework: was.rework, ended: was.ended, bare });
+  const mark = progressOf(dir, node.id);
 
   // Codex names its sessions itself: its id is known once it has said something.
   const session = resumed || agent === 'codex' ? was.session : { agent, id: crypto.randomUUID(), home };
@@ -189,7 +202,7 @@ function launch(dir, plan, node, permissionMode) {
       unreserve(entry);
       return false;
     }
-    Object.assign(entry, { resumed, session });
+    Object.assign(entry, { mark, resumed, session });
     return true;
   });
   if (!go) return;
@@ -202,7 +215,7 @@ function launch(dir, plan, node, permissionMode) {
   child.unref();
   fs.closeSync(out);
   fs.closeSync(err);
-  if (!child.pid) return giveUp({ status: 'interrupted', note: `сессия прервалась: не запустился ${program}` });
+  if (!child.pid) return giveUp({ status: 'stuck', stuck_by: 'agent', note: `не запустился ${program}` });
   const stopped = update((entry, state) => {
     entry.pid = child.pid;
     delete entry.before;
@@ -215,12 +228,14 @@ function launch(dir, plan, node, permissionMode) {
 
 // --- collecting ------------------------------------------------------------------------------
 
-// The checks the script makes itself: a session saying it is done is not proof.
+// The checks the script makes itself: a session saying it is done is not proof. No status — no
+// network for the dependencies: nothing is decided until it is back.
 function settle(dir, plan, node, entry) {
   const wt = worktreeOf(dir, node.id);
   const gone = branchGone(plan, wt, node);
   if (gone) return { status: 'stuck', note: gone };
-  const failed = entry.deps == null ? '' : install(dir, node, entry, entry.run);
+  const { later, failed } = entry.deps == null ? {} : install(dir, node, entry, entry.run);
+  if (later) return later;
   if (dirty(wt, entry.installed).length || mergeHead(wt)) return { status: 'stuck', note: 'в worktree незакоммиченные правки' };
   const verify = script(entry.run, wt);
   if (verify.status !== 0) {
@@ -240,19 +255,19 @@ function messageOf(report) {
   return /^(нет\.?|[-–—]+|<.*>)$/i.test(message || '-') ? '' : message;
 }
 
-// What an answered session did: its report, then its merge, its commit and the checks.
+// What an answered session did: its report, then its merge, its commit and the checks. `lost` and
+// `vague` — it said nothing that ends the work.
 function judge(dir, plan, node, entry) {
   const wt = worktreeOf(dir, node.id);
   const file = inFolder(dir, node.id, 'report.md');
   const stuck = (note) => ({ status: 'stuck', note });
-  const interrupted = (note) => ({ status: 'interrupted', note });
   if (!fs.existsSync(file)) return stuck('нет отчёта report.md');
   const report = fs.readFileSync(file, 'utf8');
   const verdict = /^ИТОГ:[ \t]*(.*)$/m.exec(report)?.[1].trim();
   if (!verdict) return stuck('в отчёте нет строки «ИТОГ:»');
-  if (/^в работе/i.test(verdict)) return interrupted('сессия прервалась: закончила ход, а отчёт „в работе“');
+  if (/^в работе/i.test(verdict)) return { lost: 'закончила ход, а отчёт „в работе“' };
   if (/^(застрял|блокер)/i.test(verdict)) return stuck(verdict);
-  if (!/^готово/i.test(verdict)) return interrupted(`в отчёте непонятный ИТОГ «${firstLine(verdict)}»: нужно «готово» или «застрял — причина»`);
+  if (!/^готово/i.test(verdict)) return { vague: `в отчёте непонятный ИТОГ «${firstLine(verdict)}»: нужно «готово» или «застрял — причина»` };
   const gone = branchGone(plan, wt, node);
   if (gone) return stuck(gone);
   sweep(dir, node, entry);
@@ -261,6 +276,7 @@ function judge(dir, plan, node, entry) {
   const uncommitted = commitWork(wt, messageOf(report), entry);
   if (uncommitted) return { ...stuck(uncommitted), merging: null };
   const checked = settle(dir, plan, node, entry);
+  if (!checked.status) return checked;
   return { ...checked, merging: null, ...(checked.status === 'ready' ? { rework: false } : {}) };
 }
 
@@ -280,41 +296,66 @@ function spent(entry, said) {
   return { session: total ? { ...session, total } : session, [field]: (entry[field] || 0) + more };
 }
 
-// What becomes of the node when its session gave no answer. `limit` holds the epic.
-function cutOff({ kind, text }, session) {
-  const status = 'interrupted';
-  if (kind === 'full') return { status, note: 'сессия переполнилась, продолжит новая', session: { ...session, lost: true } };
-  if (kind === 'gone') return { status, note: 'сессия не нашлась, продолжит новая', session: { ...session, lost: true } };
-  return { status, note: `сессия прервалась: ${firstLine(text) || 'нет ответа'}`, limit: kind === 'limit' };
-}
-
-// What a finished session left, and what becomes of the node.
+// What a finished session left, and what becomes of the node; no status — it is collected again later.
 function finish(dir, plan, node, entry) {
   unlock(worktreeOf(dir, node.id));
   const said = lastOutcome(dir, node.id, entry);
-  const done = { pid: null, note: '', ...spent(entry, said) };
-  const result = said.kind === 'answer' ? judge(dir, plan, node, entry) : cutOff(said, done.session);
-  if (result.status === 'interrupted' && entry.stopped === entry.run) return { ...done, status: 'interrupted', note: 'остановлен владельцем' };
-  return { ...done, ...result };
+  const moved = progressOf(dir, node.id) !== entry.mark;
+  const { tries = 0, fails = 0 } = moved ? {} : entry;
+  const done = { pid: null, note: '', retry_at: null, stuck_by: null, tries, fails, ...spent(entry, said) };
+  const text = firstLine(said.text);
+  const stopped = entry.stopped === entry.run && { ...done, status: 'interrupted', note: 'остановлен владельцем' };
+  const lost = (what, fallen) => {
+    if (fallen >= FALLS) return { ...done, fails: fallen, status: 'stuck', stuck_by: 'agent', note: `сессия падает: ${what}` };
+    return { ...done, fails: fallen, ...wait(tries + 1), status: 'interrupted', note: `сессия оборвалась: ${what}` };
+  };
+  if (stopped && said.kind !== 'answer') return stopped;
+  switch (said.kind) {
+    case 'limit':
+      return { ...done, status: 'queued', note: 'ждёт сброса лимита', limit: said.until };
+    case 'owner':
+      return { ...done, status: 'stuck', stuck_by: 'agent', note: `нужен владелец: ${text}` };
+    case 'full':
+    case 'gone': {
+      const note = said.kind === 'full' ? 'сессия переполнилась, продолжит новая' : 'сессия не нашлась, продолжит новая';
+      return { ...done, status: 'interrupted', note, session: { ...done.session, lost: true } };
+    }
+    case 'network':
+      return { ...done, ...offline(tries, text || 'нет ответа'), status: 'interrupted' };
+    case 'answer': {
+      const { lost: unfinished, vague, ...verdict } = judge(dir, plan, node, entry);
+      // A session that keeps working and never ends the work is no better than one that falls.
+      const again = (entry.fails || 0) + 1;
+      if (unfinished) return stopped || lost(unfinished, again);
+      if (vague) return { ...done, tries: 0, fails: again, status: again >= FALLS ? 'stuck' : 'interrupted', note: vague };
+      return verdict.status ? { ...done, tries: 0, fails: 0, ...verdict } : verdict;
+    }
+    default:
+      return lost(text || 'нет ответа', moved ? 0 : fails + 1);
+  }
 }
 
 // Takes in a session that has ended. Both the runner and `stop` may come here: the first one to
 // write the launch down wins.
 export function collect(dir, plan, node, table) {
   const entry = entryOf(readState(dir), node.id);
-  if (entry.status !== 'running' || sessionAlive(entry, table)) return;
+  if (entry.status !== 'running' || entry.retry_at > Date.now() || sessionAlive(entry, table)) return;
   // Reserved by a runner that died before it started anything.
   const unborn = !entry.pid && !fs.existsSync(inFolder(dir, node.id, 'run.json'));
   const result = unborn ? null : finish(dir, plan, node, entry);
   withState(dir, (state, edit) => {
     const now = edit(node.id);
     if (now.status !== 'running' || now.run !== entry.run) return;
-    if (unborn) return unreserve(now);
+    if (unborn) {
+      unreserve(now);
+      Object.assign(now, { status: 'interrupted', note: now.note || 'запуск прервался до начала сессии' });
+      return;
+    }
     const { limit, ...rest } = result;
     delete now.before;
-    Object.assign(now, rest, { ended: rest.note || STATUS[rest.status] });
-    // A limit of another agent says nothing about the one in use now.
-    if (limit && sameAgent(state, entry)) state.hold ||= 'pause';
+    Object.assign(now, rest, rest.status && { ended: rest.note || STATUS[rest.status] });
+    // A limit of another profile says nothing about the one in use now.
+    if (limit && (state.agent.name !== entry.agent || sameAgent(state, entry))) state.limits[entry.agent] = limit;
   });
 }
 
@@ -332,15 +373,16 @@ function conflictRemark(ref, { files, plain }, text) {
     .join('\n\n');
 }
 
-// A stale node takes its parents' new heads. A conflict or failed checks go back to the node as `work`.
+// A stale node takes its parents' new heads. A conflict or failed checks go back to the node as
+// `work`; with `retry_at` it is all done again later.
 function refresh(dir, plan, node, entry) {
   const base = buildBase(plan, node);
-  if (base.error) return { status: 'stuck', note: base.error };
+  if (base.error) return { status: 'stuck', stuck_by: null, note: base.error };
   const wt = worktreeOf(dir, node.id);
   sweep(dir, node, entry);
   if (entry.refreshing) dropMerge(wt, entry.run);
   const { error, conflict, text } = mergeParent(wt, base.ref, entry.run);
-  if (error) return { status: 'stuck', note: error };
+  if (error) return { status: 'stuck', stuck_by: null, note: error };
   // The agent installed for the manifests there were before the merge.
   if (entry.deps == null && wanted(wt) !== entry.deps_before) keep(dir, node, entry, { deps: entry.deps_before });
   if (conflict) {
@@ -348,6 +390,7 @@ function refresh(dir, plan, node, entry) {
     return { merging: { sha, files }, work: { note: 'конфликт с обновлённым родителем', text: conflictRemark(base.ref, conflict, text) } };
   }
   const checked = settle(dir, plan, node, entry);
+  if (!checked.status) return checked;
   if (checked.status !== 'ready') {
     const why = `После того как в ветку влилась новая версия родителя (${base.ref}): ${checked.note}. Почини.`;
     return { work: { note: `после обновления от родителя: ${checked.note}`, text: why } };
@@ -358,7 +401,7 @@ function refresh(dir, plan, node, entry) {
 function refreshStale(dir, plan, node) {
   const state = readState(dir);
   const entry = entryOf(state, node.id);
-  if (!entry.refreshing && !isStale(plan, state, node)) return;
+  if (entry.retry_at > Date.now() || (!entry.refreshing && !isStale(plan, state, node))) return;
   if (!entry.refreshing) entry.deps_before = wanted(worktreeOf(dir, node.id));
   // Marked before the merge: until the merged branch passes the checks, commands leave the node
   // alone, and a runner that dies meanwhile has the next one check it again.
@@ -372,26 +415,29 @@ function refreshStale(dir, plan, node) {
   withState(dir, (_, edit) => {
     const now = edit(node.id);
     if (work) giveWork(dir, node.id, now, { ...work, author: 'скрипт' });
-    Object.assign(now, result, { refreshing: false });
+    Object.assign(now, { tries: 0, retry_at: null }, result, { refreshing: Boolean(result.retry_at) });
   });
 }
 
 // --- one pass --------------------------------------------------------------------------------
 
-function startable(plan, state, node) {
+// May start now or will with time: nothing but a limit or a pause between tries is in the way.
+function willStart(plan, state, node) {
   if (held(plan, state, node.id)) return false;
   const { status } = entryOf(state, node.id);
-  if (['rework', 'queued'].includes(status)) return true;
+  if (['rework', 'queued', 'interrupted'].includes(status)) return true;
   if (status !== 'waiting') return false;
   const enough = state.mode === 'nonstop' ? SETTLED : ACCEPTED;
   return (node.parents || []).every((parent) => enough.includes(entryOf(state, parent).status));
 }
 
+const startable = (plan, state, node) => willStart(plan, state, node) && !limitedUntil(state) && Date.now() >= (entryOf(state, node.id).retry_at || 0);
+
 // Whether there is anything left to do or to wait for.
 export const pending = (plan, state) =>
   plan.nodes.some((node) => {
     const { status, refreshing } = entryOf(state, node.id);
-    return status === 'running' || refreshing || startable(plan, state, node) || isStale(plan, state, node);
+    return status === 'running' || refreshing || willStart(plan, state, node) || isStale(plan, state, node);
   });
 
 // The trouble of one node does not stop the others.
@@ -408,7 +454,7 @@ function guard(dir, node, action) {
       // Its session had run, and this is how the launch ended.
       if (entry.status === 'running' && !entry.before) entry.ended = note;
       unreserve(entry);
-      Object.assign(entry, { status: 'stuck', refreshing: false, note });
+      Object.assign(entry, { status: 'stuck', stuck_by: null, refreshing: false, note });
     });
   }
 }

@@ -12,8 +12,7 @@
 //   node epic.mjs mode      <dir> stop|nonstop            a child waits for acceptance, or for checks
 //   node epic.mjs pause     <dir> [id]                    end what is begun, start nothing new
 //   node epic.mjs stop      <dir> [id]                    the same, and end the sessions right away
-//   node epic.mjs resume    <dir> [id]                    lift the hold, go on with what was interrupted;
-//                                                         a stuck node goes on only by its id
+//   node epic.mjs resume    <dir> [id]                    go on from where it stopped
 //   node epic.mjs agent     <dir> claude|codex [--home <folder>]   who runs the next launches
 //   node epic.mjs accept    <dir> <id>
 //   node epic.mjs reject    <dir> <id> <remarks>          the node reworks them
@@ -33,7 +32,7 @@ import { askCommand, outcome } from './agents.mjs';
 import { countLines, isStale, sizeOf, worktreeOf } from './branches.mjs';
 import { answered, collect, giveWork, pending, sameSession, step } from './nodes.mjs';
 import { EpicError, check, checkPlan, findNode, links, loadPlan, order, refuse, sections, taskFile, taskText } from './plan.mjs';
-import { ACCEPTED, STATUS, endHelpers, endSessions, entryOf, held, leaveRunner, processes, readState, runnerAlive, runnerPid, sameAgent, sessionAlive, takeRunner, withState } from './state.mjs';
+import { ACCEPTED, STATUS, endHelpers, endSessions, entryOf, held, leaveRunner, limitedUntil, processes, readState, runnerAlive, runnerPid, sameAgent, sessionAlive, takeRunner, withState } from './state.mjs';
 
 export { check, countLines, links, loadPlan, order, readState, sections };
 
@@ -91,6 +90,13 @@ async function run(dir, args) {
   status(dir);
 }
 
+function clock(ms) {
+  const at = new Date(ms);
+  const pad = (value) => String(value).padStart(2, '0');
+  const day = at.toDateString() === new Date().toDateString() ? '' : `${pad(at.getDate())}.${pad(at.getMonth() + 1)} `;
+  return `${day}${pad(at.getHours())}:${pad(at.getMinutes())}`;
+}
+
 function status(dir) {
   const plan = loadPlan(dir);
   const state = readState(dir);
@@ -106,11 +112,13 @@ function status(dir) {
     if (entry.refreshing) extras.push('обновляется от родителя');
     else if (isStale(plan, state, node)) extras.push('устарел: обновит run');
     extras.push(HOLD[entry.hold], entry.mr, entry.note);
+    if (entry.retry_at > Date.now() && (entry.status !== 'interrupted' || !held(plan, state, node.id))) extras.push(`повтор в ${clock(entry.retry_at)}`);
     console.log(`${`${'  '.repeat(level)}${node.id}`.padEnd(20)} ${STATUS[entry.status].padEnd(12)} ${extras.filter(Boolean).join(' · ')}`.trimEnd());
   }
   const acceptable = plan.nodes.filter(
     (node) => entryOf(state, node.id).status === 'ready' && !entryOf(state, node.id).refreshing && (node.parents || []).every((parent) => ACCEPTED.includes(entryOf(state, parent).status)),
   );
+  for (const agent of Object.keys(state.limits)) if (limitedUntil(state, agent)) console.log(`Лимит ${agent} до ${clock(state.limits[agent])}`);
   const total = (field) => Object.values(state.nodes).reduce((sum, entry) => sum + (entry[field] || 0), 0);
   const tokens = total('tokens') ? ` · ${total('tokens')} токенов Codex` : '';
   console.log(`Можно принимать: ${acceptable.map((node) => node.id).join(', ') || 'нет'}`);
@@ -186,12 +194,16 @@ function resume(dir, [id]) {
   const above = withState(dir, (state, edit) => {
     if (id && state.hold) refuse(`эпик ${HOLD[state.hold]}: сначала resume эпика`);
     if (!id) state.hold = null;
+    const limited = limitedUntil(state);
     for (const key of id ? [id] : Object.keys(state.nodes)) {
       const entry = edit(key);
-      entry.hold = null;
-      const stuck = id && entry.status === 'stuck';
-      if (!stuck && entry.status !== 'interrupted') continue;
-      Object.assign(entry, { status: stuck && !entry.run ? 'waiting' : 'queued', note: '' });
+      Object.assign(entry, { hold: null, retry_at: null });
+      const stuck = entry.status === 'stuck' && (id || entry.stuck_by === 'agent');
+      if (id || stuck) Object.assign(entry, { tries: 0, fails: 0 });
+      if (!stuck) continue;
+      const started = entry.run || entry.session;
+      const next = limited ? { status: 'queued', note: 'ждёт сброса лимита' } : { status: 'interrupted', note: '' };
+      Object.assign(entry, started ? next : { status: 'waiting', note: '' }, { stuck_by: null });
     }
     return id && held(plan, state, id);
   });
@@ -207,6 +219,7 @@ function setAgent(dir, [name, ...rest]) {
   const home = given ? path.resolve(given) : null;
   const others = withState(dir, (state) => {
     state.agent = { name, home };
+    delete state.limits[name];
     return Object.entries(state.nodes).filter(([, entry]) => entry.status === 'running' && !sameAgent(state, entry));
   });
   console.log(`epic: следующие запуски ведёт ${name}${home ? ` (${home})` : ''}`);
@@ -239,7 +252,7 @@ function reject(dir, [id, ...words]) {
   const text = words.join(' ').trim() || refuse('нужны замечания: что не так и что сделать');
   const waits = withState(dir, (state, edit) => {
     const entry = notRefreshing(dir, edit(id), id);
-    if (!REJECTABLE.includes(entry.status)) refuse(`узел ${id} ${STATUS[entry.status]}: отклонить можно узел к приёмке, принятый, застрявший, прерванный или в очереди`);
+    if (!REJECTABLE.includes(entry.status)) refuse(`узел ${id} ${STATUS[entry.status]}: отклонить можно узел к приёмке, принятый, застрявший, прерванный или ждущий лимита`);
     giveWork(dir, id, entry, { text, author: 'владелец', note: 'замечания владельца' });
     return held(plan, state, id);
   });

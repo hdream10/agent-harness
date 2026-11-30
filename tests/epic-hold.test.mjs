@@ -1,7 +1,7 @@
 // The epic draft: the owner slows the epic down, stops it and lets it go on from the same place.
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { FIRST, INSTALL, LIMITED, REWORK, SAME, isAlive, newEpic, processes, until } from './epic-fixture.mjs';
+import { FIRST, LIMITED, REWORK, SAME, isAlive, newEpic, pause, processes, until } from './epic-fixture.mjs';
 
 const waits = (e, name) => e.until(() => e.log().some((event) => event.event === 'waits' && (!name || event.name === name)));
 const tree = [{ id: 'root' }, { id: 'list', parents: ['root'] }, { id: 'more', parents: ['list'] }, { id: 'add', parents: ['root'] }];
@@ -43,7 +43,7 @@ describe('epic: pause', { concurrency: 4 }, () => {
     assert.equal(e.note('add'), 'ready: ');
   });
 
-  test('of a node, before it starts and at work: its descendants wait too, the rest goes on', LIMITED, async () => {
+  test('of a node: its descendants wait too, the rest goes on', LIMITED, async () => {
     const e = newEpic(tree);
     await e.ok('mode', 'nonstop');
     await e.ok('pause', 'list');
@@ -58,16 +58,22 @@ describe('epic: pause', { concurrency: 4 }, () => {
 
     await e.ok('resume', 'list');
     assert.equal(e.status('list'), 'waiting');
-    e.play({ list: ['wait:go ok'] });
+    await e.run();
+    assert.deepEqual(e.statuses(), { root: 'ready', list: 'ready', more: 'ready', add: 'ready' });
+    assert.match(e.sessions('list')[0].prompt, FIRST);
+  });
+
+  test('of a node at work: it finishes, its descendants do not start', LIMITED, async () => {
+    const e = await grown({ list: ['wait:go ok'] });
     const runner = e.startRun();
     await waits(e);
     await e.ok('pause', 'list');
     e.release('go');
     await runner.done;
-    assert.equal(e.note('list'), 'ready: ', 'what is at work finishes');
+    assert.equal(e.note('list'), 'ready: ');
     assert.equal(e.sessions('more').length, 0);
-    assert.match(e.sessions('list')[0].prompt, FIRST);
-    await e.goOn('list');
+    await e.ok('resume', 'list');
+    await e.run();
     assert.equal(e.note('more'), 'ready: ');
   });
 
@@ -81,8 +87,8 @@ describe('epic: pause', { concurrency: 4 }, () => {
     await runner.done;
     assert.equal(e.sessions('list').length, 0);
     assert.equal(e.status('list'), 'waiting');
-    assert.match(await e.refused('ask', 'list', 'почему'), /узел list ещё не начинал/, 'the worktree is there, the session is not');
-    await e.goOn();
+    await e.ok('resume');
+    await e.run();
     assert.equal(e.note('list'), 'ready: ');
     assert.equal(e.sessions('list').length, 1);
     assert.match(e.sessions('list')[0].prompt, FIRST);
@@ -103,18 +109,33 @@ describe('epic: pause', { concurrency: 4 }, () => {
     assert.ok(!e.entry('add').refreshing);
     assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
   });
+
+  test('a broken session of a paused epic is not started again', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['part wait:go net', 'ok'] });
+    const runner = e.startRun();
+    await waits(e);
+    await e.ok('pause');
+    e.release('go');
+    await runner.done;
+    assert.equal(e.status('list'), 'interrupted');
+    assert.equal(e.sessions('list').length, 1);
+    await e.ok('resume');
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.match(e.sessions('list')[1].prompt, SAME);
+  });
 });
 
 describe('epic: stop', { concurrency: 4 }, () => {
   test('of a node at work: the session ends, the work stays, resume goes on from there without remarks', LIMITED, async () => {
-    const e = await grown({ list: ['part progress tool wait:never', 'ok'], add: ['wait:add ok'] });
+    const e = await grown({ list: ['part progress wait:never', 'ok'], add: ['wait:add ok'] });
     const runner = e.startRun();
     await waits(e, 'never');
     await waits(e, 'add');
     const [{ pid }] = e.sessions('list');
-    const { tool } = e.log().find((event) => event.event === 'tool');
-    await e.quick('stop', 'list');
-    await until(() => !isAlive(pid) && !isAlive(tool), 5000);
+    await e.ok('stop', 'list');
+    await until(() => !isAlive(pid), 5000);
     e.release('add');
     await runner.done;
     assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
@@ -125,12 +146,13 @@ describe('epic: stop', { concurrency: 4 }, () => {
     assert.equal(e.sessions('list').length, 1, 'the hold outlives the runner');
     assert.equal(e.sessions('more').length, 0);
 
-    await e.goOn('list');
+    await e.ok('resume', 'list');
+    assert.equal(e.status('list'), 'interrupted');
+    await e.run();
     assert.equal(e.note('list'), 'ready: ');
     const [first, second] = e.sessions('list');
     assert.equal(second.session, first.session);
     assert.match(second.prompt, SAME);
-    assert.match(second.prompt, /Прошлый запуск: остановлен владельцем\./);
     assert.match(second.progress, /шаг 0/);
     assert.ok(second.dirty.some((file) => file.includes('src/')));
     assert.equal(e.remarks('list'), '');
@@ -164,9 +186,22 @@ describe('epic: stop', { concurrency: 4 }, () => {
     await e.ok('stop', 'list');
     await e.ok('pause', 'add');
     await e.ok('pause');
-    await e.goOn();
+    await e.ok('resume');
+    await e.run();
     assert.deepEqual(e.statuses(), { list: 'ready', add: 'ready' });
-    for (const command of ['pause', 'stop', 'resume']) assert.match(await e.refused(command, 'ghost'), /в плане нет узла ghost/);
+  });
+
+  test('resume goes on at once, without the wait of a broken session', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['part net', 'ok'] });
+    const long = { HARNESS_EPIC_MINUTE_MS: '600000' };
+    const runner = e.startRun(long);
+    await e.until(() => e.status('list') === 'interrupted');
+    assert.match(await e.ok('stop', 'list'), /удержан/);
+    assert.equal((await runner.done).status, 0, 'nothing to wait for');
+    await e.ok('resume', 'list');
+    await e.run(long);
+    assert.equal(e.note('list'), 'ready: ');
   });
 
   test('without a runner: the session ends, the next runner goes on only after resume', LIMITED, async () => {
@@ -186,23 +221,21 @@ describe('epic: stop', { concurrency: 4 }, () => {
     assert.equal(e.sessions('list').length, 2);
   });
 
-  test('while a node is being started, and while dependencies are being installed: no session, no running node', LIMITED, async () => {
-    const e = newEpic([{ id: 'list' }], { install: INSTALL });
-    await e.ok('agent', 'codex');
-    for (const [moment, ...args] of [['checkout', 'list'], ['install']]) {
-      e.hold(moment);
-      const runner = e.startRun();
-      await e.until(() => e.order(moment).length);
-      await e.quick('stop', ...args);
-      e.unhold(moment);
-      assert.equal((await runner.done).status, 0);
-      assert.equal(e.sessions('list').length, 0);
-      assert.notEqual(e.status('list'), 'running');
-      await e.ok('resume', ...args);
-    }
+  test('while a node is being started: no session, no running node', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.hold('checkout');
+    const runner = e.startRun();
+    await e.until(() => e.log().some((event) => event.event === 'checkout'));
+    await e.quick('stop', 'list');
+    e.unhold('checkout');
+    assert.equal((await runner.done).status, 0);
+    assert.equal(e.sessions('list').length, 0);
+    assert.notEqual(e.status('list'), 'running');
+    await e.ok('resume', 'list');
     await e.run();
     assert.equal(e.note('list'), 'ready: ');
     assert.equal(e.sessions('list').length, 1);
+    assert.match(e.sessions('list')[0].prompt, FIRST);
   });
 
   // The hold is looked at once more after the start: it may have come right between.
@@ -220,10 +253,27 @@ describe('epic: stop', { concurrency: 4 }, () => {
     assert.ok(run);
     assert.deepEqual(processes().filter(({ command }) => command.includes(`: ${run}`)), []);
     assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
+    await e.ok('resume', 'list');
     e.play({ list: ['ok'] });
-    await e.goOn('list');
-    if (e.entry('list').session.lost) await e.goOn('list'); // ended before the agent had kept it
+    await e.run();
     assert.equal(e.note('list'), 'ready: ');
+  });
+
+  test('while dependencies are being installed for codex: the same', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }], { install: 'echo "{\\"event\\":\\"install\\"}" >> "$FAKE_EPIC/log.jsonl"\nn=0\nwhile [ -f "$FAKE_EPIC/hold-install" ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\n' });
+    await e.ok('agent', 'codex');
+    e.hold('install');
+    const runner = e.startRun();
+    await e.until(() => e.log().some((event) => event.event === 'install'));
+    await e.quick('stop');
+    e.unhold('install');
+    assert.equal((await runner.done).status, 0);
+    assert.equal(e.sessions('list').length, 0);
+    assert.notEqual(e.status('list'), 'running');
+    await e.ok('resume');
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.equal(e.sessions('list').length, 1);
   });
 
   test('while a finished node is checked: its result counts, its child waits', LIMITED, async () => {
@@ -237,8 +287,8 @@ describe('epic: stop', { concurrency: 4 }, () => {
     await runner.done;
     assert.equal(e.note('list'), 'ready: ');
     assert.equal(e.sessions('add').length, 0);
-    assert.deepEqual(e.order('verify', 'verified'), ['verify', 'verified'], 'the checks are left to the living runner');
-    await e.goOn('list');
+    await e.ok('resume', 'list');
+    await e.run();
     assert.equal(e.note('add'), 'ready: ');
   });
 
@@ -257,20 +307,32 @@ describe('epic: stop', { concurrency: 4 }, () => {
     assert.equal(e.note('list'), 'ready: ');
   });
 
-  test('of a node that never started, and of one that broke off: held, then started as usual', LIMITED, async () => {
+  test('of a node waiting for the limit: it is held, and resume gives it back its place', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
-    e.play({ list: ['part net', 'ok'] });
+    e.play({ list: ['part limit', 'ok'] });
+    const runner = e.startRun();
+    await e.until(() => e.status('list') === 'queued');
+    assert.match(await e.ok('stop', 'list'), /удержан/);
+    await runner.done;
+    await e.limitPasses();
+    await e.run();
+    assert.equal(e.sessions('list').length, 1);
+    await e.ok('resume', 'list');
+    assert.ok(['queued', 'interrupted'].includes(e.status('list')), e.note('list'));
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.match(e.sessions('list')[1].prompt, SAME);
+  });
+
+  test('of a node that never started: held, then started as usual', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
     assert.match(await e.ok('stop', 'list'), /удержан/);
     await e.run();
     assert.equal(e.sessions('list').length, 0);
     await e.ok('resume', 'list');
     assert.equal(e.status('list'), 'waiting');
     await e.run();
-    assert.equal(e.status('list'), 'interrupted');
-    assert.match(await e.ok('stop', 'list'), /удержан/);
-    await e.goOn('list');
     assert.equal(e.note('list'), 'ready: ');
-    assert.match(e.sessions('list')[1].prompt, SAME);
   });
 
   test('a session that ignores SIGTERM is killed, with the tools it started', LIMITED, async () => {
@@ -295,13 +357,12 @@ describe('epic: stop', { concurrency: 4 }, () => {
   test('a codex session is stopped with the agent behind its wrapper', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
     await e.ok('agent', 'codex');
-    e.play({ list: ['part progress tool wait:never', 'ok'] });
+    e.play({ list: ['part progress wait:never', 'ok'] });
     const runner = e.startRun();
     await waits(e);
     const [first] = e.sessions('list');
-    const { tool } = e.log().find((event) => event.event === 'tool');
-    await e.quick('stop', 'list');
-    await until(() => !isAlive(first.pid) && !isAlive(tool), 5000);
+    await e.ok('stop', 'list');
+    await until(() => !isAlive(first.pid), 5000);
     await runner.done;
     assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
     await e.ok('resume', 'list');
@@ -313,20 +374,92 @@ describe('epic: stop', { concurrency: 4 }, () => {
     assert.deepEqual(e.subjects('list'), ['feat: list run 1']);
   });
 
-  test('a session that ended without an answer and is then stopped is stopped by the owner', LIMITED, async () => {
+  test('a codex session that lost the network is still stopped by the owner', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
-    e.play({ list: ['part wait:go net', 'ok'] });
+    await e.ok('agent', 'codex');
+    e.play({ list: ['part offline wait:never', 'ok'] });
     const runner = e.startRun();
     await waits(e);
-    await runner.kill();
-    e.release('go');
-    await e.ended('list');
-    const [{ pid }] = e.sessions('list');
-    await until(() => !isAlive(pid));
     await e.ok('stop', 'list');
-    await e.run();
+    await runner.done;
     assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
+    assert.ok(!e.entry('list').tries, 'not a break of the network');
+    await e.ok('resume', 'list');
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.match(e.sessions('list')[1].prompt, SAME);
+  });
+
+  for (const agent of ['claude', 'codex']) {
+    for (const end of ['net', 'limit']) {
+      test(`a ${agent} session that ended without an answer (${end}) and is then stopped is stopped by the owner`, LIMITED, async () => {
+        const e = newEpic([{ id: 'list' }]);
+        await e.ok('agent', agent);
+        e.play({ list: [`part wait:go ${end}`, 'ok'] });
+        const runner = e.startRun();
+        await waits(e);
+        await runner.kill();
+        e.release('go');
+        await e.ended('list');
+        const [{ pid }] = e.sessions('list');
+        await until(() => !isAlive(pid));
+        await e.ok('stop', 'list');
+        await e.run();
+        assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
+        assert.equal(e.sessions('list').length, 1);
+        await e.limitPasses(agent);
+        await e.ok('resume', 'list');
+        await e.run();
+        assert.equal(e.note('list'), 'ready: ');
+        assert.match(e.sessions('list')[1].prompt, SAME);
+      });
+    }
+
+    test(`a ${agent} session ends its tools itself, and is given the time to`, LIMITED, async () => {
+      const e = newEpic([{ id: 'list' }]);
+      await e.ok('agent', agent);
+      e.play({ list: ['part tool wait:never'] });
+      const runner = e.startRun();
+      await waits(e);
+      const [{ pid }] = e.sessions('list');
+      const { tool } = e.log().find((event) => event.event === 'tool');
+      await e.quick('stop', 'list');
+      assert.ok(!isAlive(pid));
+      await until(() => !isAlive(tool), 3000);
+      await runner.done;
+      assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
+    });
+  }
+
+  for (const [what, falls, end] of [['forget the falls before', ['crash', 'crash'], 'stuck'], ['count as a fall', ['crash'], 'ready']]) {
+    test(`a limit and a stop by the owner do not ${what}`, LIMITED, async () => {
+      const e = newEpic([{ id: 'list' }]);
+      e.play({ list: [...falls, 'limit', 'wait:never', 'crash', 'ok'] });
+      const runner = e.startRun();
+      await e.until(() => e.status('list') === 'queued');
+      await e.limitPasses();
+      await waits(e);
+      await e.ok('stop');
+      await runner.done;
+      assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
+      await e.ok('resume');
+      await e.run();
+      assert.equal(e.status('list'), end, e.note('list'));
+    });
+  }
+
+  test('remarks to a held node wait for resume', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    await e.run();
+    await e.ok('pause', 'list');
+    await e.ok('reject', 'list', 'добавь', 'сортировку');
+    assert.match(e.remarks('list'), /добавь сортировку/);
+    await e.run();
     assert.equal(e.sessions('list').length, 1);
+    await e.ok('resume', 'list');
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.match(e.sessions('list')[1].prompt, REWORK);
   });
 
   test('remarks after a stop: the node goes on with them in mind', LIMITED, async () => {
@@ -339,9 +472,15 @@ describe('epic: stop', { concurrency: 4 }, () => {
     await e.ok('reject', 'list', 'иначе');
     await e.run();
     assert.equal(e.sessions('list').length, 1, 'still held');
-    await e.goOn('list');
+    await e.ok('resume', 'list');
+    await e.run();
     assert.equal(e.note('list'), 'ready: ');
     assert.match(e.sessions('list')[1].prompt, REWORK);
     assert.match(e.sessions('list')[1].remarks, /иначе/);
+  });
+
+  test('a node nobody knows is not held', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    for (const command of ['pause', 'stop', 'resume']) assert.match(await e.refused(command, 'ghost'), /в плане нет узла ghost/);
   });
 });

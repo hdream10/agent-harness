@@ -20,20 +20,6 @@ export const LIMITED = { timeout: 150000 };
 
 const bin = newDir('bin');
 for (const name of ['claude', 'codex']) fs.symlinkSync(AGENT, path.join(bin, name));
-// A checkout is the window between booking a node and its session, the message of a merge is the middle
-// of an update: each takes as long as the test holds it. One file: macOS checks a new one for half a second.
-const HOOK = path.join(bin, 'git-hook');
-fs.writeFileSync(
-  HOOK,
-  `#!/bin/sh
-case "\${0##*/}:$2" in post-checkout:*) name=checkout ;; prepare-commit-msg:merge) name=merge ;; *) exit 0 ;; esac
-[ -f "$FAKE_EPIC/hold-$name" ] || exit 0
-echo "{\\"event\\":\\"$name\\",\\"git\\":$PPID}" >> "$FAKE_EPIC/log.jsonl"
-n=0
-while [ -f "$FAKE_EPIC/hold-$name" ] && [ $n -lt 900 ]; do sleep 0.05; n=$((n + 1)); done
-`,
-  { mode: 0o755 },
-);
 
 export const PATH = `${bin}${path.delimiter}${baseEnv.PATH}`;
 
@@ -167,7 +153,7 @@ export function newEpic(nodes, { install, checks, files = {}, ...plan } = {}) {
   write(repo, 'check.js', CHECK);
   for (const [name, text] of Object.entries(files)) write(repo, name, text);
   commitOk(repo, 'chore: app');
-  for (const name of ['post-checkout', 'prepare-commit-msg']) fs.symlinkSync(HOOK, path.join(repo, '.git/hooks', name));
+  for (const name of ['post-checkout', 'prepare-commit-msg']) fs.symlinkSync(AGENT, path.join(repo, '.git/hooks', name));
   let verify = `test: node check.js${checks ? ` && { ${checks}; }` : ''}\n`;
   if (install) {
     write(fake, 'install-text', npm.broken);
@@ -191,7 +177,7 @@ export function newEpic(nodes, { install, checks, files = {}, ...plan } = {}) {
 }
 
 function driver(dir, repo, fake) {
-  const env = (extra) => ({ ...baseEnv, PATH, HARNESS_EPIC_TICK_MS: '120', FAKE_EPIC: fake, ...extra });
+  const env = (extra) => ({ ...baseEnv, PATH, HARNESS_EPIC_TICK_MS: '60', HARNESS_EPIC_MINUTE_MS: '20', FAKE_EPIC: fake, ...extra });
 
   // A command in the background: `done` gives its exit code and output, and never hangs.
   function start(args, extra = {}) {
@@ -229,11 +215,6 @@ function driver(dir, repo, fake) {
     const res = await epic([command, dir, ...args]);
     assert.equal(res.status, 0, `${command}: ${res.out}`);
     return res.out;
-  }
-  // The owner lets what has broken off go on, all of it or one node, and the runner is started.
-  async function goOn(...ids) {
-    await ok('resume', ...ids);
-    await run();
   }
   // Commands do not wait for what is slow: a checkout, an install, the checks, a session that does not die.
   async function quick(command, ...args) {
@@ -321,7 +302,6 @@ function driver(dir, repo, fake) {
     startRun,
     run,
     ok,
-    goOn,
     quick,
     refused,
     readState,
@@ -350,6 +330,7 @@ function driver(dir, repo, fake) {
     hold: (name) => write(fake, `hold-${name}`, ''),
     throwSpawn: () => write(fake, 'throw-spawn', ''),
     unhold: (name) => fs.rmSync(path.join(fake, `hold-${name}`), { force: true }),
+    limitPasses: (agent = 'claude') => editState((value) => (value.limits[agent] = Date.now() - 1000)),
     // The process of a session is killed the way a crash or the system does it: the whole group.
     async crash(id) {
       const { pid } = sessions(id).at(-1);

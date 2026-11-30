@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Stands in for `claude` and `codex` in the epic tests: plays one node session in its worktree, or
 // answers a question about the node. It is who it is called by; the command line is that of the real
-// program, and what the real program refuses, this one refuses too.
+// program, and what the real program refuses, this one refuses too. As a git hook it makes git wait.
+// One executable file for all of it: macOS checks a new one for half a second before its first run.
 //
 // FAKE_EPIC is a folder of the test: plan.json maps a node to what its runs do, in order (the last
 // one repeats); log.jsonl gets a line per event; `release-<name>` lets `wait:<name>` go on. A run is a
@@ -12,14 +13,14 @@
 //   report, done (only the verdict of the report there is), noreport, dirreport, verdict:<text_with_underscores>
 //   message:<commit_message_for_the_script>   fail, away, lock (index.lock left behind), badindex (the index is
 //   garbage), abort (the merge), add, tool, stubborn, wait:<name>
-//   meter (what the session spent is counted anew)
-//   answers: answer (default), net, limit, login, full, crash
+//   offline (codex says it waits for the network, and goes on), meter (what the session spent is counted anew)
+//   answers: answer (default), net, limit, login, full, crash, cut, empty, kill, text:<text_with_underscores>
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { claude, codex } from './epic-answers.mjs';
+import { claude, codex, codexClock } from './epic-answers.mjs';
 
 const CEILING = 45000; // nothing here outlives its test
 const SELF = fileURLToPath(import.meta.url);
@@ -29,6 +30,15 @@ const args = process.argv.slice(native ? 3 : 2);
 const fake = process.env.FAKE_EPIC;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// A checkout is the window between booking a node and its session, the message of a merge is the
+// middle of an update: each takes as long as the test holds it.
+const HELD = { 'post-checkout': 'checkout', 'prepare-commit-msg': args[1] === 'merge' ? 'merge' : null };
+if (who in HELD) {
+  const hold = HELD[who] && fake && path.join(fake, `hold-${HELD[who]}`);
+  if (hold && fs.existsSync(hold)) fs.appendFileSync(path.join(fake, 'log.jsonl'), `${JSON.stringify({ event: HELD[who], git: process.ppid })}\n`);
+  for (const end = Date.now() + CEILING; hold && fs.existsSync(hold) && Date.now() < end; ) await pause(30);
+  process.exit(0);
+}
 const bail = (text, code) => {
   fs.writeSync(2, text);
   process.exit(code);
@@ -204,6 +214,7 @@ const lastly = (text, code) => {
 };
 const reply = (text) => lastly(agent === 'claude' ? claude.answer(session, text, cost()) : codex.answered(text, spent()), 0);
 const failed = (claudeText, codexText) => lastly(agent === 'claude' ? claudeText : codexText, 1);
+const hours = 2 * 3600 * 1000;
 let message = '';
 
 const STEPS = {
@@ -256,6 +267,7 @@ const STEPS = {
     record({ event: 'tool', id, tool: child.pid });
   },
   stubborn: () => (stubborn = true),
+  offline: () => agent === 'codex' && write(codex.offlineTail),
   meter: () => spend(1),
   async wait(name) {
     record({ event: 'waits', id, name });
@@ -263,11 +275,15 @@ const STEPS = {
   },
   verdict: (text) => (verdict = text.replaceAll('_', ' ')),
   answer: () => reply('готово'),
+  text: (text) => reply(text.replaceAll('_', ' ')),
   net: () => failed(claude.net(session, cost()), codex.offlineTail),
-  limit: () => failed(claude.limit(session, cost()), codex.failure(codex.limit)),
+  limit: () => failed(claude.limit(session, undefined, cost()), codex.failure(codex.limitAt(codexClock(Date.now() + hours)))),
   login: () => failed(claude.login(session, cost()), codex.failure(codex.login)),
   full: () => failed(claude.full(session, cost()), codex.failure(codex.full)),
   crash: () => failed('Error: something broke', codex.failure(codex.other)),
+  cut: () => failed(claude.answer(session).slice(0, 60), '{"type":"item.comp'),
+  empty: () => lastly('', 1),
+  kill: () => process.kill(process.pid, 'SIGKILL'),
 };
 let verdict = 'ИТОГ: готово';
 

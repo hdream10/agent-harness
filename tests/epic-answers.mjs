@@ -2,7 +2,8 @@
 // limit text once kept the tests green while a real limit left the node stuck.
 // Sources: live runs of 2026-11-30 (Claude Code 2.1.332, Codex 0.171.0) without a network and with an
 // unknown session; texts of 58 real Claude limits and of other errors from session journals. Codex's
-// limit, login and context texts were not seen live: they are taken from the programs themselves.
+// limit, login and context texts and Claude's weekly limit were not seen live: they are taken from the
+// programs themselves (same versions). `hold`, `verification`, `billing`: only the code is real.
 // What a session has spent is the total of the session, not of the run: seen live in both (a Claude
 // session resumed four times, a Codex thread resumed twice), a run killed without an answer included.
 // The array is what Claude prints when its settings make it verbose; its `result` is the same object.
@@ -62,6 +63,17 @@ const CLAUDE = {
 const claudeText = (fields) => `${JSON.stringify({ ...CLAUDE, ...fields })}\n`;
 const claudeError = (api_error, api_error_status, result) => (session = CLAUDE.session_id, cost = 0) => claudeText({ session_id: session, total_cost_usd: cost, api_error, api_error_status, result });
 
+// "3:30pm" or "9pm", the way Claude writes it; "Dec 3, 3:30pm" when it is more than a day away.
+export function claudeClock(at, zone) {
+  const date = new Date(at);
+  const minute = new Intl.DateTimeFormat('en-US', { minute: 'numeric', timeZone: zone }).format(date) === '0' ? undefined : '2-digit';
+  const far = at - Date.now() > 24 * 3600 * 1000;
+  const day = far ? { month: 'short', day: 'numeric' } : {};
+  return date.toLocaleString('en-US', { ...day, hour: 'numeric', minute, hour12: true, timeZone: zone }).replace(/[  ]([AP]M)/i, (_, half) => half.toLowerCase());
+}
+
+const ZONE = 'Europe/Moscow';
+
 export const claude = {
   answer: (session = CLAUDE.session_id, result = 'готово', cost = 0.25) => {
     const { api_error, ...rest } = CLAUDE;
@@ -75,14 +87,24 @@ export const claude = {
       ...results.map((text) => JSON.parse(text)),
     ])}\n`,
   net: claudeError('connection_failed', null, CLAUDE.result),
-  limit: claudeError('rate_limit', 429, "You've hit your 5-hour limit · resets 3:30pm (Europe/Moscow)"),
+  limit: (session, resets = `${claudeClock(Date.now() + 2 * 3600 * 1000, ZONE)} (${ZONE})`, cost = 0) =>
+    claudeError('rate_limit', 429, `You've hit your 5-hour limit · resets ${resets}`)(session, cost),
+  weekly: (resets) => claudeError('rate_limit', 429, `You've hit your weekly limit · resets ${resets}`)(),
   fableLimit: claudeError('rate_limit', 429, "You've reached your Fable limit. Run /usage-credits to continue or switch models with /model."),
   oldLimit: (epoch) => claudeText({ api_error: undefined, api_error_status: undefined, result: `Claude AI usage limit reached|${epoch}` }),
   login: claudeError('authentication_failed', 401, 'Login expired · Please run /login'),
+  hold: claudeError('account_on_hold', 403, 'Your account is on hold'),
+  verification: claudeError('verification_required', 403, 'API Error: 403 verification required'),
+  billing: claudeError('billing_error', 400, 'Credit balance is too low'),
   full: claudeError('invalid_request', 400, 'Prompt is too long'),
   overloaded: claudeError('overloaded', 529, 'API Error: 529 Overloaded. This is a server-side issue, usually temporary'),
-  // A failure with no code at all: only the text is left to go by.
-  bare: (result) => claudeText({ api_error: undefined, api_error_status: undefined, result }),
+  status500: claudeError(null, 500, 'API Error: 500 Internal server error'),
+  slept: claudeError('server_error', null, 'API Error: Your computer went to sleep mid-response'),
+  stopped: claudeError('server_error', null, 'API Error: The response stopped arriving'),
+  unreachable: claudeError('server_error', null, "API Error: Can't reach the API server (ENOTFOUND)"),
+  dropped: claudeError('server_error', null, 'API Error: Connection dropped (ECONNRESET)'),
+  // The same failures with no code at all: only the text is left to go by.
+  bare: (result, session) => claudeText({ session_id: session || CLAUDE.session_id, api_error: undefined, api_error_status: undefined, result }),
   other: claudeError('invalid_request', 400, 'API Error: 400 messages.3: tool_use ids must be unique'),
   // To stderr, stdout stays empty.
   gone: (id) => `No conversation found with session ID: ${id}\n`,
@@ -109,6 +131,16 @@ const RECONNECTS = [
 const WAITING = { type: 'error', message: 'Reconnecting... waiting for network (Connection failed: error sending request)' };
 const USAGE = "You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or ";
 
+// "3:30 PM" today, "Dec 2nd, 2026 3:30 PM" on another day.
+export function codexClock(at) {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }).replace(' ', ' ');
+  if (date.toDateString() === new Date().toDateString()) return time;
+  const day = date.getDate();
+  const suffix = day % 100 >= 11 && day % 100 <= 13 ? 'th' : { 1: 'st', 2: 'nd', 3: 'rd' }[day % 10] || 'th';
+  return `${date.toLocaleString('en-US', { month: 'short' })} ${day}${suffix}, ${date.getFullYear()} ${time}`;
+}
+
 export const codex = {
   started: (thread) => lines(...started(thread)),
   answer: (thread = THREAD, text = 'готово') => lines(...started(thread), said(text), completed()),
@@ -119,11 +151,18 @@ export const codex = {
   offline: (thread = THREAD) => lines(...started(thread), ...RECONNECTS, WAITING, WAITING, WAITING, WAITING),
   offlineTail: lines(...RECONNECTS, WAITING, WAITING),
   recovered: (thread = THREAD) => lines(...started(thread), ...RECONNECTS, WAITING, said('готово', 'item_1'), completed()),
+  // Back on the network, at work, and gone before the end of the turn.
+  cutAfterOffline: (thread = THREAD) => lines(...started(thread), ...RECONNECTS, WAITING, WAITING, said('смотрю код', 'item_1')),
   cut: (thread = THREAD) => `${lines(...started(thread), said('смотрю код'))}{"type":"item.comp`,
-  limit: `${USAGE}try again at 3:30 PM.`,
+  limitAt: (at) => `${USAGE}try again at ${at}.`,
+  limitIn: (span) => `You've hit your usage limit. Try again in ${span}.`,
   limitLater: `${USAGE}try again later.`,
   login: 'Your access token could not be refreshed. Please log out and sign in again.',
+  unauthorized: 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header',
   full: "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+  stream: 'stream disconnected before completion: Connection refused (os error 61)',
+  status502: 'unexpected status 502 Bad Gateway: upstream connect error, url: https://chatgpt.com/backend-api/codex/responses',
+  status503: 'exceeded retry limit, last status: 503 Service Unavailable',
   other: 'unexpected status 400 Bad Request: invalid_prompt',
   // stderr of the live runs.
   gone: (id) => `Error: thread/resume: thread/resume failed: no rollout found for thread id ${id} (code -32600)\n`,
@@ -135,12 +174,20 @@ export const codex = {
 
 // --- an install that fails -----------------------------------------------------------------------
 
-// npm 11.19.1, live, against a closed port and with a script that fails.
+// `offline` and `broken`: npm 11.19.1, live, against a closed port and with a script that fails. The
+// other network texts are those of npm, yarn and corepack.
 export const install = {
   offline:
     'npm error code ECONNREFUSED\nnpm error syscall connect\nnpm error errno ECONNREFUSED\n' +
     'npm error FetchError: request to http://127.0.0.1:9/left-pad failed, reason: connect ECONNREFUSED 127.0.0.1:9\n' +
     'npm error     at ClientRequest.<anonymous> (/npm/node_modules/minipass-fetch/lib/index.js:130:14)\n',
+  network: {
+    ENOTFOUND: 'npm error code ENOTFOUND\nnpm error syscall getaddrinfo\nnpm error errno ENOTFOUND\nnpm error request to https://registry.npmjs.org/left-pad failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org\n',
+    ETIMEDOUT: 'npm error code ETIMEDOUT\nnpm error errno ETIMEDOUT\nnpm error request to https://registry.npmjs.org/left-pad failed, reason: connect ETIMEDOUT 104.16.2.35:443\n',
+    EAI_AGAIN: 'npm error code EAI_AGAIN\nnpm error syscall getaddrinfo\nnpm error errno EAI_AGAIN\nnpm error request to https://registry.npmjs.org/left-pad failed, reason: getaddrinfo EAI_AGAIN registry.npmjs.org\n',
+    network: 'info There appears to be trouble with your network connection. Retrying...\nerror An unexpected error occurred: "https://registry.yarnpkg.com/left-pad: ESOCKETTIMEDOUT".\n',
+    'fetch failed': 'Internal Error: Error when performing the request to https://registry.yarnpkg.com/yarn\nTypeError: fetch failed\n    at node:internal/deps/undici/undici:13510:13\n',
+  },
   broken:
     '\n> x@1.0.0 preinstall\n> sh build.sh\n\nнет компилятора\nnpm error code 1\nnpm error path /repo\nnpm error command failed\nnpm error command sh -c sh build.sh\n' +
     'npm error A complete log of this run can be found in: /home/dev/.npm/_logs/2026-11-30T13_09_18_802Z-debug-0.log\n',

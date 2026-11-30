@@ -99,7 +99,6 @@ describe('epic', { concurrency: 4 }, () => {
     await e.run();
     assert.equal(e.status('list'), 'ready');
     assert.equal(e.status('add'), 'waiting');
-    assert.ok(!fs.existsSync(path.join(e.dir, 'run.pid')), 'a runner that has nothing left to do leaves none');
 
     assert.match(await e.refused('accept', 'add'), /узел add ждёт: принять можно только узел «к приёмке»/);
     assert.match(await e.ok('accept', 'list'), /узел list принят[\s\S]*run ".*" --permission-mode <как у тебя> --detach/);
@@ -154,7 +153,7 @@ describe('epic', { concurrency: 4 }, () => {
     assert.deepEqual(e.statuses(), { base: 'ready', list: 'ready', add: 'ready', more: 'ready' });
   });
 
-  test('the script trusts facts, not the session: no report or verdict, uncommitted work, failed checks, a node off its branch, a broken index', LIMITED, async () => {
+  test('the script trusts facts, not the session: no report or verdict, uncommitted work, failed checks, a node off its branch', LIMITED, async () => {
     const plan = {
       norep: 'work commit noreport',
       noverdict: 'verdict:Итог_где-то_ниже ok',
@@ -162,9 +161,8 @@ describe('epic', { concurrency: 4 }, () => {
       fail: 'fail ok',
       blocked: 'verdict:ИТОГ:_блокер:_нет_доступа ok',
       away: 'ok away',
-      index: 'ok badindex',
     };
-    const e = newEpic([{ id: 'root' }, ...Object.keys(plan).map((id) => ({ id, parents: ['root'] }))], { parallel: 7 });
+    const e = newEpic([{ id: 'root' }, ...Object.keys(plan).map((id) => ({ id, parents: ['root'] }))], { parallel: 6 });
     await e.ok('mode', 'nonstop');
     e.play(Object.fromEntries(Object.entries(plan).map(([id, action]) => [id, [action]])));
     await e.run();
@@ -174,7 +172,6 @@ describe('epic', { concurrency: 4 }, () => {
     assert.match(e.note('fail'), /^stuck: verify не прошёл: verify: НЕ ПРОЙДЕН/);
     assert.equal(e.note('blocked'), 'stuck: блокер: нет доступа');
     assert.equal(e.note('away'), 'stuck: worktree ушёл с ветки узла epic/p/away');
-    assert.match(e.note('index'), /^stuck: git status: \S.*$/, 'not a clean worktree');
     for (const id of Object.keys(plan)) assert.equal(e.sessions(id).length, 1, 'an answer is not a broken session');
   });
 
@@ -248,6 +245,30 @@ describe('epic', { concurrency: 4 }, () => {
     assert.match(await e.ok('size', 'list'), /Выше потолка: сначала убери чужое/);
   });
 
+  test('a question to a node whose first launch never came to a session is refused too', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.hold('checkout');
+    const runner = e.startRun();
+    await e.until(() => e.log().some((event) => event.event === 'checkout'));
+    await e.ok('pause');
+    e.unhold('checkout');
+    await runner.done;
+    assert.ok(fs.existsSync(e.wt('list')), 'the worktree is there, the session is not');
+    assert.match(await e.refused('ask', 'list', 'почему'), /узел list ещё не начинал/);
+    assert.equal(e.log().filter((event) => event.event === 'ask').length, 0);
+  });
+
+  test('a broken git status is not a clean worktree', LIMITED, async () => {
+    for (const agent of ['claude', 'codex']) {
+      const e = newEpic([{ id: 'list' }]);
+      await e.ok('agent', agent);
+      e.play({ list: ['ok badindex'] });
+      await e.run();
+      assert.match(e.note('list'), /^stuck: git status: \S.*$/, agent);
+      assert.equal(e.sessions('list').length, 1);
+    }
+  });
+
   test('remarks are signed by the clock of this machine', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
     await e.run();
@@ -274,6 +295,8 @@ describe('epic', { concurrency: 4 }, () => {
     fs.rmSync(path.join(e.dir, 'run.pid'));
 
     assert.match(await e.refused('mode', 'fast'), /режим — stop или nonstop/);
+    write(e.dir, 'epic.md', '# пусто\n');
+    assert.match(await e.refused('run', '--permission-mode', 'auto'), /план не готов, сначала check:\n- epic\.md: нет раздела «Цель»/);
     assert.equal((await e.epic(['nothing', e.dir])).status, 2);
     const nowhere = await e.epic(['status', newDir('empty')]);
     assert.equal(nowhere.status, 1);

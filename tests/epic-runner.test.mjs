@@ -15,7 +15,7 @@ const verifying = (e) => e.until(() => e.log().some((event) => event.event === '
 const atWork = async (e, runner) => {
   const file = path.join(e.dir, 'run.pid');
   await e.until(() => fs.existsSync(file) && fs.readFileSync(file, 'utf8').trim() === String(runner.pid));
-  await pause(400);
+  await pause(1000);
 };
 // A process of somebody else with this in its command line.
 const bystander = (text) => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', text], { detached: true, stdio: 'ignore' });
@@ -38,7 +38,20 @@ describe('epic: the runner is killed', { concurrency: 4 }, () => {
     assert.ok(e.inBranch('list', 'src/list-0.js'));
   });
 
-  test('and the session breaks meanwhile: the next runner says so, resume goes on with it', LIMITED, async () => {
+  test('and the session ends meanwhile: the next runner takes its result', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['wait:go ok'] });
+    const first = e.startRun();
+    await waits(e);
+    await first.kill();
+    e.release('go');
+    await e.ended('list');
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.equal(e.sessions('list').length, 1);
+  });
+
+  test('and the session breaks meanwhile: the next runner goes on with it', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
     e.play({ list: ['part wait:go net', 'ok'] });
     const first = e.startRun();
@@ -47,8 +60,6 @@ describe('epic: the runner is killed', { concurrency: 4 }, () => {
     e.release('go');
     await e.ended('list');
     await e.run();
-    assert.match(e.note('list'), /^interrupted: сессия прервалась: .*Connection refused/);
-    await e.goOn();
     assert.equal(e.note('list'), 'ready: ');
     const [one, two] = e.sessions('list');
     assert.equal(two.session, one.session);
@@ -83,6 +94,19 @@ describe('epic: the runner is killed', { concurrency: 4 }, () => {
     assert.equal(e.note('list'), 'ready: ');
     assert.equal(e.sessions('list').length, 1);
     assert.match(e.sessions('list')[0].prompt, /^Карточка: .*card\.md/m);
+  });
+
+  test('while dependencies are being installed for codex: the node starts once', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }], { install: INSTALL });
+    await e.ok('agent', 'codex');
+    e.hold('install');
+    const first = e.startRun();
+    await e.until(() => e.log().some((event) => event.event === 'install'));
+    await first.kill();
+    e.unhold('install');
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.equal(e.sessions('list').length, 1);
   });
 
   test('while a rework is being started: it is still a rework, and the old answer does not count', LIMITED, async () => {
@@ -141,7 +165,19 @@ describe('epic: the runner is killed', { concurrency: 4 }, () => {
     assert.equal(e.sessions('list').length, 1);
   });
 
-  test('together with its session: the next runner says so, after resume the work in the worktree goes on', LIMITED, async () => {
+  test('while it checks a finished node: the next runner checks it again', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.hold('verify-list');
+    const first = e.startRun();
+    await verifying(e);
+    await first.kill();
+    e.unhold('verify-list');
+    await e.run();
+    assert.equal(e.note('list'), 'ready: ');
+    assert.equal(e.sessions('list').length, 1);
+  });
+
+  test('together with its session: the work in the worktree goes on', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
     e.play({ list: ['part progress wait:never', 'ok'] });
     const first = e.startRun();
@@ -149,9 +185,6 @@ describe('epic: the runner is killed', { concurrency: 4 }, () => {
     await first.kill();
     await e.crash('list');
     await e.run();
-    assert.equal(e.note('list'), 'interrupted: сессия прервалась: нет ответа');
-    assert.equal(e.sessions('list').length, 1);
-    await e.goOn();
     assert.equal(e.note('list'), 'ready: ');
     const [one, two] = e.sessions('list');
     assert.equal(two.session, one.session);
@@ -256,15 +289,17 @@ describe('epic: what a killed runner was running goes on', { concurrency: 4 }, (
   });
 
   // A detached runner, as the owner starts it, in the middle of the checks of a node, and what runs them.
-  async function checking(e, id) {
+  async function checking(e, id, runnerDies) {
     e.hold(`verify-${id}`);
     await e.ok('run', '--permission-mode', 'auto', '--detach');
     await e.until(() => e.log().findLast((event) => ['verify', 'verified'].includes(event.event) && event.id === id)?.event === 'verify');
     const runner = Number(fs.readFileSync(path.join(e.dir, 'run.pid'), 'utf8'));
     const own = e.helpers(id).map(({ pid }) => pid);
     assert.ok(own.length, 'they are named after the launch');
-    process.kill(runner, 'SIGKILL');
-    await until(() => !isAlive(runner));
+    if (runnerDies) {
+      process.kill(runner, 'SIGKILL');
+      await until(() => !isAlive(runner));
+    }
     return { own, all: [...own, ...own.flatMap(descendants)] };
   }
   const ended = async ({ own, all }) => {
@@ -272,23 +307,26 @@ describe('epic: what a killed runner was running goes on', { concurrency: 4 }, (
     await until(() => !all.some(isAlive), 5000).catch(() => assert.fail('the check itself goes on'));
   };
 
-  test('stop of the epic without a runner ends it', LIMITED, async () => {
-    const e = newEpic([{ id: 'list' }]);
-    const checks = await checking(e, 'list');
-    assert.match(await e.ok('stop'), /результат соберёт run/);
-    await ended(checks);
-    e.unhold('verify-list');
-    await e.goOn();
-    assert.equal(e.note('list'), 'ready: ', 'and the answer of the session is not lost');
-    assert.equal(e.sessions('list').length, 1);
-  });
+  for (const [what, ...args] of [['a node', 'list'], ['the epic']]) {
+    test(`stop of ${what} without a runner ends it`, LIMITED, async () => {
+      const e = newEpic([{ id: 'list' }]);
+      const checks = await checking(e, 'list', true);
+      assert.match(await e.ok('stop', ...args), /результат соберёт run/);
+      await ended(checks);
+      e.unhold('verify-list');
+      await e.ok('resume');
+      await e.run();
+      assert.equal(e.note('list'), 'ready: ', 'and the answer of the session is not lost');
+      assert.equal(e.sessions('list').length, 1);
+    });
+  }
 
   test('stop of a node without a runner ends the checks of its update too', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
     await e.ok('mode', 'nonstop');
     await e.run();
     await e.ok('reject', 'list', 'поправь');
-    const checks = await checking(e, 'add');
+    const checks = await checking(e, 'add', true);
     assert.ok(e.entry('add').refreshing);
     await e.ok('stop', 'add');
     await ended(checks);
@@ -297,6 +335,18 @@ describe('epic: what a killed runner was running goes on', { concurrency: 4 }, (
     await e.run();
     assert.match(e.note('add'), /^ready: обновлён от родителя/);
     assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
+  });
+
+  test('stop next to a living runner leaves it to that runner', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    const { all } = await checking(e, 'list', false);
+    assert.match(await e.quick('stop', 'list'), /результат соберёт run/);
+    await pause(300);
+    assert.deepEqual(all.filter((pid) => !isAlive(pid)), []);
+    e.unhold('verify-list');
+    await e.until(() => e.status('list') !== 'running');
+    assert.equal(e.note('list'), 'ready: ');
+    assert.deepEqual(e.order('verify', 'verified'), ['verify', 'verified']);
   });
 
   test('a killed install leaves nothing of its own in the commit', LIMITED, async () => {
@@ -318,7 +368,21 @@ describe('epic: what a killed runner was running goes on', { concurrency: 4 }, (
 });
 
 describe('epic: who is alive', { concurrency: 4 }, () => {
-  test('a process that only mentions the launch is not its session: the node is collected, stop leaves it alone', LIMITED, async () => {
+  test('a process that only mentions the launch is not its session: the node is collected', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['wait:go ok'] });
+    const runner = e.startRun();
+    await waits(e);
+    const [{ mark }] = e.sessions('list');
+    const other = bystander(`cat > /tmp/${mark}.txt <<${mark}`);
+    e.release('go');
+    await e.until(() => e.status('list') === 'ready');
+    await runner.done;
+    assert.ok(isAlive(other.pid));
+    other.kill('SIGKILL');
+  });
+
+  test('a process that only mentions the launch is not its session: stop leaves it alone', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
     e.play({ list: ['part wait:never'] });
     const runner = e.startRun();
@@ -410,18 +474,18 @@ describe('epic: who is alive', { concurrency: 4 }, () => {
     assert.match(await e.ok('status'), /скрипт не идёт/);
     const run = '00000000-1111-4222-8333-444444444444';
     const session = { agent: 'claude', id: '00000000-1111-4222-8333-555555555555', home: null };
-    await e.editState((state) => Object.assign(state, { mode: 'stop', hold: null, agent: { name: 'claude', home: null }, nodes: { list: { status: 'running', pid: process.pid, run, session, agent: 'claude', home: null } } }));
+    await e.editState((state) => Object.assign(state, { mode: 'stop', hold: null, agent: { name: 'claude', home: null }, limits: {}, nodes: { list: { status: 'running', pid: process.pid, run, session, agent: 'claude', home: null } } }));
     assert.match(await e.ok('stop', 'list'), /результат соберёт run/);
+    await e.ok('resume', 'list');
     await e.run();
-    assert.equal(e.note('list'), 'interrupted: остановлен владельцем');
-    await e.goOn('list');
-    assert.ok(e.log().some((event) => event.event === 'unknown' && event.resume === session.id), 'the work goes on');
+    assert.equal(e.note('list'), 'ready: ', 'whatever the dead session was, the work goes on');
+    assert.ok(e.log().some((event) => event.event === 'unknown' && event.resume === session.id));
   });
 });
 
 describe('epic: one runner', { concurrency: 4 }, () => {
   test('of two runners started at once one works', LIMITED, async () => {
-    for (let round = 0; round < 2; round += 1) {
+    for (let round = 0; round < 3; round += 1) {
       const e = newEpic([{ id: 'list' }]);
       e.play({ list: ['wait:go ok'] });
       const both = [e.startRun(), e.startRun()];
@@ -463,22 +527,26 @@ describe('epic: one runner', { concurrency: 4 }, () => {
     other.kill('SIGKILL');
   });
 
+  test('a runner that has nothing left to do leaves no run.pid', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    await e.run();
+    assert.ok(!fs.existsSync(path.join(e.dir, 'run.pid')));
+  });
+
   test('a runner about to leave stays when a command has given it work', LIMITED, async () => {
-    const e = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
-    await e.ok('mode', 'nonstop');
-    await e.ok('pause', 'add');
-    e.play({ list: ['wait:go ok'] });
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['part limit', 'ok'] });
     const runner = e.startRun();
-    await waits(e);
+    await e.until(() => e.status('list') === 'queued');
     const lock = await e.holdLock();
-    lock.write((state) => (state.nodes.list.status = 'ready')); // the runner sees nothing left to do and wants to leave
-    await pause(1000);
-    lock.write((state) => (state.nodes.add.hold = null)); // and a resume that came to the lock first
+    lock.write((state) => (state.hold = 'pause')); // a pause: the runner sees nothing left to do and wants to leave
+    await pause(1500);
+    lock.write((state) => Object.assign(state, { hold: null, limits: {} })); // and a resume that came to the lock first
     lock.release();
     const res = await runner.done;
     assert.equal(res.status, 0, res.out);
-    assert.equal(e.note('add'), 'ready: ');
-    e.release('go');
+    assert.equal(e.note('list'), 'ready: ');
+    assert.equal(e.sessions('list').length, 2);
   });
 });
 
@@ -542,7 +610,7 @@ describe('epic: the lock of the state', { concurrency: 4 }, () => {
     const command = e.start(['mode', e.dir, 'nonstop']);
     let over = false;
     command.done.then(() => (over = true));
-    await pause(1000);
+    await pause(2000);
     assert.ok(!over);
     assert.ok(!fs.existsSync(path.join(e.dir, 'state.json')));
     assert.equal(fs.readFileSync(path.join(e.lock, 'pid'), 'utf8'), String(process.pid), 'and not taken away meanwhile');

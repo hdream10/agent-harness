@@ -6,7 +6,7 @@ import { readIf } from './plan.mjs';
 
 export const STATUS = {
   waiting: 'ждёт',
-  queued: 'в очереди',
+  queued: 'ждёт лимита',
   running: 'в работе',
   interrupted: 'прервался',
   ready: 'к приёмке',
@@ -24,7 +24,7 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 export function readState(dir) {
   const file = path.join(dir, 'state.json');
   const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-  return { mode: 'stop', hold: null, agent: { name: 'claude', home: null }, nodes: {}, ...saved };
+  return { mode: 'stop', hold: null, agent: { name: 'claude', home: null }, limits: {}, nodes: {}, ...saved };
 }
 
 export const entryOf = (state, id) => state.nodes[id] || { status: 'waiting' };
@@ -95,6 +95,12 @@ export function held(plan, state, id) {
 
 // Whether the agent of the epic, in its profile, is the one that ran this launch or session.
 export const sameAgent = (state, { agent, home }) => state.agent.name === agent && state.agent.home === home;
+
+// Until when the agent of the epic is out of its limit; 0 when it is not.
+export function limitedUntil(state, agent = state.agent.name) {
+  const until = state.limits[agent] || 0;
+  return until > Date.now() ? until : 0;
+}
 
 // --- processes -------------------------------------------------------------------------------
 
