@@ -1,423 +1,284 @@
 // The epic draft (experimental/epic): plan checks, the tree runner with fake node sessions,
-// acceptance, rework with refreshed children, and the commands the manager session calls.
+// acceptance, rework with refreshed children, and the commands the manager session calls. What breaks
+// and goes on is in the epic-*.test.mjs files next to it.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { baseEnv, cleanup, commitOk, git, newDir, newRepo, write } from './helpers.mjs';
+import { describe, test } from 'node:test';
+import { newDir, write } from './helpers.mjs';
+import { LIMITED, newEpic, pause, until } from './epic-fixture.mjs';
 import { countLines, links, sections } from '../experimental/epic/epic.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SCRIPT = path.join(ROOT, 'experimental', 'epic', 'epic.mjs');
-const bin = newDir('bin');
-fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nexec node "${path.join(ROOT, 'tests', 'fake-epic-agent.mjs')}" "$@"\n`, { mode: 0o755 });
+describe('epic', { concurrency: 4 }, () => {
+  test('check passes a complete plan and names every gap of a broken one', LIMITED, async () => {
+    const good = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
+    assert.match(await good.ok('check'), /план в порядке — узлов 2, уровней 2/);
 
-after(cleanup);
+    const bad = newEpic([{ id: 'a', parents: ['b'] }, { id: 'b', parents: ['a'] }, { id: 'c', parents: ['ghost'], estimate: 9000 }, { id: 'Bad id' }, { id: 'd', estimate: 0 }], {
+      base: 'nope',
+      parallel: 0,
+    });
+    write(bad.dir, 'nodes/a/card.md', '# a\n\n## Срез\n\nтекст\n\n## ТЗ\n\n- [нет](../../spec/source/missing.md)\n');
+    const whole = fs.readFileSync(path.join(bad.dir, 'nodes/b/card.md'), 'utf8');
+    write(bad.dir, 'nodes/b/card.md', whole.replace(/\[Участники\]\([^)]+\)/, 'без ссылки'));
+    write(bad.dir, 'spec/added/orphan.md', '# сирота\n');
+    write(bad.dir, 'spec/index.md', '- [битая](source/none.md)\n- [Участники](source/participants.md)\n- [наше](added/participants.md)\n');
+    write(bad.dir, 'epic.md', '# Эпик\n\n## Цель\n\nЦель.\n');
+    const out = await bad.refused('check');
+    for (const gap of [
+      'нет nope',
+      'parallel — целое больше нуля',
+      'цикл в зависимостях',
+      'узел c: нет родителя ghost',
+      'оценка 9000 выше потолка 4000',
+      'узел «Bad id»: id',
+      'узел d: нет оценки',
+      'корней у дерева 2 (Bad id, d)',
+      'nodes/a/card.md: нет раздела «Сценарии»',
+      'nodes/a/card.md: битая ссылка ../../spec/source/missing.md',
+      'nodes/b/card.md: в разделе «ТЗ» нет ссылок',
+      'epic.md: нет раздела «Флаг»',
+      'spec/index.md: битая ссылка source/none.md',
+      'spec/added/orphan.md: нет в оглавлении',
+    ]) {
+      assert.ok(out.includes(gap), `нет «${gap}» в:\n${out}`);
+    }
 
-const envWith = (extra) => ({ ...baseEnv, PATH: `${bin}${path.delimiter}${baseEnv.PATH}`, HARNESS_EPIC_TICK_MS: '20', ...extra });
+    const split = newEpic([{ id: 'big', estimate: 9000, indivisible: 'атомарная миграция' }, { id: 'twice' }, { id: 'twice' }]);
+    const doubled = await split.refused('check');
+    assert.match(doubled, /узел twice: id повторяется/);
+    assert.doesNotMatch(doubled, /big: оценка/);
 
-function epic(args, extra = {}) {
-  const res = spawnSync(process.execPath, [SCRIPT, ...args], { env: envWith(extra), encoding: 'utf8', timeout: 120000 });
-  return { status: res.status, out: `${res.stdout}${res.stderr}` };
-}
-
-// A runner in the background, to be killed or raced with.
-const startRun = (dir, extra = {}) => spawn(process.execPath, [SCRIPT, 'run', dir, '--permission-mode', 'auto'], { env: envWith(extra), stdio: 'ignore' });
-const exited = (child) => (child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise((resolve) => child.once('exit', resolve)));
-
-async function until(check, ms = 30000) {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 25))) {
-    const value = check();
-    if (value) return value;
-  }
-  throw new Error(`не дождался: ${check}`);
-}
-
-const isAlive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const card = (id) =>
-  `# ${id}\n\n## Срез\n\nСрез ${id}.\n\n## Сценарии\n\n1. Пользователь видит ${id}.\n\n## Готово, когда\n\n- есть тест\n\n## Не трогать\n\n- чужие срезы\n\n## ТЗ\n\n- [Участники](../../spec/source/participants.md#список)\n`;
-
-// An epic folder over a fresh repository: spec, epic.md, a card per node and plan.json.
-function newEpic(nodes, plan = {}) {
-  const repo = newRepo({ hooks: false });
-  write(repo, 'package.json', `${JSON.stringify({ name: 'app', private: true, scripts: { test: 'node check.js' } })}\n`);
-  // The project's checks: fail when FAIL is committed, take SLOW_VERIFY ms when asked to.
-  write(
-    repo,
-    'check.js',
-    "const wait = Number(process.env.SLOW_VERIFY || 0);\nif (wait) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);\nprocess.exit(require('fs').existsSync('FAIL') ? 1 : 0);\n",
-  );
-  commitOk(repo, 'chore: app');
-  const dir = newDir('epic');
-  write(dir, 'spec/index.md', '# ТЗ\n\n- [Участники](source/participants.md) — список и добавление\n- [Участники: наше](added/participants.md) — что додумали\n');
-  write(dir, 'spec/source/participants.md', '# Участники\n');
-  write(dir, 'spec/added/participants.md', '# Участники: дополнения\n');
-  write(dir, 'epic.md', '# Эпик\n\n## Цель\n\nУчастники конференции.\n\n## Флаг\n\nИмя: `participants`.\n');
-  for (const node of nodes) write(dir, `nodes/${node.id}/card.md`, card(node.id));
-  const list = nodes.map((node) => ({ title: `срез ${node.id}`, parents: [], estimate: 100, ...node }));
-  write(dir, 'plan.json', JSON.stringify({ name: 'participants', repo, base: 'main', branch_prefix: 'epic/p', nodes: list, ...plan }));
-  return { dir, repo, log: path.join(dir, 'fake.log') };
-}
-
-const state = (dir) => (fs.existsSync(path.join(dir, 'state.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).nodes : {});
-const statuses = (dir) => Object.fromEntries(Object.entries(state(dir)).map(([id, entry]) => [id, entry.status]));
-const runs = (log) => fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-const inBranch = (repo, branch, file) => git(repo, ['cat-file', '-e', `${branch}:${file}`]).status === 0;
-
-function run(epicDir, env = {}) {
-  const res = epic(['run', epicDir, '--permission-mode', 'auto'], env);
-  assert.equal(res.status, 0, res.out);
-  return res;
-}
-
-test('check passes a complete plan and names every gap of a broken one', () => {
-  const good = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
-  const ok = epic(['check', good.dir]);
-  assert.equal(ok.status, 0, ok.out);
-  assert.match(ok.out, /план в порядке — узлов 2, уровней 2/);
-
-  const bad = newEpic([{ id: 'a', parents: ['b'] }, { id: 'b', parents: ['a'] }, { id: 'c', parents: ['ghost'], estimate: 9000 }, { id: 'Bad id' }, { id: 'd', estimate: 0 }], {
-    base: 'nope',
-    parallel: 0,
+    const empty = newEpic([], { name: '' });
+    assert.match(await empty.refused('check'), /нет поля name[\s\S]*нет узлов/);
+    write(empty.dir, 'plan.json', '{ broken');
+    assert.match((await empty.epic(['check', empty.dir])).out, /plan\.json: /);
+    fs.rmSync(path.join(empty.dir, 'spec', 'index.md'));
+    write(empty.dir, 'plan.json', JSON.stringify({ name: 'x', repo: empty.repo, base: 'main', branch_prefix: 'e', nodes: [{ id: 'one', estimate: 1 }] }));
+    assert.match(await empty.refused('check'), /spec\/index\.md: файла нет/);
   });
-  write(bad.dir, 'nodes/a/card.md', '# a\n\n## Срез\n\nтекст\n\n## ТЗ\n\n- [нет](../../spec/source/missing.md)\n');
-  write(bad.dir, 'nodes/b/card.md', card('b').replace(/\[Участники\]\([^)]+\)/, 'без ссылки'));
-  write(bad.dir, 'spec/added/orphan.md', '# сирота\n');
-  write(bad.dir, 'spec/index.md', '- [битая](source/none.md)\n- [Участники](source/participants.md)\n- [наше](added/participants.md)\n');
-  write(bad.dir, 'epic.md', '# Эпик\n\n## Цель\n\nЦель.\n');
-  const res = epic(['check', bad.dir]);
-  assert.equal(res.status, 1);
-  for (const gap of [
-    'нет nope',
-    'parallel — целое больше нуля',
-    'цикл в зависимостях',
-    'узел c: нет родителя ghost',
-    'оценка 9000 выше потолка 4000',
-    'узел «Bad id»: id',
-    'узел d: нет оценки',
-    'корней у дерева 2 (Bad id, d)',
-    'nodes/a/card.md: нет раздела «Сценарии»',
-    'nodes/a/card.md: битая ссылка ../../spec/source/missing.md',
-    'nodes/b/card.md: в разделе «ТЗ» нет ссылок',
-    'epic.md: нет раздела «Флаг»',
-    'spec/index.md: битая ссылка source/none.md',
-    'spec/added/orphan.md: нет в оглавлении',
-  ]) {
-    assert.ok(res.out.includes(gap), `нет «${gap}» в:\n${res.out}`);
-  }
 
-  const split = newEpic([{ id: 'big', estimate: 9000, indivisible: 'атомарная миграция' }, { id: 'twice' }, { id: 'twice' }]);
-  assert.match(epic(['check', split.dir]).out, /узел twice: id повторяется/);
-  assert.doesNotMatch(epic(['check', split.dir]).out, /big: оценка/);
+  test("nonstop runs the whole tree two at a time, a child on its parents' code", LIMITED, async () => {
+    const tree = [{ id: 'base' }, { id: 'list', parents: ['base'] }, { id: 'add', parents: ['base'] }, { id: 'invite', parents: ['base'] }, { id: 'launch', parents: ['list', 'add'] }];
+    const e = newEpic(
+      tree.map((node) => ({ ...node, estimate: 5 })),
+      { max_lines: 8 },
+    );
+    e.play({ list: ['wait:pair ok'], add: ['wait:pair ok'], invite: ['wait:pair ok'] });
+    assert.match(await e.ok('mode', 'nonstop'), /без остановок[\s\S]*скрипт сейчас не идёт[\s\S]*--permission-mode <как у тебя> --detach/);
+    const runner = e.startRun();
+    const waiting = () => e.log().filter(({ event }) => event === 'waits').length;
+    await e.until(() => waiting() === 2);
+    await pause(500);
+    assert.equal(waiting(), 2, 'the third one has no place');
+    e.release('pair');
+    const res = await runner.done;
+    assert.equal(res.status, 0, res.out);
 
-  const empty = newEpic([], { name: '' });
-  assert.match(epic(['check', empty.dir]).out, /нет поля name[\s\S]*нет узлов/);
-  write(empty.dir, 'plan.json', '{ broken');
-  assert.match(epic(['check', empty.dir]).out, /plan\.json: /);
-  fs.rmSync(path.join(empty.dir, 'spec', 'index.md'));
-  write(empty.dir, 'plan.json', JSON.stringify({ name: 'x', repo: empty.repo, base: 'main', branch_prefix: 'e', nodes: [{ id: 'one', estimate: 1 }] }));
-  assert.match(epic(['check', empty.dir]).out, /spec\/index\.md: файла нет/);
-});
+    assert.deepEqual(e.statuses(), { base: 'ready', list: 'ready', add: 'ready', invite: 'ready', launch: 'ready' });
+    for (const file of ['src/base.js', 'src/list.js', 'src/add.js']) assert.ok(e.inBranch('launch', file), file);
+    assert.ok(!e.inBranch('launch', 'src/invite.js'));
+    assert.ok(!e.inBranch('list', 'src/add.js'), 'siblings do not see each other');
 
-test('nonstop runs the whole tree two at a time, a child on its parents\' code', () => {
-  const tree = [{ id: 'base' }, { id: 'list', parents: ['base'] }, { id: 'add', parents: ['base'] }, { id: 'invite', parents: ['base'] }, { id: 'launch', parents: ['list', 'add'] }];
-  const { dir, repo, log } = newEpic(
-    tree.map((node) => ({ ...node, estimate: 5 })),
-    { max_lines: 8 },
-  );
-  assert.match(epic(['mode', dir, 'nonstop']).out, /без остановок[\s\S]*скрипт сейчас не идёт/);
-  const res = run(dir, { FAKE_EPIC_LOG: log, FAKE_EPIC_SLEEP: '300' });
+    const [{ args, prompt }] = e.sessions('base');
+    for (const part of ['-p', '--agent', 'harness:orchestrator', '--output-format', 'json', '--permission-mode', 'auto', '--session-id', '--add-dir', e.dir]) assert.ok(args.includes(part), part);
+    assert.match(prompt, /node\.md[\s\S]*^Карточка: .*nodes\/base\/card\.md/m);
+    for (const part of ['Папка эпика', 'Узел', 'Папка узла', 'Запуск']) assert.match(prompt, new RegExp(`^${part}: .+`, 'm'));
+    assert.doesNotMatch(prompt, /^Замечания:/m);
 
-  assert.deepEqual(statuses(dir), { base: 'ready', list: 'ready', add: 'ready', invite: 'ready', launch: 'ready' });
-  for (const file of ['src/base.js', 'src/list.js', 'src/add.js']) assert.ok(inBranch(repo, 'epic/p/launch', file), file);
-  assert.ok(!inBranch(repo, 'epic/p/launch', 'src/invite.js'));
-  assert.ok(!inBranch(repo, 'epic/p/list', 'src/add.js'), 'siblings do not see each other');
-
-  let busy = 0;
-  let most = 0;
-  for (const event of runs(log).sort((a, b) => a.at - b.at)) {
-    busy += event.event === 'start' ? 1 : -1;
-    most = Math.max(most, busy);
-  }
-  assert.equal(most, 2);
-  const first = runs(log).find((event) => event.id === 'base').args;
-  for (const part of ['--agent', 'harness:orchestrator', '--permission-mode', 'auto', '--session-id', '--add-dir', dir]) assert.ok(first.includes(part), part);
-  assert.match(first[first.indexOf('-p') + 1], /node\.md[\s\S]*Карточка: .*nodes\/base\/card\.md/);
-
-  assert.deepEqual(state(dir).launch.lines, { code: 10, tests: 0, other: 0 });
-  assert.match(res.out, /launch\s+к приёмке\s+срез launch · код 10, тесты 0 · от list, add · выше потолка: 10 строк кода при оценке 5/);
-  assert.match(res.out, /Можно принимать: base\n/);
-  assert.match(res.out, /Расход узлов: ≈ \$1\.25 · скрипт не идёт/);
-});
-
-test('stop mode waits for acceptance and accepts top-down, then MR and merge', () => {
-  const { dir } = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
-  run(dir);
-  assert.deepEqual(statuses(dir), { list: 'ready' });
-
-  assert.match(epic(['accept', dir, 'add']).out, /узел add ждёт: принять можно только узел «к приёмке»/);
-  const accepted = epic(['accept', dir, 'list']);
-  assert.equal(accepted.status, 0, accepted.out);
-  assert.match(accepted.out, /узел list принят[\s\S]*run ".*" --permission-mode <как у тебя> --detach/);
-  assert.match(epic(['status', dir]).out, /скрипт не идёт\nepic: скрипт сейчас не идёт/);
-  run(dir);
-  assert.doesNotMatch(epic(['status', dir]).out, /скрипт сейчас не идёт/, 'nothing left to run');
-  assert.equal(statuses(dir).add, 'ready');
-
-  assert.match(epic(['mr', dir, 'add']).out, /нужна ссылка на MR/);
-  assert.match(epic(['mr', dir, 'add', 'https://git.example/mr/2']).out, /узел add к приёмке, а нужен «принят»/);
-  assert.match(epic(['merged', dir, 'list']).out, /нужен «в MR»/);
-  assert.equal(epic(['accept', dir, 'add']).status, 0);
-  assert.match(epic(['mr', dir, 'list', 'https://git.example/mr/1']).out, /узел list в MR/);
-  assert.match(epic(['merged', dir, 'list']).out, /узел list влит/);
-  assert.equal(state(dir).list.mr, 'https://git.example/mr/1');
-  assert.match(epic(['status', dir]).out, /list\s+влит\s+срез list · код 10, тесты 0 · https:\/\/git\.example\/mr\/1/);
-  assert.match(epic(['accept', dir, 'ghost']).out, /в плане нет узла ghost/);
-});
-
-test('a rejected node reworks in its own session and its child takes the fix', () => {
-  const { dir, repo, log } = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
-  epic(['mode', dir, 'nonstop']);
-  run(dir, { FAKE_EPIC_LOG: log });
-  const session = state(dir).list.session;
-
-  assert.match(epic(['reject', dir, 'list']).out, /нужны замечания/);
-  assert.match(epic(['reject', dir, 'list', 'добавь', 'сортировку']).out, /замечания отданы узлу list/);
-  assert.match(fs.readFileSync(path.join(dir, 'nodes/list/remarks.md'), 'utf8'), /· владелец\n\nдобавь сортировку/);
-  assert.equal(statuses(dir).list, 'rework');
-  assert.match(epic(['reject', dir, 'list', 'ещё']).out, /отклонить можно узел к приёмке/);
-
-  run(dir, { FAKE_EPIC_LOG: log });
-  const rework = runs(log).filter((event) => event.id === 'list' && event.event === 'start')[1].args;
-  assert.equal(rework[rework.indexOf('--resume') + 1], session);
-  assert.match(rework[rework.indexOf('-p') + 1], /Доработка узла по замечаниям[\s\S]*Замечания: .*remarks\.md/);
-  assert.deepEqual(statuses(dir), { list: 'ready', add: 'ready' });
-  assert.equal(git(repo, ['merge-base', '--is-ancestor', 'epic/p/list', 'epic/p/add']).status, 0, 'the child has the fix');
-  assert.match(state(dir).add.note, /обновлён от родителя/);
-  assert.equal(runs(log).filter((event) => event.id === 'add' && event.event === 'start').length, 1, 'a clean refresh needs no session');
-});
-
-test('a conflict with a reworked parent goes back to the child, and a second one stops it', () => {
-  const { dir, repo, log } = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }, { id: 'edit', parents: ['list'] }]);
-  epic(['mode', dir, 'nonstop']);
-  const plan = JSON.stringify({ list: ['ok', 'shared', 'shared'], add: ['shared', 'merge'], edit: ['shared', 'ok'] });
-  run(dir, { FAKE_EPIC: plan, FAKE_EPIC_LOG: log });
-  epic(['reject', dir, 'list', 'общий файл']);
-  run(dir, { FAKE_EPIC: plan, FAKE_EPIC_LOG: log });
-
-  const remarks = fs.readFileSync(path.join(dir, 'nodes/add/remarks.md'), 'utf8');
-  assert.match(remarks, /· скрипт\n\nРодитель изменился[\s\S]*Влей epic\/p\/list в свою ветку/);
-  assert.equal(statuses(dir).add, 'ready', JSON.stringify(state(dir).add));
-  assert.equal(git(repo, ['merge-base', '--is-ancestor', 'epic/p/list', 'epic/p/add']).status, 0);
-  assert.equal(statuses(dir).edit, 'stuck', 'edit did not take the parent');
-  assert.match(state(dir).edit.note, /так и не влил обновлённого родителя/);
-});
-
-test('a stuck node holds its subtree while the rest goes on', () => {
-  const nodes = [{ id: 'base' }, { id: 'list', parents: ['base'] }, { id: 'more', parents: ['list'] }, { id: 'add', parents: ['base'] }];
-  const { dir } = newEpic(nodes);
-  epic(['mode', dir, 'nonstop']);
-  const plan = JSON.stringify({ list: ['stuck', 'ok'] });
-  run(dir, { FAKE_EPIC: plan });
-  assert.deepEqual(statuses(dir), { base: 'ready', list: 'stuck', add: 'ready' });
-  assert.equal(state(dir).list.note, 'застрял — нет доступа к стенду');
-
-  epic(['reject', dir, 'list', 'доступ', 'выдан']);
-  run(dir, { FAKE_EPIC: plan });
-  assert.deepEqual(statuses(dir), { base: 'ready', list: 'ready', add: 'ready', more: 'ready' });
-});
-
-test('a limit waits and resumes; a crash, no report, uncommitted work and failed checks stop the node', () => {
-  const nodes = ['lim', 'late', 'crash', 'norep', 'noverdict', 'dirty', 'fail'].map((id) => ({ id, parents: ['root'] }));
-  const { dir, log } = newEpic([{ id: 'root' }, ...nodes], { parallel: 7 });
-  epic(['mode', dir, 'nonstop']);
-  const plan = { lim: ['limit', 'ok'], late: ['late', 'noreport'], crash: ['crash'], norep: ['noreport'], noverdict: ['noverdict'], dirty: ['dirty'], fail: ['fail'] };
-  run(dir, { FAKE_EPIC: JSON.stringify(plan), FAKE_EPIC_LOG: log });
-
-  const notes = Object.fromEntries(Object.entries(state(dir)).map(([id, entry]) => [id, `${entry.status}: ${entry.note}`]));
-  assert.equal(notes.lim, 'ready: ');
-  assert.equal(notes.late, 'ready: ', 'the report written before the limit counts');
-  assert.match(notes.crash, /^stuck: сессия упала: Error: something broke/);
-  assert.equal(notes.norep, 'stuck: нет отчёта report.md');
-  assert.equal(notes.dirty, 'stuck: в worktree незакоммиченные правки');
-  assert.match(notes.fail, /^stuck: verify не прошёл: verify: НЕ ПРОЙДЕН/);
-  assert.equal(notes.noverdict, 'stuck: в отчёте нет строки «ИТОГ:»');
-  const lim = runs(log).filter((event) => event.id === 'lim' && event.event === 'start').map((event) => event.args);
-  assert.ok(lim.at(-1).includes('--resume'));
-  assert.match(lim.at(-1)[lim.at(-1).indexOf('-p') + 1], /прервалась на лимите/);
-});
-
-test('the script trusts facts, not the session: an old report, a blocker verdict, a node off its branch', () => {
-  const { dir } = newEpic([{ id: 'list' }, { id: 'blocked', parents: ['list'] }, { id: 'away', parents: ['list'] }]);
-  epic(['mode', dir, 'nonstop']);
-  const plan = JSON.stringify({ list: ['ok', 'noreport'], blocked: ['blocker'], away: ['away'] });
-  run(dir, { FAKE_EPIC: plan });
-  epic(['reject', dir, 'list', 'ещё', 'раз']);
-  run(dir, { FAKE_EPIC: plan });
-  const notes = Object.fromEntries(Object.entries(state(dir)).map(([id, entry]) => [id, `${entry.status}: ${entry.note}`]));
-  assert.deepEqual(notes, {
-    list: 'stuck: отчёт не обновлён в этом запуске',
-    blocked: 'stuck: блокер: нет доступа',
-    away: 'stuck: worktree ушёл с ветки узла epic/p/away',
+    assert.deepEqual(e.entry('launch').lines, { code: 10, tests: 0, other: 0 });
+    assert.match(res.out, /launch\s+к приёмке\s+срез launch · код 10, тесты 0 · от list, add · выше потолка: 10 строк кода при оценке 5/);
+    assert.match(res.out, /Можно принимать: base\n/);
+    assert.match(res.out, /≈ \$1\.25/);
+    assert.match(res.out, /скрипт не идёт/);
   });
-});
 
-test('a runner killed mid-session leaves the node to the next runner', async () => {
-  const { dir, log } = newEpic([{ id: 'list' }]);
-  const runner = startRun(dir, { FAKE_EPIC_LOG: log, FAKE_EPIC_SLEEP: '1500' });
-  const done = exited(runner);
-  await until(() => state(dir).list?.status === 'running');
-  runner.kill('SIGKILL');
-  await done;
-  await until(() => fs.existsSync(log) && runs(log).some((event) => event.id === 'list' && event.event === 'end'));
-  run(dir, { FAKE_EPIC_LOG: log });
-  assert.equal(statuses(dir).list, 'ready');
-  assert.equal(runs(log).filter((event) => event.event === 'start').length, 1, 'no second session');
-});
+  test('stop mode waits for acceptance and accepts top-down, then MR and merge', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
+    await e.run();
+    assert.equal(e.status('list'), 'ready');
+    assert.equal(e.status('add'), 'waiting');
+    assert.ok(!fs.existsSync(path.join(e.dir, 'run.pid')), 'a runner that has nothing left to do leaves none');
 
-test('a node being refreshed refuses commands, and a runner killed meanwhile has it checked again', async () => {
-  const { dir, repo } = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
-  epic(['mode', dir, 'nonstop']);
-  run(dir);
-  epic(['reject', dir, 'list', 'поправь']);
-  const runner = startRun(dir, { SLOW_VERIFY: '2500' });
-  const done = exited(runner);
-  await until(() => state(dir).add?.refreshing);
-  assert.match(epic(['reject', dir, 'add', 'не', 'то']).out, /узел add обновляется от родителя: подожди, пока run его проверит$/m);
-  assert.match(epic(['status', dir]).out, /add\s+к приёмке\s+срез add · код 10, тесты 0 · обновляется от родителя/);
-  runner.kill('SIGKILL');
-  await done;
-  assert.match(epic(['accept', dir, 'add']).out, /обновляется от родителя: подожди, пока run его проверит\nepic: скрипт сейчас не идёт/);
+    assert.match(await e.refused('accept', 'add'), /узел add ждёт: принять можно только узел «к приёмке»/);
+    assert.match(await e.ok('accept', 'list'), /узел list принят[\s\S]*run ".*" --permission-mode <как у тебя> --detach/);
+    assert.match(await e.ok('status'), /скрипт не идёт[\s\S]*epic: скрипт сейчас не идёт/);
+    await e.run();
+    assert.doesNotMatch(await e.ok('status'), /скрипт сейчас не идёт/, 'nothing left to run');
+    assert.equal(e.status('add'), 'ready');
 
-  run(dir);
-  assert.equal(statuses(dir).add, 'ready');
-  assert.equal(state(dir).add.refreshing, false);
-  assert.match(state(dir).add.note, /обновлён от родителя/);
-  assert.equal(git(repo, ['merge-base', '--is-ancestor', 'epic/p/list', 'epic/p/add']).status, 0);
-});
+    assert.match(await e.refused('mr', 'add'), /нужна ссылка на MR/);
+    assert.match(await e.refused('mr', 'add', 'https://git.example/mr/2'), /узел add к приёмке, а нужен «принят»/);
+    assert.match(await e.refused('merged', 'list'), /нужен «в MR»/);
+    await e.ok('accept', 'add');
+    assert.match(await e.ok('mr', 'list', 'https://git.example/mr/1'), /узел list в MR/);
+    assert.match(await e.ok('merged', 'list'), /узел list влит/);
+    assert.equal(e.entry('list').mr, 'https://git.example/mr/1');
+    assert.match(await e.ok('status'), /list\s+влит\s+срез list · код 10, тесты 0 · https:\/\/git\.example\/mr\/1/);
+    assert.match(await e.refused('accept', 'ghost'), /в плане нет узла ghost/);
+  });
 
-test('stop ends a running session and leaves the node stuck', async () => {
-  const { dir } = newEpic([{ id: 'list' }]);
-  const runner = startRun(dir, { FAKE_EPIC_SLEEP: '20000' });
-  const done = exited(runner);
-  const pid = await until(() => state(dir).list?.pid);
-  assert.match(epic(['stop', dir, 'list']).out, /узел list остановлен: сессия остановлена/);
-  await until(() => !isAlive(pid), 3000);
-  await done;
-  assert.equal(`${statuses(dir).list}: ${state(dir).list.note}`, 'stuck: остановлен владельцем');
-  assert.match(epic(['stop', dir, 'list']).out, /остановить можно узел в работе или ждущий лимита/);
-});
+  test('a rejected node reworks in its own session and its child takes the fix', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
+    await e.ok('mode', 'nonstop');
+    await e.run();
 
-test('stop wins over a session whose checks are still running', async () => {
-  const { dir, log } = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
-  epic(['mode', dir, 'nonstop']);
-  const runner = startRun(dir, { FAKE_EPIC_LOG: log, SLOW_VERIFY: '3000' });
-  const done = exited(runner);
-  await until(() => fs.existsSync(log) && runs(log).some((event) => event.id === 'list' && event.event === 'end'));
-  assert.equal(statuses(dir).list, 'running', 'the runner is checking it');
-  assert.match(epic(['stop', dir, 'list']).out, /узел list остановлен: сессия уже закончилась, её результат не засчитан/);
-  await done;
-  assert.deepEqual(statuses(dir), { list: 'stuck' }, 'the child never started');
-  assert.equal(state(dir).list.note, 'остановлен владельцем');
-});
+    assert.match(await e.refused('reject', 'list'), /нужны замечания/);
+    assert.match(await e.ok('reject', 'list', 'добавь', 'сортировку'), /замечания отданы узлу list/);
+    assert.match(e.remarks('list'), /· владелец\n\nдобавь сортировку/);
+    assert.equal(e.status('list'), 'rework');
+    assert.match(await e.refused('reject', 'list', 'ещё'), /отклонить можно/);
 
-test('a pid someone else took is neither a runner nor a session to stop', () => {
-  const { dir } = newEpic([{ id: 'list' }]);
-  fs.writeFileSync(path.join(dir, 'run.pid'), String(process.pid));
-  assert.match(epic(['status', dir]).out, /скрипт не идёт/);
-  const left = (status) => write(dir, 'state.json', JSON.stringify({ mode: 'stop', nodes: { list: { status, pid: process.pid, session: 'before-reboot', started_at: new Date().toISOString() } } }));
-  left('running');
-  assert.match(epic(['stop', dir, 'list']).out, /сессия уже закончилась/);
-  left('running');
-  run(dir);
-  assert.equal(`${statuses(dir).list}: ${state(dir).list.note}`, 'stuck: сессия упала: нет ответа');
-  left('queued');
-  assert.match(epic(['stop', dir, 'list']).out, /узел list остановлен: больше не ждёт лимита/);
-  assert.equal(statuses(dir).list, 'stuck');
-});
+    await e.run();
+    const [first, rework] = e.sessions('list');
+    assert.equal(rework.args[rework.args.indexOf('--resume') + 1], first.session);
+    assert.match(rework.prompt, /^Доработка узла по замечаниям[\s\S]*^Замечания: .*remarks\.md/m);
+    assert.equal(e.entry('list').session.id, first.session);
+    assert.deepEqual(e.statuses(), { list: 'ready', add: 'ready' });
+    assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'), 'the child has the fix');
+    assert.match(e.entry('add').note, /обновлён от родителя/);
+    assert.equal(e.sessions('add').length, 1, 'a clean refresh needs no session');
+  });
 
-test('run --detach goes on without the session that started it', async () => {
-  const { dir } = newEpic([{ id: 'list' }]);
-  assert.match(epic(['run', dir, '--permission-mode', 'auto', '--detach'], { FAKE_EPIC_SLEEP: '1000' }).out, /скрипт запущен в фоне \(pid \d+\), журнал: .*run\.log/);
-  assert.match(epic(['status', dir]).out, /скрипт идёт/);
-  await until(() => /Можно принимать: list/.test(fs.existsSync(path.join(dir, 'run.log')) && fs.readFileSync(path.join(dir, 'run.log'), 'utf8')));
-  assert.equal(statuses(dir).list, 'ready');
-});
+  test('a stuck node holds its subtree while the rest goes on', LIMITED, async () => {
+    const e = newEpic([{ id: 'base' }, { id: 'list', parents: ['base'] }, { id: 'more', parents: ['list'] }, { id: 'add', parents: ['base'] }]);
+    await e.ok('mode', 'nonstop');
+    e.play({ list: ['verdict:ИТОГ:_застрял_—_нет_доступа_к_стенду ok', 'ok'] });
+    await e.run();
+    assert.equal(e.note('list'), 'stuck: застрял — нет доступа к стенду');
+    assert.deepEqual([e.status('base'), e.status('add'), e.status('more')], ['ready', 'ready', 'waiting']);
 
-test('parents that edit the same place stop their common child', () => {
-  const { dir } = newEpic([{ id: 'r' }, { id: 'x', parents: ['r'] }, { id: 'y', parents: ['r'] }, { id: 'z', parents: ['x', 'y'] }]);
-  epic(['mode', dir, 'nonstop']);
-  run(dir, { FAKE_EPIC: JSON.stringify({ x: ['shared'], y: ['shared'] }) });
-  assert.equal(statuses(dir).z, 'stuck');
-  assert.match(state(dir).z.note, /родители x, y правят одно и то же место/);
-});
+    await e.ok('reject', 'list', 'доступ', 'выдан');
+    await e.run();
+    assert.deepEqual(e.statuses(), { base: 'ready', list: 'ready', add: 'ready', more: 'ready' });
+  });
 
-test('ask, decisions, affected and size serve the manager', () => {
-  const { dir, log } = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
-  assert.match(epic(['ask', dir, 'list', 'почему']).out, /у узла list ещё нет сессии/);
-  assert.match(epic(['size', dir, 'list']).out, /у узла list ещё нет worktree/);
-  assert.match(epic(['decisions', dir]).out, /узлы ничего не решали сами/);
-  run(dir, { FAKE_EPIC_LOG: log });
+  test('the script trusts facts, not the session: no report or verdict, uncommitted work, failed checks, a node off its branch, a broken index', LIMITED, async () => {
+    const plan = {
+      norep: 'work commit noreport',
+      noverdict: 'verdict:Итог_где-то_ниже ok',
+      dirty: 'work report',
+      fail: 'fail ok',
+      blocked: 'verdict:ИТОГ:_блокер:_нет_доступа ok',
+      away: 'ok away',
+      index: 'ok badindex',
+    };
+    const e = newEpic([{ id: 'root' }, ...Object.keys(plan).map((id) => ({ id, parents: ['root'] }))], { parallel: 7 });
+    await e.ok('mode', 'nonstop');
+    e.play(Object.fromEntries(Object.entries(plan).map(([id, action]) => [id, [action]])));
+    await e.run();
+    assert.equal(e.note('norep'), 'stuck: нет отчёта report.md');
+    assert.equal(e.note('noverdict'), 'stuck: в отчёте нет строки «ИТОГ:»');
+    assert.equal(e.note('dirty'), 'stuck: в worktree незакоммиченные правки');
+    assert.match(e.note('fail'), /^stuck: verify не прошёл: verify: НЕ ПРОЙДЕН/);
+    assert.equal(e.note('blocked'), 'stuck: блокер: нет доступа');
+    assert.equal(e.note('away'), 'stuck: worktree ушёл с ветки узла epic/p/away');
+    assert.match(e.note('index'), /^stuck: git status: \S.*$/, 'not a clean worktree');
+    for (const id of Object.keys(plan)) assert.equal(e.sessions(id).length, 1, 'an answer is not a broken session');
+  });
 
-  const answer = epic(['ask', dir, 'list', 'почему', '50?'], { FAKE_EPIC_LOG: log });
-  assert.match(answer.out, /ответ узла: почему 50\?/);
-  const asked = runs(log).find((event) => event.event === 'ask').args;
-  assert.equal(asked[asked.indexOf('--resume') + 1], state(dir).list.session);
-  for (const part of ['--fork-session', 'plan', '--add-dir', dir]) assert.ok(asked.includes(part), part);
+  test('a node being refreshed refuses commands, and a runner killed meanwhile has it checked again', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
+    await e.ok('mode', 'nonstop');
+    await e.run();
+    await e.ok('reject', 'list', 'поправь');
+    e.hold('verify-add');
+    const runner = e.startRun();
+    await e.until(() => e.entry('add').refreshing);
+    assert.match(await e.refused('reject', 'add', 'не', 'то'), /узел add обновляется от родителя: подожди, пока run его проверит$/m);
+    assert.match(await e.ok('status'), /add\s+к приёмке\s+срез add · код 10, тесты 0 · обновляется от родителя/);
+    await runner.kill();
+    assert.match(await e.refused('accept', 'add'), /обновляется от родителя: подожди, пока run его проверит\nepic: скрипт сейчас не идёт/);
 
-  const decided = epic(['decisions', dir]).out;
-  assert.match(decided, /## list · Решил сам\n\n- list: страница по 50 строк/);
-  assert.doesNotMatch(decided, /Отступления от ТЗ/);
+    e.unhold('verify-add');
+    await e.run();
+    assert.equal(e.status('add'), 'ready');
+    assert.ok(!e.entry('add').refreshing);
+    assert.match(e.entry('add').note, /обновлён от родителя/);
+    assert.ok(e.isAncestor('epic/p/list', 'epic/p/add'));
+  });
 
-  assert.match(epic(['affected', dir, 'source/participants.md']).out, /^list · к приёмке · срез list\nadd · ждёт · срез add/);
-  assert.match(epic(['affected', dir, 'spec/added/participants.md']).out, /не ссылается ни одна карточка/);
-  assert.match(epic(['affected', dir, 'nope.md']).out, /нет такого файла ТЗ/);
-  assert.match(epic(['affected', dir]).out, /нужен файл ТЗ/);
+  test('run --detach goes on without the session that started it', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    e.play({ list: ['wait:go ok'] });
+    assert.match(await e.ok('run', '--permission-mode', 'auto', '--detach'), /скрипт запущен в фоне \(pid \d+\), журнал: .*run\.log/);
+    assert.match(await e.ok('status'), /скрипт идёт/);
+    e.release('go');
+    const journal = path.join(e.dir, 'run.log');
+    await until(() => fs.existsSync(journal) && /Можно принимать: list/.test(fs.readFileSync(journal, 'utf8')));
+    assert.equal(e.status('list'), 'ready');
+  });
 
-  const wt = path.join(dir, 'worktrees', 'list');
-  write(wt, 'src/extra.js', 'a\nb\nc\n');
-  write(wt, 'tests/extra.test.js', 'x\n');
-  write(wt, 'empty.js', '');
-  assert.match(epic(['size', dir, 'list']).out, /^код 13 \(потолок 4000, оценка 100\) · тесты 1 · прочее 0\n$/);
-  write(wt, 'src/big.js', 'x\n'.repeat(4000));
-  assert.match(epic(['size', dir, 'list']).out, /Выше потолка: сначала убери чужое/);
-});
+  test('parents that edit the same place stop their common child', LIMITED, async () => {
+    const e = newEpic([{ id: 'r' }, { id: 'x', parents: ['r'] }, { id: 'y', parents: ['r'] }, { id: 'z', parents: ['x', 'y'] }]);
+    await e.ok('mode', 'nonstop');
+    e.play({ x: ['shared ok'], y: ['shared ok'] });
+    await e.run();
+    assert.equal(e.status('z'), 'stuck');
+    assert.match(e.entry('z').note, /родители x, y правят одно и то же место/);
+  });
 
-test('one runner at a time, a crashed lock is taken over, and the commands check their input', async () => {
-  const { dir } = newEpic([{ id: 'list' }]);
-  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'epic.mjs'], { stdio: 'ignore' });
-  fs.writeFileSync(path.join(dir, 'run.pid'), String(other.pid));
-  assert.match(epic(['run', dir, '--permission-mode', 'auto']).out, /скрипт уже идёт \(pid \d+\)/);
-  assert.match(epic(['status', dir]).out, /скрипт идёт/);
-  other.kill();
-  await exited(other);
-  fs.rmSync(path.join(dir, 'run.pid'));
+  test('ask, decisions, affected and size serve the manager', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }, { id: 'add', parents: ['list'] }]);
+    assert.match(await e.refused('ask', 'list', 'почему'), /узел list ещё не начинал/);
+    assert.match(await e.refused('size', 'list'), /у узла list ещё нет worktree/);
+    assert.match(await e.ok('decisions'), /узлы ничего не решали сами/);
+    await e.run();
 
-  const lock = path.join(dir, '.state-lock');
-  fs.mkdirSync(lock);
-  const old = new Date(Date.now() - 60000);
-  fs.utimesSync(lock, old, old);
-  assert.equal(epic(['mode', dir, 'stop']).status, 0);
-  assert.ok(!fs.existsSync(lock));
+    assert.match(await e.ok('ask', 'list', 'почему', '50?'), /ответ узла: почему 50\?/);
+    const asked = e.log().findLast((event) => event.event === 'ask').args;
+    assert.equal(asked[asked.indexOf('--resume') + 1], e.entry('list').session.id);
+    for (const part of ['--fork-session', 'plan', '--add-dir', e.dir]) assert.ok(asked.includes(part), part);
 
-  assert.match(epic(['mode', dir, 'fast']).out, /режим — stop или nonstop/);
-  assert.match(epic(['run', dir]).out, /нужен --permission-mode/);
-  assert.match(epic(['run', dir, '--permission-mode']).out, /нужен --permission-mode/);
-  assert.match(epic(['run', dir, '--permission-mode', '--detach']).out, /нужен --permission-mode/);
-  write(dir, 'epic.md', '# пусто\n');
-  assert.match(epic(['run', dir, '--permission-mode', 'auto']).out, /план не готов, сначала check:\n- epic\.md: нет раздела «Цель»/);
-  assert.equal(epic(['nothing', dir]).status, 2);
-  assert.match(epic(['status', newDir('empty')]).out, /нет plan\.json/);
+    const decided = await e.ok('decisions');
+    assert.match(decided, /## list · Решил сам\n\n- list: страница по 50 строк/);
+    assert.doesNotMatch(decided, /Отступления от ТЗ/);
+
+    assert.match(await e.ok('affected', 'source/participants.md'), /^list · к приёмке · срез list\nadd · ждёт · срез add/);
+    assert.match(await e.ok('affected', 'spec/added/participants.md'), /не ссылается ни одна карточка/);
+    assert.match(await e.refused('affected', 'nope.md'), /нет такого файла ТЗ/);
+    assert.match(await e.refused('affected'), /нужен файл ТЗ/);
+
+    write(e.wt('list'), 'src/extra.js', 'a\nb\nc\n');
+    write(e.wt('list'), 'tests/extra.test.js', 'x\n');
+    write(e.wt('list'), 'empty.js', '');
+    assert.match(await e.ok('size', 'list'), /^код 13 \(потолок 4000, оценка 100\) · тесты 1 · прочее 0\n$/);
+    write(e.wt('list'), 'src/big.js', 'x\n'.repeat(4000));
+    assert.match(await e.ok('size', 'list'), /Выше потолка: сначала убери чужое/);
+  });
+
+  test('remarks are signed by the clock of this machine', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    await e.run();
+    for (const zone of ['Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
+      const clock = (at) => new Date(at).toLocaleString('sv-SE', { timeZone: zone }).slice(0, 16);
+      const before = Date.now();
+      const res = await e.epic(['reject', e.dir, 'list', 'поправь', zone], { TZ: zone });
+      assert.equal(res.status, 0, res.out);
+      const stamp = [...e.remarks('list').matchAll(/^## (\S+ \S+) · владелец$/gm)].at(-1)?.[1];
+      assert.ok([clock(before), clock(Date.now())].includes(stamp), `${zone}: ${stamp}, а на часах ${clock(before)}`);
+      await e.editState((state) => (state.nodes.list.status = 'ready'));
+    }
+  });
+
+  test('one runner at a time, and the commands check their input', LIMITED, async () => {
+    const e = newEpic([{ id: 'list' }]);
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'epic.mjs', e.dir], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(e.dir, 'run.pid'), String(other.pid));
+    assert.match(await e.ok('run', '--permission-mode', 'auto'), /скрипт уже идёт \(pid \d+\)/);
+    assert.match(await e.ok('status'), /скрипт идёт/);
+    const gone = new Promise((resolve) => other.once('exit', resolve));
+    other.kill('SIGKILL');
+    await gone;
+    fs.rmSync(path.join(e.dir, 'run.pid'));
+
+    assert.match(await e.refused('mode', 'fast'), /режим — stop или nonstop/);
+    assert.equal((await e.epic(['nothing', e.dir])).status, 2);
+    const nowhere = await e.epic(['status', newDir('empty')]);
+    assert.equal(nowhere.status, 1);
+    assert.match(nowhere.out, /нет plan\.json/);
+  });
 });
 
 test('lines count code apart from tests, docs, lock files and binaries; sections and links read markdown', () => {
