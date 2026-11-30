@@ -508,7 +508,9 @@ describe('epic: the permission mode', { concurrency: 4 }, () => {
     for (const args of [['yolo'], ['yolo', '--detach'], ['accept-edits'], ['AUTO']]) assert.match(await e.refused('run', '--permission-mode', ...args), /permission-mode/, args[0]);
     assert.equal(e.sessions().length, 0);
     await e.ok('pause');
-    for (const mode of ['default', 'acceptEdits', 'auto', 'dontAsk', 'plan', 'bypassPermissions']) await e.ok('run', '--permission-mode', mode);
+    for (const mode of ['default', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions']) await e.ok('run', '--permission-mode', mode);
+    // A node in plan mode writes nothing: such a run is not started at all.
+    for (const args of [['plan'], ['plan', '--detach']]) assert.match(await e.refused('run', '--permission-mode', ...args), /plan не годится/);
   });
 });
 

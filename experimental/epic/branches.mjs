@@ -56,7 +56,8 @@ export function prepareWorktree(dir, plan, node, run, fresh) {
     const base = buildBase(plan, node);
     if (base.error) return base.error;
     const branch = branchOf(plan, node.id);
-    const made = helperGit(run, plan.repo, headOf(plan, branch) ? ['worktree', 'add', wt, branch] : ['worktree', 'add', '-b', branch, wt, base.ref]);
+    // No upstream: started from origin/main the branch would track it, and a bare push would aim there.
+    const made = helperGit(run, plan.repo, headOf(plan, branch) ? ['worktree', 'add', wt, branch] : ['worktree', 'add', '--no-track', '-b', branch, wt, base.ref]);
     if (!made.ok) return `worktree не создан: ${firstLine(made.err)}`;
   }
   unlock(wt);

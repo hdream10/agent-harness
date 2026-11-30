@@ -87,6 +87,7 @@ node agent-harness/plugin/scripts/install.mjs --status
 | `harness:verify` | Линтер, типы и тесты одной командой |
 | `harness:docs-sync` | Сверить `AGENTS.md` с кодом или создать его по шаблону |
 | `harness:journal` | Показать журнал: расход по сессиям и разборы задач |
+| `harness:epic` | Черновик: нарезать большую задачу на узлы или вести идущий эпик. Только по команде, см. `experimental/epic/README.md` |
 
 ## Как устроено
 
@@ -269,6 +270,7 @@ plugin/                  источник правды, формат плаги�
     verify/              финальная проверка
     docs-sync/           сверка AGENTS.md с кодом; шаблон AGENTS.md
     journal/             сводка журнала и разбор задач
+    epic/                вход в режим эпика; тексты и скрипт — в experimental/epic
   hooks/                 хуки агента: правила на старте, guard, verify перед завершением
   git-hooks/             хуки git: pre-commit, commit-msg, pre-push, post-rewrite
   scripts/               install.mjs, verify.mjs, resources.mjs, journal.mjs

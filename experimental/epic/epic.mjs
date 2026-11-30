@@ -52,6 +52,8 @@ function modeOf(args) {
   const mode = args.includes('--permission-mode') ? args[args.indexOf('--permission-mode') + 1] : '';
   if (!mode || mode.startsWith('-')) refuse('нужен --permission-mode: тот же режим, что у твоей сессии');
   if (!MODES.includes(mode)) refuse(`у --permission-mode нет режима «${mode}», есть ${MODES.join(', ')}`);
+  // A node session has nobody to ask: in plan mode it would end without writing anything.
+  if (mode === 'plan') refuse('--permission-mode plan не годится: узел в нём ничего не напишет. Нужен режим, в котором сессия правит файлы сама');
   return mode;
 }
 
