@@ -1,4 +1,4 @@
-// The epic draft: the owner slows the epic down, stops it and lets it go on from the same place.
+// The epic: the owner slows the epic down, stops it and lets it go on from the same place.
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { FIRST, INSTALL, LIMITED, REWORK, SAME, isAlive, newEpic, processes, until } from './epic-fixture.mjs';

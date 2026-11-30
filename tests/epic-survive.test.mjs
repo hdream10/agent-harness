@@ -1,4 +1,4 @@
-// The epic draft: what a broken session leaves waits for the owner and goes on from the same place. No
+// The epic: what a broken session leaves waits for the owner and goes on from the same place. No
 // network, limits, logins, killed, lost and full sessions, reports nobody can read.
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';

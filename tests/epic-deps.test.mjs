@@ -1,4 +1,4 @@
-// The epic draft: dependencies. The sandbox of Codex has no network, so the script installs for it, and
+// The epic: dependencies. The sandbox of Codex has no network, so the script installs for it, and
 // again when the manifest or a lock file changes; what it has put in place it keeps up for the checks.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,4 +1,4 @@
-// The epic draft: the runner itself dies or meets another one. Whatever the moment, no second session
+// The epic: the runner itself dies or meets another one. Whatever the moment, no second session
 // comes to a worktree and no work is lost.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';

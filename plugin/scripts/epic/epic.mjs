@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// harness epic (draft, not wired into the plugin): a big task as a tree of nodes. Each node is a
+// harness epic: a big task as a tree of nodes. Each node is a
 // separate agent session in its own git worktree and branch; a child starts from its parents'
 // branches. The planner session writes plan.json, the cards and the spec; only this script
 // writes state.json. Any session may be lost: the next one, of any agent, goes on from the files.

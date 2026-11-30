@@ -11,7 +11,7 @@ import { EpicError, firstLine, git, order, readIf } from './plan.mjs';
 import { ACCEPTED, SETTLED, STATUS, endSessions, entryOf, held, helperAlive, helperMark, processes, readState, sameAgent, sessionAlive, withState } from './state.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const VERIFY = path.resolve(HERE, '../../plugin/scripts/verify.mjs');
+const VERIFY = path.resolve(HERE, '../verify.mjs');
 const NODE_RULES = path.join(HERE, 'node.md');
 
 const folderOf = (dir, id) => path.join(dir, 'nodes', id);

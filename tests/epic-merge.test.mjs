@@ -1,4 +1,4 @@
-// The epic draft: a parent changed, and its child gets a merge to finish. Nobody takes the begun merge
+// The epic: a parent changed, and its child gets a merge to finish. Nobody takes the begun merge
 // away, and the script believes the files and git, not the report.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

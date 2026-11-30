@@ -1,4 +1,4 @@
-// The epic draft: the owner moves between Claude Code and Codex in the middle of an epic. The files of
+// The epic: the owner moves between Claude Code and Codex in the middle of an epic. The files of
 // the node and its worktree are all the next agent has, and that is enough.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

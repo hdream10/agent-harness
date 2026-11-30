@@ -1,4 +1,4 @@
-// The epic draft (experimental/epic): plan checks, the tree runner with fake node sessions,
+// The epic (plugin/scripts/epic): plan checks, the tree runner with fake node sessions,
 // acceptance, rework with refreshed children, and the commands the manager session calls. What breaks
 // and goes on is in the epic-*.test.mjs files next to it.
 import assert from 'node:assert/strict';
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 import { newDir, write } from './helpers.mjs';
 import { LIMITED, newEpic, pause, until } from './epic-fixture.mjs';
-import { countLines, links, sections } from '../experimental/epic/epic.mjs';
+import { countLines, links, sections } from '../plugin/scripts/epic/epic.mjs';
 
 describe('epic', { concurrency: 4 }, () => {
   test('check passes a complete plan and names every gap of a broken one', LIMITED, async () => {

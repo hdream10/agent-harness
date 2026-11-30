@@ -1,10 +1,10 @@
-// The epic draft: task.md of the epic and of its nodes, the cards people copy into the task manager.
+// The epic: task.md of the epic and of its nodes, the cards people copy into the task manager.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { write } from './helpers.mjs';
-import { check } from '../experimental/epic/epic.mjs';
+import { check } from '../plugin/scripts/epic/epic.mjs';
 import { LIMITED, newEpic, task } from './epic-fixture.mjs';
 
 const NODE = 'nodes/list/task.md';
@@ -71,7 +71,7 @@ describe('epic: the cards for people', { concurrency: 4 }, () => {
       `${NODE}: описание 9 символов, а нужно 300–700`,
       `${NODE}: тип — фича, исправление или рефакторинг`,
     ].sort());
-    const template = fs.readFileSync(new URL('../experimental/epic/templates/task.md', import.meta.url), 'utf8');
+    const template = fs.readFileSync(new URL('../plugin/scripts/epic/templates/task.md', import.meta.url), 'utf8');
     assert.ok(withCard(NODE, template).length, 'an unfilled template passes');
   });
 

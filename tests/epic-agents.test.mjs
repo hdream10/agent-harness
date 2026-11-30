@@ -1,7 +1,7 @@
-// agents.mjs of the epic draft: what a session's output means. The answers are the real ones.
+// agents.mjs of the epic: what a session's output means. The answers are the real ones.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { outcome } from '../experimental/epic/agents.mjs';
+import { outcome } from '../plugin/scripts/epic/agents.mjs';
 import { claude, codex } from './epic-answers.mjs';
 
 const of = (agent) => (raw, { err = '', resumed = false } = {}) => outcome(agent, raw, err, { resumed });

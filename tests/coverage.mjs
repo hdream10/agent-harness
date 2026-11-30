@@ -15,10 +15,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// The code under the rule: JavaScript of the plugin, the adapters and the bench runners.
+// The code under the rule: JavaScript of the plugin, the adapters and the bench runners. The epic
+// scripts are not under it yet: they came from experimental/ with tests but short of 100%, see
+// docs/decisions.md, 2026-11-30.
 export function sources(root = ROOT) {
   const listed = spawnSync('git', ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard', '--', 'plugin', 'adapters', 'bench'], { encoding: 'utf8' }).stdout;
-  return listed.split('\n').filter((file) => /\.m?js$/.test(file) && !/\/(fixture|hidden)\//.test(file));
+  return listed.split('\n').filter((file) => /\.m?js$/.test(file) && !/\/(fixture|hidden)\//.test(file) && !file.startsWith('plugin/scripts/epic/'));
 }
 
 // Lines left out by `node:coverage` comments, and comments that give no reason.

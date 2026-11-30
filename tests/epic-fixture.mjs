@@ -10,7 +10,7 @@ import { baseEnv, cleanup, commitOk, git, newDir, newRepo, tmpRoot, write } from
 import { install as npm } from './epic-answers.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const EPIC = path.join(ROOT, 'experimental', 'epic');
+export const EPIC = path.join(ROOT, 'plugin', 'scripts', 'epic');
 const SCRIPT = path.join(EPIC, 'epic.mjs');
 const AGENT = path.join(ROOT, 'tests', 'fake-epic-agent.mjs');
 const CEILING = 120000; // of one command; far above what a busy machine needs
