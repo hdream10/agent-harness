@@ -86,6 +86,7 @@ node agent-harness/plugin/scripts/install.mjs --status
 | `harness:external-review` | Разобрать замечания лида, коллеги или бота |
 | `harness:verify` | Линтер, типы и тесты одной командой |
 | `harness:docs-sync` | Сверить `AGENTS.md` с кодом или создать его по шаблону |
+| `harness:diff` | Дифф ветки как MR в GitLab, без push: страница в браузере с деревом файлов, «просмотрено», фильтрами по видам файлов (`--arch` — только код) и схемой модулей |
 | `harness:journal` | Показать журнал: расход по сессиям и разборы задач |
 | `harness:epic` | Нарезать большую задачу на узлы или вести идущий эпик. Только по команде, см. `plugin/scripts/epic/README.md` |
 
@@ -270,10 +271,11 @@ plugin/                  источник правды, формат плаги�
     verify/              финальная проверка
     docs-sync/           сверка AGENTS.md с кодом; шаблон AGENTS.md
     journal/             сводка журнала и разбор задач
+    diff/                дифф ветки как в MR, с фильтрами по видам файлов
     epic/                вход в режим эпика; тексты и скрипт — в scripts/epic
   hooks/                 хуки агента: правила на старте, guard, verify перед завершением
   git-hooks/             хуки git: pre-commit, commit-msg, pre-push, post-rewrite
-  scripts/               install.mjs, verify.mjs, resources.mjs, journal.mjs
+  scripts/               install.mjs, verify.mjs, resources.mjs, journal.mjs, diff.mjs
     epic/                режим эпика: скрипт, тексты ролей, шаблоны
 adapters/codex/          раскладка плагина в форматы Codex
 bench/                   каркас бенчмарка обвязки

@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Дифф</title>
+<style>
+:root {
+  --bg: #ffffff; --panel: #f7f7f9; --line: #e4e4ea; --text: #24232a; --muted: #737280; --accent: #2f6fd6;
+  --add: #eefaf1; --add-num: #d9f2e0; --add-sign: #2a8a4a; --del: #fdf0f1; --del-num: #f8dadd; --del-sign: #c4323f;
+  --hunk: #f1f4fb; --num: #9b9aa6; --chip: #eeeef2; --done: #2a8a4a;
+  --st-a: #2a8a4a; --st-d: #c4323f; --st-m: #b26a00; --st-r: #2f6fd6;
+  --k: #a626a4; --s: #2a7a3b; --c: #8c8c99; --n: #b25d00; --t: #2f6fd6; --f: #5b4ad1;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --side: 320px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1b20; --panel: #222228; --line: #34343c; --text: #e6e6ea; --muted: #9d9ca8; --accent: #6ea4f0;
+    --add: #1a2a20; --add-num: #20372a; --add-sign: #6cc98a; --del: #2e1d21; --del-num: #432429; --del-sign: #f08a94;
+    --hunk: #252a3a; --num: #6c6b76; --chip: #2c2c33; --done: #6cc98a;
+    --st-a: #3f9e5e; --st-d: #d2505c; --st-m: #c4892c; --st-r: #4f8ee0;
+    --k: #d38fe0; --s: #93d39b; --c: #7d7d8a; --n: #e8a95c; --t: #7fb2f5; --f: #b2a6ff;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 70px; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+svg.i { width: 16px; height: 16px; flex: none; vertical-align: -3px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+button { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 12px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+button:hover { border-color: var(--muted); }
+button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: 7px 0 0 7px; margin-left: 0; }
+.seg button:last-child { border-radius: 0 7px 7px 0; }
+input[type=checkbox] { width: 17px; height: 17px; margin: 0; accent-color: var(--done); cursor: pointer; }
+a { color: var(--accent); text-decoration: none; cursor: pointer; }
+a:hover { text-decoration: underline; }
+header { position: sticky; top: 0; z-index: 6; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+header .meta { color: var(--muted); font-size: 13px; }
+header .spacer { flex: 1; }
+.progress { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+.progress .bar { width: 160px; height: 8px; background: var(--chip); border-radius: 4px; overflow: hidden; }
+.progress .bar i { display: block; height: 100%; background: var(--done); transition: width .2s; }
+.why { padding: 7px 18px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.layout { display: grid; grid-template-columns: var(--side) 1fr; }
+body.noside .layout { grid-template-columns: 1fr; }
+body.noside aside { display: none; }
+aside { position: sticky; top: 56px; align-self: start; height: calc(100vh - 56px); overflow: auto; border-right: 1px solid var(--line); background: var(--panel); padding: 14px; }
+aside h3 { margin: 16px 0 8px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+aside h3:first-child { margin-top: 0; }
+@media (max-width: 1100px) {
+  .layout { grid-template-columns: 1fr; }
+  aside { position: fixed; left: 0; top: 56px; width: min(340px, 90vw); z-index: 5; box-shadow: 4px 0 18px rgba(0, 0, 0, .25); }
+  header .meta, .why { display: none; }
+}
+.kinds { display: flex; flex-direction: column; gap: 4px; }
+.kinds label { display: flex; gap: 8px; align-items: center; padding: 4px 6px; border-radius: 6px; font-size: 14px; cursor: pointer; user-select: none; }
+.kinds label:hover { background: var(--chip); }
+.kinds label .cnt { margin-left: auto; color: var(--muted); font-size: 12px; }
+.kinds label.off { color: var(--muted); }
+.presets { display: flex; gap: 6px; margin-top: 8px; }
+.presets button { font-size: 13px; padding: 3px 10px; }
+input[type=search] { width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; }
+.opt { display: flex; gap: 8px; align-items: center; font-size: 13px; margin: 10px 0 6px; color: var(--muted); cursor: pointer; }
+.tree { font-size: 13.5px; }
+.tree .dir, .tree .file { display: flex; gap: 7px; align-items: center; padding: 3px 6px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.tree .dir { color: var(--muted); }
+.tree .dir span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.tree .eye { padding: 1px 4px; border: 0; background: none; color: var(--muted); opacity: 0; }
+.tree .dir:hover .eye, .tree .dir.muted .eye { opacity: 1; }
+.tree .eye:hover { color: var(--accent); }
+.tree .muted { opacity: .45; }
+.tree .file.muted .name { text-decoration: line-through; }
+.hidden-note { display: none; font-size: 12.5px; color: var(--muted); margin: 0 0 6px; }
+.hidden-note.on { display: block; }
+.tree .dir:hover, .tree .file:hover, .tree .file.current { background: var(--chip); }
+.tree .file .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.tree .file.viewed .name { color: var(--muted); }
+.tree .file .tick { color: var(--done); width: 16px; }
+.st { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; font: 700 11px var(--mono); border-radius: 4px; color: #fff; flex: none; }
+.st.A { background: var(--st-a); } .st.D { background: var(--st-d); } .st.M { background: var(--st-m); } .st.R, .st.C { background: var(--st-r); } .st.T { background: var(--muted); }
+.num { font: 12px var(--mono); white-space: nowrap; }
+.plus { color: var(--add-sign); } .minus { color: var(--del-sign); }
+main { min-width: 0; padding: 16px 20px 60vh; }
+.card { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 16px; background: var(--bg); }
+.card > .head { position: sticky; top: 56px; z-index: 3; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 9px 14px; background: var(--panel); border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; }
+.card.closed > .head { border-bottom: 0; border-radius: 10px; }
+.card .chev { cursor: pointer; color: var(--muted); display: inline-flex; transition: transform .15s; }
+.card.closed .chev { transform: rotate(-90deg); }
+.card .path { font: 600 13.5px var(--mono); word-break: break-all; cursor: pointer; }
+.card .path .old { color: var(--muted); font-weight: 400; }
+.card .kind { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--chip); color: var(--muted); }
+.card .tools { margin-left: auto; display: inline-flex; gap: 8px; align-items: center; }
+.card .tools button { font-size: 12.5px; padding: 3px 10px; }
+.card .seen { display: inline-flex; gap: 7px; align-items: center; font-size: 13px; cursor: pointer; user-select: none; padding: 3px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
+.card .seen:has(input:checked) { border-color: var(--done); color: var(--done); }
+.rel { display: none; border-bottom: 1px solid var(--line); padding: 10px 14px; font-size: 13px; background: var(--bg); }
+.card.rel-open .rel { display: block; }
+.rel table { border-collapse: collapse; }
+.rel td { padding: 3px 14px 3px 0; vertical-align: top; }
+.rel td:first-child { color: var(--muted); white-space: nowrap; }
+.rel a, .rel code { font: 12.5px var(--mono); display: block; }
+.card.closed .body, .card.closed .rel { display: none; }
+.body { overflow: hidden; border-radius: 0 0 10px 10px; }
+table.diff { width: 100%; border-collapse: collapse; table-layout: fixed; font: 13px/1.6 var(--mono); tab-size: 4; }
+table.diff col.n { width: 52px; }
+table.diff col.s { width: 22px; }
+table.diff td { padding: 0 6px; vertical-align: top; }
+table.diff td.c { white-space: pre-wrap; overflow-wrap: anywhere; padding-right: 12px; }
+table.diff td.n { text-align: right; color: var(--num); user-select: none; font-size: 12px; }
+table.diff td.s { text-align: center; user-select: none; padding: 0; }
+table.diff .add { background: var(--add); }
+table.diff td.n.add { background: var(--add-num); }
+table.diff td.s.add { color: var(--add-sign); }
+table.diff .del { background: var(--del); }
+table.diff td.n.del { background: var(--del-num); }
+table.diff td.s.del { color: var(--del-sign); }
+table.diff tr.hunk td { background: var(--hunk); color: var(--muted); padding: 4px 10px; font-size: 12px; }
+table.diff td.empty { background: var(--panel); }
+table.diff.split td.c.left { border-right: 1px solid var(--line); }
+.tk-k { color: var(--k); } .tk-s { color: var(--s); } .tk-c { color: var(--c); font-style: italic; } .tk-n { color: var(--n); } .tk-t { color: var(--t); } .tk-f { color: var(--f); }
+table.diff td.n[data-line] { cursor: pointer; }
+table.diff td.n[data-line]:hover { background: var(--accent); color: #fff; }
+tr.cm td, tr.cform td { padding: 8px 12px 8px 64px; background: var(--panel); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; white-space: normal; }
+.cmt { border-left: 3px solid var(--accent); padding: 6px 12px; background: var(--bg); border-radius: 0 6px 6px 0; font-size: 14px; }
+.cmt-text { white-space: pre-wrap; }
+.cmt-meta { margin-top: 4px; font-size: 12px; color: var(--muted); display: flex; gap: 12px; }
+.cform textarea { width: 100%; min-height: 80px; padding: 8px 10px; border: 1px solid var(--accent); border-radius: 7px; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, sans-serif; resize: vertical; }
+.cform .acts { display: flex; gap: 8px; margin-top: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+.filenotes { padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; gap: 8px; }
+.filenotes .cform { padding: 0; }
+.filenotes h4 { margin: 0; font-size: 12px; font-weight: 500; color: var(--muted); }
+#notes { position: fixed; top: 56px; right: 0; bottom: 0; width: min(520px, 95vw); z-index: 7; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -4px 0 18px rgba(0, 0, 0, .2); display: none; flex-direction: column; }
+body.notes-open #notes { display: flex; }
+#notes .top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+#notes .top h2 { margin: 0; flex: 1; }
+#notes .list { overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+#notes .item .where { font: 12.5px var(--mono); margin-bottom: 4px; }
+#notes .item pre { margin: 4px 0; padding: 6px 8px; background: var(--panel); border-radius: 6px; font: 12px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 8px 16px; border-radius: 8px; font-size: 14px; z-index: 9; opacity: 0; transition: opacity .2s; pointer-events: none; }
+.toast.on { opacity: 1; }
+.note { padding: 14px; color: var(--muted); font-size: 13px; }
+.empty-all { padding: 40px; text-align: center; color: var(--muted); }
+#schema { display: none; }
+body.schema #schema { display: block; }
+body.schema #diff { display: none; }
+.graph { overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.graph svg { display: block; }
+.graph .node rect { fill: var(--bg); stroke: var(--line); rx: 8; }
+.graph .node.outer rect { stroke-dasharray: 4 3; fill: var(--panel); }
+.graph .node:hover rect { stroke: var(--accent); }
+.graph .node { cursor: pointer; }
+.graph .node text { fill: var(--text); font: 12.5px var(--mono); }
+.graph .node text.sub { fill: var(--muted); font: 11.5px -apple-system, sans-serif; }
+.graph path.edge { fill: none; stroke: var(--num); stroke-width: 1.4; opacity: .7; }
+.graph path.edge.hot { stroke: var(--accent); stroke-width: 2.2; opacity: 1; }
+.legend { font-size: 13px; color: var(--muted); margin: 6px 0 14px; }
+table.mods { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 14px; }
+table.mods th, table.mods td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.mods th { color: var(--muted); font-weight: 500; font-size: 12px; }
+table.mods td.m { font-family: var(--mono); white-space: nowrap; }
+table.mods code { font: 12px var(--mono); }
+h2 { font-size: 16px; margin: 4px 0 8px; }
+ul.deps { font: 13px var(--mono); padding-left: 18px; }
+kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; background: var(--bg); }
+.keys { font-size: 12px; color: var(--muted); margin-top: 16px; line-height: 2; }
+</style>
+</head>
+<body>
+<header>
+  <button id="side" title="Панель файлов"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
+  <h1 id="title"></h1>
+  <span class="meta" id="meta"></span>
+  <span class="spacer"></span>
+  <span class="seg"><button id="tab-diff" class="on">Дифф</button><button id="tab-schema">Схема</button></span>
+  <span class="seg"><button id="mode-unified">Построчно</button><button id="mode-split">Рядом</button></span>
+  <span class="seg"><button id="expand">Развернуть</button><button id="collapse">Свернуть</button></span>
+  <button id="notes-btn" title="Все замечания: скопировать или скачать Markdown"></button>
+  <span class="progress"><span class="bar"><i id="bar"></i></span><span id="progress"></span></span>
+</header>
+<div class="why" id="why"></div>
+<div id="notes"><div class="top"><h2>Замечания</h2><button id="copy-md" class="on">Скопировать в Markdown</button><button id="save-md">Скачать .md</button><button id="clear-notes">Удалить все</button><button id="close-notes">✕</button></div><div class="list" id="notes-list"></div></div>
+<div class="toast" id="toast"></div>
+<div class="layout">
+  <aside>
+    <h3>Что показывать</h3>
+    <div class="kinds" id="kinds"></div>
+    <div class="presets"><button id="only-code">Только код</button><button id="all-kinds">Всё</button></div>
+    <h3>Файлы</h3>
+    <input type="search" id="search" placeholder="Фильтр по пути">
+    <label class="opt"><input type="checkbox" id="hide-viewed"> скрыть просмотренные</label>
+    <div class="hidden-note" id="hidden-note">Скрыто из диффа папок: <span id="hidden-count"></span> · <a id="unhide">вернуть все</a></div>
+    <div class="tree" id="tree"></div>
+    <div class="keys"><kbd>j</kbd> <kbd>k</kbd> следующий и прошлый файл<br><kbd>v</kbd> просмотрено · <kbd>x</kbd> свернуть · <kbd>[</kbd> панель</div>
+  </aside>
+  <main>
+    <div id="diff"></div>
+    <div id="schema"></div>
+  </main>
+</div>
+<script id="data" type="application/json">"__DATA__"</script>
+<script>
+'use strict';
+const D = JSON.parse(document.getElementById('data').textContent);
+const $ = (id) => document.getElementById(id);
+const esc = (text) => String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const store = {
+  get: (key, fallback) => { try { const v = localStorage.getItem(`harness-diff:${key}`); return v == null ? fallback : JSON.parse(v); } catch { return fallback; } },
+  set: (key, value) => { try { localStorage.setItem(`harness-diff:${key}`, JSON.stringify(value)); } catch { /* private mode */ } },
+};
+const ICON = {
+  chev: '<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
+  dir: '<svg class="i" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  dirOpen: '<svg class="i" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v1H7l-4 9z"/><path d="M7 10h14l-3 9H3"/></svg>',
+  check: '<svg class="i" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg>',
+  eye: '<svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg class="i" viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17 17 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>',
+  note: '<svg class="i" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>',
+  link: '<svg class="i" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg>',
+};
+const kindName = Object.fromEntries(D.kinds.map(({ kind, name }) => [kind, name]));
+const byFile = new Map(D.files.map((f) => [f.file, f]));
+const usedBy = new Map(D.files.map((f) => [f.file, []]));
+for (const f of D.files) for (const u of f.uses) usedBy.get(u)?.push(f.file);
+
+const state = {
+  kinds: new Set(D.shownKinds),
+  mode: store.get('mode', 'unified'),
+  search: '',
+  hideViewed: false,
+  closedDirs: new Set(),
+  hiddenDirs: new Set(store.get(`hidden:${D.current}`, [])),
+  open: new Map(),
+  current: null,
+};
+const viewed = (f) => store.get(`viewed:${f.id}`, false);
+const visible = (f) => state.kinds.has(f.kind) && (!state.search || f.file.toLowerCase().includes(state.search) || (f.old || '').toLowerCase().includes(state.search)) && !(state.hideViewed && viewed(f));
+// A folder hidden from the diff: its files stay in the tree, dimmed, and leave the diff, the
+// schema and the count.
+const muted = (f) => [...state.hiddenDirs].some((dir) => f.file.startsWith(`${dir}/`));
+const inDiff = (f) => visible(f) && !muted(f);
+function hideDir(dir, hide) {
+  if (hide) state.hiddenDirs.add(dir); else state.hiddenDirs.delete(dir);
+  for (const one of [...state.hiddenDirs]) if (one !== dir && (one.startsWith(`${dir}/`) || dir.startsWith(`${one}/`)) && !hide) state.hiddenDirs.delete(one);
+  store.set(`hidden:${D.current}`, [...state.hiddenDirs]);
+  refresh();
+}
+const cardId = (f) => `f-${f.id}`;
+
+// --- header -------------------------------------------------------------------------------
+document.title = `${D.current} → ${D.target}`;
+$('title').textContent = `${D.current} → ${D.target}`;
+$('meta').textContent = `${D.repo} · база ${D.base} · коммитов ${D.commits}${D.worktree ? ' · с незакоммиченным' : ''}`;
+$('why').textContent = D.why || `Цель указана явно: ${D.target}`;
+
+function progress() {
+  const list = D.files.filter((f) => state.kinds.has(f.kind) && !muted(f));
+  const done = list.filter(viewed).length;
+  $('progress').textContent = `просмотрено ${done} из ${list.length}`;
+  $('bar').style.width = `${list.length ? (100 * done) / list.length : 0}%`;
+}
+
+// --- kinds --------------------------------------------------------------------------------
+function renderKinds() {
+  const counts = {};
+  for (const f of D.files) counts[f.kind] = (counts[f.kind] || 0) + 1;
+  $('kinds').innerHTML = D.kinds.filter(({ kind }) => counts[kind]).map(({ kind, name }) =>
+    `<label class="${state.kinds.has(kind) ? '' : 'off'}"><input type="checkbox" data-kind="${kind}" ${state.kinds.has(kind) ? 'checked' : ''}>${esc(name)}<span class="cnt">${counts[kind]}</span></label>`).join('');
+}
+$('kinds').addEventListener('change', (e) => {
+  const kind = e.target.dataset.kind;
+  if (e.target.checked) state.kinds.add(kind); else state.kinds.delete(kind);
+  refresh();
+});
+$('only-code').onclick = () => { state.kinds = new Set(['code']); refresh(); };
+$('all-kinds').onclick = () => { state.kinds = new Set(D.kinds.map(({ kind }) => kind)); refresh(); };
+$('search').addEventListener('input', (e) => { state.search = e.target.value.trim().toLowerCase(); refresh(); });
+$('hide-viewed').addEventListener('change', (e) => { state.hideViewed = e.target.checked; refresh(); });
+
+// --- tree ---------------------------------------------------------------------------------
+function buildTree(files) {
+  const root = { dirs: new Map(), files: [] };
+  for (const f of files) {
+    let node = root;
+    for (const part of f.file.split('/').slice(0, -1)) {
+      if (!node.dirs.has(part)) node.dirs.set(part, { dirs: new Map(), files: [] });
+      node = node.dirs.get(part);
+    }
+    node.files.push(f);
+  }
+  return root;
+}
+function renderNode(node, prefix, depth, out) {
+  for (const [name, child] of [...node.dirs].sort(([a], [b]) => a.localeCompare(b))) {
+    let label = name, path = prefix + name, inner = child;
+    while (!inner.files.length && inner.dirs.size === 1) {
+      const [[next, deeper]] = inner.dirs;
+      label += `/${next}`; path += `/${next}`; inner = deeper;
+    }
+    const closed = state.closedDirs.has(path);
+    const hidden = state.hiddenDirs.has(path);
+    out.push(`<div class="dir ${hidden ? 'muted' : ''}" data-dir="${esc(path)}" style="padding-left:${6 + depth * 14}px" title="${esc(path)}">${closed ? ICON.dir : ICON.dirOpen}<span>${esc(label)}</span>` +
+      `<button class="eye" data-hide="${esc(path)}" title="${hidden ? 'Вернуть в дифф' : 'Скрыть файлы папки из диффа'}">${hidden ? ICON.eyeOff : ICON.eye}</button></div>`);
+    if (!closed) renderNode(inner, `${path}/`, depth + 1, out);
+  }
+  for (const f of node.files.sort((a, b) => a.file.localeCompare(b.file))) {
+    const name = f.file.split('/').pop();
+    out.push(`<div class="file ${viewed(f) ? 'viewed' : ''} ${muted(f) ? 'muted' : ''} ${state.current === f.file ? 'current' : ''}" data-file="${esc(f.file)}" style="padding-left:${6 + depth * 14}px" title="${esc(f.file)}">` +
+      `<span class="tick">${viewed(f) ? ICON.check : ''}</span><span class="st ${f.status}">${f.status}</span><span class="name">${esc(name)}</span>` +
+      `<span class="num"><span class="plus">+${f.added}</span> <span class="minus">−${f.removed}</span></span></div>`);
+  }
+}
+function renderTree(files) {
+  const out = [];
+  renderNode(buildTree(files), '', 0, out);
+  $('tree').innerHTML = out.join('') || '<div class="note">Нет файлов под фильтром</div>';
+}
+$('tree').addEventListener('click', (e) => {
+  const eye = e.target.closest('[data-hide]');
+  if (eye) return hideDir(eye.dataset.hide, !state.hiddenDirs.has(eye.dataset.hide));
+  const dir = e.target.closest('.dir');
+  if (dir) {
+    const path = dir.dataset.dir;
+    if (state.closedDirs.has(path)) state.closedDirs.delete(path); else state.closedDirs.add(path);
+    return renderTree(D.files.filter(visible));
+  }
+  const file = e.target.closest('.file');
+  if (file) go(file.dataset.file);
+});
+
+// --- diff ---------------------------------------------------------------------------------
+function parse(patch) {
+  const hunks = [];
+  let hunk = null, o = 0, n = 0;
+  for (const line of patch.split('\n')) {
+    const head = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
+    if (head) { hunk = { head: line, rows: [] }; hunks.push(hunk); o = +head[1]; n = +head[2]; continue; }
+    if (!hunk) continue;
+    if (line.startsWith('+')) hunk.rows.push({ t: 'add', n: n++, s: line.slice(1) });
+    else if (line.startsWith('-')) hunk.rows.push({ t: 'del', o: o++, s: line.slice(1) });
+    else if (line.startsWith(' ')) hunk.rows.push({ t: 'ctx', o: o++, n: n++, s: line.slice(1) });
+    else if (line.startsWith('\\')) hunk.rows.push({ t: 'note', s: line.slice(2) });
+  }
+  return hunks;
+}
+const rowCount = (f) => (f.patch.match(/\n[-+ ]/g) || []).length;
+
+// A light highlighter for the languages of a front end: words, strings, comments, numbers, tags.
+const LANG = /\.(m?[jt]sx?|cjs|json|s?css|less|html|vue|svelte|go|py|kt|java|swift)$/;
+const KEYWORDS = new Set('import export from default as const let var function return if else for while do switch case break continue new class extends implements interface type enum public private protected readonly static async await yield try catch finally throw typeof instanceof in of void delete this super null undefined true false declare namespace abstract get set keyof infer satisfies package func struct def self None True False lambda pass with elif val fun'.split(' '));
+const TOKEN = /(\/\/.*$|\/\*.*?(?:\*\/|$)|^\s*\*.*$|#(?!\{).*$)|("(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|`(?:[^`\\]|\\.)*`?)|(\b\d[\d_.]*(?:e[-+]?\d+)?[a-z]*\b)|(<\/?[A-Za-z][\w.:-]*)|([A-Za-z_$][\w$]*)(?=\s*\()|([A-Za-z_$][\w$]*)/g;
+function paint(text, file) {
+  if (!LANG.test(file)) return esc(text);
+  const hash = /\.(py|ya?ml|sh)$/.test(file);
+  let out = '', at = 0;
+  for (const m of text.matchAll(TOKEN)) {
+    out += esc(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    const [all, comment, str, num, tag, call, word] = m;
+    if (comment && (hash || !comment.startsWith('#'))) out += `<span class="tk-c">${esc(all)}</span>`;
+    else if (str) out += `<span class="tk-s">${esc(all)}</span>`;
+    else if (num) out += `<span class="tk-n">${esc(all)}</span>`;
+    else if (tag) out += `<span class="tk-t">${esc(all)}</span>`;
+    else if (call) out += KEYWORDS.has(call) ? `<span class="tk-k">${esc(all)}</span>` : `<span class="tk-f">${esc(all)}</span>`;
+    else if (word && KEYWORDS.has(word)) out += `<span class="tk-k">${esc(all)}</span>`;
+    else out += esc(all);
+  }
+  return out + esc(text.slice(at));
+}
+const SIGN = { add: '+', del: '−', ctx: '' };
+function unified(hunks, file) {
+  const out = ['<table class="diff"><colgroup><col class="n"><col class="n"><col class="s"><col></colgroup>'];
+  for (const h of hunks) {
+    out.push(`<tr class="hunk"><td colspan="4">${esc(h.head)}</td></tr>`);
+    for (const r of h.rows) {
+      if (r.t === 'note') { out.push(`<tr class="hunk"><td colspan="4">${esc(r.s)}</td></tr>`); continue; }
+      const c = r.t === 'ctx' ? '' : r.t;
+      out.push(`<tr><td class="n ${c}"${lineAttr(r, 'old')}>${r.o ?? ''}</td><td class="n ${c}"${lineAttr(r, 'new')}>${r.n ?? ''}</td><td class="s ${c}">${SIGN[r.t]}</td><td class="c ${c}">${paint(r.s, file)}</td></tr>`);
+      out.push(notesAt(file, r, null, 4));
+    }
+  }
+  return `${out.join('')}</table>`;
+}
+function split(hunks, file) {
+  const out = ['<table class="diff split"><colgroup><col class="n"><col class="s"><col><col class="n"><col class="s"><col></colgroup>'];
+  const cell = (r, side) => {
+    const where = side === 'o' ? 'left' : 'right';
+    if (!r) return `<td class="n empty"></td><td class="s empty"></td><td class="c empty ${where}"></td>`;
+    const c = r.t === 'ctx' ? '' : r.t;
+    return `<td class="n ${c}"${lineAttr(r, side === 'o' ? 'old' : 'new')}>${side === 'o' ? r.o : r.n}</td><td class="s ${c}">${SIGN[r.t]}</td><td class="c ${c} ${where}">${paint(r.s, file)}</td>`;
+  };
+  for (const h of hunks) {
+    out.push(`<tr class="hunk"><td colspan="6">${esc(h.head)}</td></tr>`);
+    let dels = [], adds = [];
+    const flush = () => {
+      for (let i = 0; i < Math.max(dels.length, adds.length); i++) out.push(`<tr>${cell(dels[i], 'o')}${cell(adds[i], 'n')}</tr>`, notesAt(file, dels[i], adds[i], 6));
+      dels = []; adds = [];
+    };
+    for (const r of h.rows) {
+      if (r.t === 'del') dels.push(r);
+      else if (r.t === 'add') adds.push(r);
+      else {
+        flush();
+        out.push(r.t === 'note' ? `<tr class="hunk"><td colspan="6">${esc(r.s)}</td></tr>` : `<tr>${cell(r, 'o')}${cell(r, 'n')}</tr>${notesAt(file, r, r, 6)}`);
+      }
+    }
+    flush();
+  }
+  return `${out.join('')}</table>`;
+}
+function body(f, force) {
+  placed = new Set();
+  const diff = diffOf(f, force);
+  const rest = notesOf(f.file).filter((n) => !placed.has(n.id));
+  const top = rest.length ? `<div class="filenotes"><h4>Замечания к файлу${rest.some((n) => n.line != null) ? ' и к строкам вне текущего диффа' : ''}</h4>${rest.map(noteBox).join('')}</div>` : '';
+  return top + diff;
+}
+function diffOf(f, force) {
+  if (/^Binary files /m.test(f.patch)) return '<div class="note">Бинарный файл</div>';
+  const hunks = parse(f.patch);
+  if (!hunks.length) return `<div class="note">${f.status === 'R' ? 'Переименован без изменений' : 'Без изменений в тексте'}</div>`;
+  const rows = rowCount(f);
+  if (rows > 1500 && !force) return `<div class="note">Большой дифф: ${rows} строк. <a data-show="${esc(f.file)}">Показать</a></div>`;
+  // A new or deleted file has one side only: side by side it would be half empty.
+  return state.mode === 'split' && !['A', 'D'].includes(f.status) ? split(hunks, f.file) : unified(hunks, f.file);
+}
+// --- comments ----------------------------------------------------------------------------
+// Kept per branch in the browser; the panel turns them into one Markdown text for an agent.
+const NOTES = `comments:${D.current}`;
+let placed = new Set();
+const allNotes = () => store.get(NOTES, []);
+const notesOf = (file) => allNotes().filter((n) => n.file === file);
+function saveNotes(list) {
+  store.set(NOTES, list);
+  renderNotes();
+}
+// A line both versions have is commented in the new one: only a deleted line belongs to the old.
+const lineAttr = (r, side) => {
+  if (r.t === 'ctx') side = 'new';
+  const line = side === 'old' ? r.o : r.n;
+  return line == null ? '' : ` data-side="${side}" data-line="${line}" title="Оставить замечание к строке ${line}"`;
+};
+const sideName = (n) => (n.side === 'old' ? 'старая версия' : 'новая версия');
+function noteBox(n) {
+  const where = n.line == null ? 'весь файл' : `строка ${n.line}, ${sideName(n)}`;
+  return `<div class="cmt"><div class="cmt-text">${esc(n.text)}</div><div class="cmt-meta"><span>${where}</span><a data-edit="${n.id}">изменить</a><a data-del="${n.id}">удалить</a></div></div>`;
+}
+// Comments under a row: `left` is the old side of it, `right` the new one.
+function notesAt(file, left, right, cols) {
+  const hit = notesOf(file).filter((n) => n.line != null && ((n.side === 'old' && left && left.t !== 'add' && left.o === n.line) || (n.side === 'new' && (right || left) && (right || left).t !== 'del' && (right || left).n === n.line)));
+  for (const n of hit) placed.add(n.id);
+  return hit.map((n) => `<tr class="cm"><td colspan="${cols}">${noteBox(n)}</td></tr>`).join('');
+}
+function formHtml(text = '') {
+  return `<textarea placeholder="Замечание: что не так и что сделать">${esc(text)}</textarea><div class="acts"><button class="on" data-save>Сохранить</button><button data-cancel>Отмена</button><span>⌘/Ctrl + Enter — сохранить, Esc — отмена</span></div>`;
+}
+function openForm(f, num, note) {
+  const el = $(cardId(f));
+  el.querySelector('.cform')?.remove();
+  let form;
+  if (num) {
+    const tr = num.parentElement;
+    const split = tr.closest('table').classList.contains('split');
+    const code = split ? num.nextElementSibling.nextElementSibling : tr.lastElementChild;
+    form = document.createElement('tr');
+    form.className = 'cform';
+    form.innerHTML = `<td colspan="${tr.children.length}">${formHtml(note?.text)}</td>`;
+    Object.assign(form.dataset, { side: num.dataset.side, line: num.dataset.line, code: code.textContent });
+    tr.after(form);
+  } else {
+    form = document.createElement('div');
+    form.className = 'cform';
+    form.innerHTML = formHtml(note?.text);
+    let box = el.querySelector('.filenotes');
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'filenotes';
+      el.querySelector('.body').prepend(box);
+    }
+    box.append(form);
+  }
+  if (note) form.dataset.id = note.id;
+  setOpen(f, true);
+  form.querySelector('textarea').focus();
+}
+function openEdit(f, id) {
+  const note = allNotes().find((n) => n.id === id);
+  const num = note.line == null ? null : $(cardId(f)).querySelector(`td[data-side="${note.side}"][data-line="${note.line}"]`);
+  rerender(f);
+  openForm(f, num && $(cardId(f)).querySelector(`td[data-side="${note.side}"][data-line="${note.line}"]`), note);
+}
+function saveForm(f, form) {
+  const text = form.querySelector('textarea').value.trim();
+  const list = allNotes();
+  const old = list.find((n) => n.id === form.dataset.id);
+  if (old && !text) list.splice(list.indexOf(old), 1);
+  else if (old) old.text = text;
+  else if (text) {
+    const line = form.dataset.line ? Number(form.dataset.line) : null;
+    list.push({ id: Math.random().toString(36).slice(2, 10), file: f.file, side: form.dataset.side || 'new', line, code: form.dataset.code || '', text, at: Date.now() });
+  }
+  saveNotes(list);
+  rerender(f);
+}
+function removeNote(id) {
+  const list = allNotes();
+  const note = list.find((n) => n.id === id);
+  saveNotes(list.filter((n) => n.id !== id));
+  if (byFile.has(note.file)) rerender(byFile.get(note.file));
+}
+function rerender(f) {
+  const el = $(cardId(f));
+  if (!el) return;
+  const b = el.querySelector('.body');
+  b.innerHTML = body(f, b.querySelector('table.diff') !== null);
+}
+document.addEventListener('keydown', (e) => {
+  const form = e.target.closest?.('.cform');
+  if (!form) return;
+  const f = byFile.get(form.closest('.card').dataset.file);
+  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveForm(f, form); }
+  else if (e.key === 'Escape') rerender(f);
+});
+
+const fence = (file) => (file.split('.').pop() || '').replace(/^(m?js|cjs)$/, 'js').replace(/^(m?ts|cts)$/, 'ts');
+function sortedNotes() {
+  const order = new Map(D.files.map((f, i) => [f.file, i]));
+  return allNotes().sort((a, b) => (order.get(a.file) ?? 1e9) - (order.get(b.file) ?? 1e9) || (a.line ?? -1) - (b.line ?? -1));
+}
+function markdown() {
+  const list = sortedNotes();
+  const out = [`# Замечания ревью: ${D.current} → ${D.target}`, '', `Репозиторий \`${D.repo}\`, ветка \`${D.current}\`, цель \`${D.target}\`, база \`${D.base}\`. Замечаний: ${list.length}.`, ''];
+  list.forEach((n, i) => {
+    const where = n.line == null ? `\`${n.file}\` — весь файл` : `\`${n.file}:${n.line}\`${n.side === 'old' ? ' — старая версия, удалённая строка' : ''}`;
+    out.push(`## ${i + 1}. ${where}`, '');
+    if (n.line != null && n.code.trim()) out.push(`\`\`\`${fence(n.file)}`, n.code, '```', '');
+    out.push(n.text, '');
+  });
+  return out.join('\n');
+}
+function renderNotes() {
+  const list = sortedNotes();
+  $('notes-btn').innerHTML = `${ICON.note}Замечания ${list.length}`;
+  $('notes-btn').classList.toggle('on', list.length > 0);
+  $('notes-list').innerHTML = list.length ? list.map((n, i) => `<div class="item"><div class="where">${i + 1}. <a data-go="${esc(n.file)}">${esc(n.file)}</a>${n.line == null ? ' · весь файл' : `:${n.line} · ${sideName(n)}`}</div>` +
+    `${n.line != null && n.code.trim() ? `<pre>${esc(n.code)}</pre>` : ''}<div class="cmt"><div class="cmt-text">${esc(n.text)}</div><div class="cmt-meta"><a data-del="${n.id}">удалить</a></div></div></div>`).join('')
+    : '<div class="note">Замечаний пока нет. Клик по номеру строки в диффе — замечание к строке, кнопка «Замечание» у файла — ко всему файлу.</div>';
+}
+function toast(text) {
+  $('toast').textContent = text;
+  $('toast').classList.add('on');
+  setTimeout(() => $('toast').classList.remove('on'), 1600);
+}
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = Object.assign(document.createElement('textarea'), { value: text });
+    document.body.append(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
+  }
+  toast('Скопировано: вставь в промпт агенту');
+}
+$('notes-btn').onclick = () => document.body.classList.toggle('notes-open');
+$('close-notes').onclick = () => document.body.classList.remove('notes-open');
+$('copy-md').onclick = () => copy(markdown());
+$('save-md').onclick = () => {
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([markdown()], { type: 'text/markdown' })), download: `review-${D.current.replace(/[^\w.-]+/g, '_')}.md` });
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+$('clear-notes').onclick = () => {
+  if (!allNotes().length || !confirm('Удалить все замечания этой ветки? Вернуть их будет нельзя.')) return;
+  saveNotes([]);
+  refresh();
+};
+$('notes-list').addEventListener('click', (e) => {
+  const to = e.target.closest('[data-go]');
+  if (to) return go(to.dataset.go);
+  const del = e.target.closest('[data-del]');
+  if (del) removeNote(del.dataset.del);
+});
+
+const link = (file) => `<a data-go="${esc(file)}">${esc(file)}</a>`;
+function card(f) {
+  const open = state.open.has(f.file) ? state.open.get(f.file) : !viewed(f);
+  const rows = [];
+  if (f.uses.length) rows.push(['Импортирует', f.uses.map(link).join('')]);
+  if (usedBy.get(f.file).length) rows.push(['Используется в', usedBy.get(f.file).map(link).join('')]);
+  if (f.packages.length) rows.push(['Пакеты', f.packages.map((p) => `<code>${esc(p || '.')}</code>`).join('')]);
+  const count = f.uses.length + usedBy.get(f.file).length + f.packages.length;
+  return `<div class="card ${open ? '' : 'closed'}" id="${cardId(f)}" data-file="${esc(f.file)}">` +
+    `<div class="head"><span class="chev">${ICON.chev}</span><span class="st ${f.status}">${f.status}</span>` +
+    `<span class="path">${f.old ? `<span class="old">${esc(f.old)} → </span>` : ''}${esc(f.file)}</span>` +
+    `<span class="kind">${esc(kindName[f.kind])}</span><span class="num"><span class="plus">+${f.added}</span> <span class="minus">−${f.removed}</span></span>` +
+ `<span class="tools"><button data-fnote title="Замечание ко всему файлу">${ICON.note}Замечание</button>${count ? `<button data-rel title="Связи с другими файлами изменения">${ICON.link}Связи ${count}</button>` : ''}` +
+    `<label class="seen"><input type="checkbox" data-seen ${viewed(f) ? 'checked' : ''}> Просмотрено</label></span></div>` +
+    (rows.length ? `<div class="rel"><table>${rows.map(([name, list]) => `<tr><td>${name}</td><td>${list}</td></tr>`).join('')}</table></div>` : '') +
+    `<div class="body">${open ? body(f) : ''}</div></div>`;
+}
+function renderDiff(files) {
+  $('diff').innerHTML = files.length ? files.map(card).join('') : '<div class="empty-all">Под фильтром файлов нет</div>';
+}
+function setOpen(f, open) {
+  state.open.set(f.file, open);
+  const el = $(cardId(f));
+  if (!el) return;
+  el.classList.toggle('closed', !open);
+  const b = el.querySelector('.body');
+  if (open && !b.innerHTML) b.innerHTML = body(f);
+}
+function setViewed(f, value) {
+  store.set(`viewed:${f.id}`, value);
+  setOpen(f, !value);
+  const box = $(cardId(f))?.querySelector('[data-seen]');
+  if (box) box.checked = value;
+  progress();
+  renderTree(D.files.filter(visible));
+  if (value && state.hideViewed) refresh();
+}
+$('diff').addEventListener('click', (e) => {
+  const to = e.target.closest('[data-go]');
+  if (to) return go(to.dataset.go);
+  const show = e.target.closest('[data-show]');
+  if (show) { show.closest('.body').innerHTML = body(byFile.get(show.dataset.show), true); return; }
+  const el = e.target.closest('.card');
+  if (!el) return;
+  const f = byFile.get(el.dataset.file);
+  state.current = f.file;
+  if (e.target.matches('[data-seen]')) return setViewed(f, e.target.checked);
+  const num = e.target.closest('td[data-line]');
+  if (num) return openForm(f, num);
+  if (e.target.closest('[data-fnote]')) return openForm(f, null);
+  if (e.target.closest('[data-save]')) return saveForm(f, e.target.closest('.cform'));
+  if (e.target.closest('[data-cancel]')) return rerender(f);
+  const edit = e.target.closest('[data-edit]');
+  if (edit) return openEdit(f, edit.dataset.edit);
+  const del = e.target.closest('[data-del]');
+  if (del) return removeNote(del.dataset.del);
+  if (e.target.closest('[data-rel]')) return el.classList.toggle('rel-open');
+  if (e.target.closest('.chev, .path')) setOpen(f, el.classList.contains('closed'));
+});
+function go(file) {
+  const f = byFile.get(file);
+  if (!f) return;
+  if (!visible(f)) { state.kinds.add(f.kind); state.search = ''; $('search').value = ''; refresh(); }
+  if (muted(f)) { for (const dir of [...state.hiddenDirs]) if (f.file.startsWith(`${dir}/`)) state.hiddenDirs.delete(dir); store.set(`hidden:${D.current}`, [...state.hiddenDirs]); refresh(); }
+  showTab('diff');
+  setOpen(f, true);
+  state.current = file;
+  renderTree(D.files.filter(visible));
+  $(cardId(f)).scrollIntoView({ block: 'start' });
+  window.scrollBy(0, -56);
+}
+
+// --- schema -------------------------------------------------------------------------------
+function renderSchema(files) {
+  const mods = new Map();
+  const mod = (name, outer) => {
+    if (!mods.has(name)) mods.set(name, { name, outer, files: [], added: 0, removed: 0, to: new Map(), from: new Map() });
+    return mods.get(name);
+  };
+  for (const f of files) { const m = mod(f.module, false); m.files.push(f); m.added += f.added; m.removed += f.removed; }
+  const edge = (a, b, why) => {
+    if (a === b) return;
+    const to = mod(a, false).to; to.set(b, [...(to.get(b) || []), why]);
+    const from = mod(b, !mods.has(b)).from; from.set(a, [...(from.get(a) || []), why]);
+  };
+  for (const f of files) {
+    for (const u of f.uses) { const g = byFile.get(u); if (state.kinds.has(g.kind)) edge(f.module, g.module, `${f.file} → ${u}`); }
+    for (const p of f.packages) edge(f.module, p || '.', `${f.file} → пакет ${p || '.'}`);
+  }
+  if (!mods.size) { $('schema').innerHTML = '<div class="empty-all">Под фильтром файлов нет</div>'; return; }
+  // Columns: what nothing else in the change depends on stands left, its dependencies to the right.
+  const level = new Map();
+  const depth = (name, seen = new Set()) => {
+    if (level.has(name)) return level.get(name);
+    if (seen.has(name)) return 0;
+    seen.add(name);
+    const below = [...mods.get(name).to.keys()].map((t) => depth(t, seen));
+    const value = below.length ? Math.max(...below) + 1 : 0;
+    level.set(name, value);
+    return value;
+  };
+  for (const name of mods.keys()) depth(name);
+  const top = Math.max(...level.values());
+  const cols = [];
+  for (const [name, l] of level) (cols[top - l] ||= []).push(mods.get(name));
+  for (const col of cols) col.sort((a, b) => a.name.localeCompare(b.name));
+  const W = 320, H = 50, GX = 110, GY = 18, P = 24;
+  const pos = new Map();
+  cols.forEach((col, x) => col.forEach((m, y) => pos.set(m.name, { x: P + x * (W + GX), y: P + y * (H + GY) })));
+  const width = P * 2 + cols.length * W + (cols.length - 1) * GX;
+  const height = P * 2 + Math.max(...cols.map((c) => c.length)) * (H + GY) - GY;
+  const short = (text, max) => (text.length > max ? `…${text.slice(-(max - 1))}` : text);
+  const edges = [], nodes = [];
+  for (const m of mods.values()) {
+    for (const [t, why] of m.to) {
+      const a = pos.get(m.name), b = pos.get(t);
+      const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2;
+      const back = x2 <= x1;
+      const d = back ? `M${a.x + W / 2},${a.y + H} C${a.x + W / 2},${a.y + H + 40} ${b.x + W / 2},${b.y + H + 40} ${b.x + W / 2},${b.y + H}` : `M${x1},${y1} C${x1 + GX / 2},${y1} ${x2 - GX / 2},${y2} ${x2},${y2}`;
+      edges.push(`<path class="edge" data-a="${esc(m.name)}" data-b="${esc(t)}" d="${d}" marker-end="url(#arrow)"><title>${esc(why.join('\n'))}</title></path>`);
+    }
+    const p = pos.get(m.name);
+    const sub = m.outer ? 'пакет вне изменения' : `${m.files.length} файл. · +${m.added} −${m.removed}`;
+    nodes.push(`<g class="node ${m.outer ? 'outer' : ''}" data-mod="${esc(m.name)}" transform="translate(${p.x},${p.y})"><title>${esc(m.name)}</title>` +
+      `<rect width="${W}" height="${H}"></rect><text x="12" y="21">${esc(short(m.name, 40))}</text><text class="sub" x="12" y="39">${esc(sub)}</text></g>`);
+  }
+  const svg = `<svg width="${width}" height="${height + 50}" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor" style="color:var(--num)"></path></marker></defs>${edges.join('')}${nodes.join('')}</svg>`;
+  const rows = [...mods.values()].filter((m) => !m.outer).sort((a, b) => b.added + b.removed - (a.added + a.removed)).map((m) =>
+    `<tr><td class="m"><a data-mod="${esc(m.name)}">${esc(m.name)}</a></td><td>${m.files.length} · <span class="plus">+${m.added}</span> <span class="minus">−${m.removed}</span></td>` +
+    `<td>${[...m.to.keys()].map((t) => `<code>${esc(t)}</code>`).join('<br>') || '—'}</td><td>${[...m.from.keys()].map((t) => `<code>${esc(t)}</code>`).join('<br>') || '—'}</td></tr>`).join('');
+  $('schema').innerHTML =
+    `<h2>Модули изменения и связи между ними</h2><div class="legend">Модуль — пакет и две папки в нём. Стрелка — импорт между изменёнными файлами или в другой пакет репозитория; наведи на стрелку, чтобы увидеть файлы. Слева то, от чего в изменении никто не зависит, справа — основа. Клик по модулю — его файлы во вкладке «Дифф».</div>` +
+    `<div class="graph">${svg}</div>` +
+    `<table class="mods"><tr><th>Модуль</th><th>Файлы</th><th>Зависит от</th><th>Используется в</th></tr>${rows}</table>` +
+    (D.deps.length ? `<h2>Зависимости package.json</h2><ul class="deps">${D.deps.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>` : '');
+}
+$('schema').addEventListener('click', (e) => {
+  const m = e.target.closest('[data-mod]');
+  if (!m) return;
+  const name = m.dataset.mod;
+  if (!D.files.some((f) => f.module === name)) return;
+  state.search = name === '.' ? '' : `${name}/`.toLowerCase();
+  $('search').value = state.search;
+  showTab('diff');
+  refresh();
+  window.scrollTo(0, 0);
+});
+$('schema').addEventListener('mouseover', (e) => {
+  const m = e.target.closest('.node');
+  for (const p of document.querySelectorAll('path.edge')) p.classList.toggle('hot', !!m && (p.dataset.a === m.dataset.mod || p.dataset.b === m.dataset.mod));
+});
+
+// --- controls -----------------------------------------------------------------------------
+function showTab(tab) {
+  document.body.classList.toggle('schema', tab === 'schema');
+  $('tab-diff').classList.toggle('on', tab === 'diff');
+  $('tab-schema').classList.toggle('on', tab === 'schema');
+}
+function side(show) {
+  document.body.classList.toggle('noside', !show);
+  store.set('side', show);
+}
+$('side').onclick = () => side(document.body.classList.contains('noside'));
+$('tab-diff').onclick = () => showTab('diff');
+$('tab-schema').onclick = () => { renderSchema(D.files.filter(inDiff)); showTab('schema'); };
+function setMode(mode) {
+  state.mode = mode;
+  store.set('mode', mode);
+  $('mode-unified').classList.toggle('on', mode === 'unified');
+  $('mode-split').classList.toggle('on', mode === 'split');
+  for (const el of document.querySelectorAll('.card:not(.closed) .body')) el.innerHTML = body(byFile.get(el.parentElement.dataset.file));
+}
+$('mode-unified').onclick = () => setMode('unified');
+$('mode-split').onclick = () => setMode('split');
+$('expand').onclick = () => D.files.filter(inDiff).forEach((f) => setOpen(f, true));
+$('collapse').onclick = () => D.files.filter(inDiff).forEach((f) => setOpen(f, false));
+$('unhide').onclick = () => { state.hiddenDirs.clear(); store.set(`hidden:${D.current}`, []); refresh(); };
+
+// The file whose header is at the top of the window.
+function currentCard() {
+  const cards = [...document.querySelectorAll('.card')];
+  return cards.find((c) => c.getBoundingClientRect().bottom > 70) || cards[0];
+}
+document.addEventListener('keydown', (e) => {
+  if (e.target.matches('input, textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
+  const cards = [...document.querySelectorAll('.card')];
+  const now = currentCard();
+  if (!now) return;
+  const at = cards.indexOf(now);
+  if (e.key === 'j' && cards[at + 1]) go(cards[at + 1].dataset.file);
+  else if (e.key === 'k') go(cards[Math.max(0, now.getBoundingClientRect().top < 40 ? at : at - 1)].dataset.file);
+  else if (e.key === 'v') { const f = byFile.get(now.dataset.file); setViewed(f, !viewed(f)); }
+  else if (e.key === '[') side(document.body.classList.contains('noside'));
+  else if (e.key === 'x') { const f = byFile.get(now.dataset.file); setOpen(f, now.classList.contains('closed')); }
+});
+
+function refresh() {
+  const files = D.files.filter(visible);
+  renderKinds();
+  renderTree(files);
+  const shown = files.filter((f) => !muted(f));
+  renderDiff(shown);
+  if (document.body.classList.contains('schema')) renderSchema(shown);
+  $('hidden-note').classList.toggle('on', state.hiddenDirs.size > 0);
+  $('hidden-count').textContent = state.hiddenDirs.size;
+  progress();
+}
+// On a narrow screen the panel lies over the code: it starts closed there.
+side(store.get('side', true) && innerWidth > 1100);
+renderNotes();
+setMode(state.mode);
+refresh();
+</script>
+</body>
+</html>
