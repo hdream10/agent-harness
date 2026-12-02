@@ -12,7 +12,7 @@
   --st-a: #2a8a4a; --st-d: #c4323f; --st-m: #b26a00; --st-r: #2f6fd6;
   --k: #a626a4; --s: #2a7a3b; --c: #8c8c99; --n: #b25d00; --t: #2f6fd6; --f: #5b4ad1;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --side: 320px;
+  --side: 320px; --sel: rgba(47, 111, 214, .16);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -61,6 +61,7 @@ aside h3:first-child { margin-top: 0; }
 .kinds label:hover { background: var(--chip); }
 .kinds label .cnt { margin-left: auto; color: var(--muted); font-size: 12px; }
 .kinds label.off { color: var(--muted); }
+.kinds .sub { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 13px; }
 .presets { display: flex; gap: 6px; margin-top: 8px; }
 .presets button { font-size: 13px; padding: 3px 10px; }
 input[type=search] { width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; }
@@ -106,8 +107,8 @@ main { min-width: 0; padding: 16px 20px 60vh; }
 .card.closed .body, .card.closed .rel { display: none; }
 .body { overflow: hidden; border-radius: 0 0 10px 10px; }
 table.diff { width: 100%; border-collapse: collapse; table-layout: fixed; font: 13px/1.6 var(--mono); tab-size: 4; }
-table.diff col.n { width: 52px; }
-table.diff col.s { width: 22px; }
+table.diff col.n { width: 56px; }
+table.diff col.s { width: 28px; }
 table.diff td { padding: 0 6px; vertical-align: top; }
 table.diff td.c { white-space: pre-wrap; overflow-wrap: anywhere; padding-right: 12px; }
 table.diff td.n { text-align: right; color: var(--num); user-select: none; font-size: 12px; }
@@ -122,8 +123,17 @@ table.diff tr.hunk td { background: var(--hunk); color: var(--muted); padding: 4
 table.diff td.empty { background: var(--panel); }
 table.diff.split td.c.left { border-right: 1px solid var(--line); }
 .tk-k { color: var(--k); } .tk-s { color: var(--s); } .tk-c { color: var(--c); font-style: italic; } .tk-n { color: var(--n); } .tk-t { color: var(--t); } .tk-f { color: var(--f); }
-table.diff td.n[data-line] { cursor: pointer; }
-table.diff td.n[data-line]:hover { background: var(--accent); color: #fff; }
+/* The gutter takes comments: hover lights it up with a «+», a drag over it picks a range. */
+table.diff td[data-line] { cursor: pointer; position: relative; }
+table.diff:not(.split) tr:hover > td[data-line], table.diff.split td.n[data-line]:hover, table.diff.split td.n[data-line]:has(+ td.s:hover), table.diff.split td.s[data-line]:hover, table.diff.split td.n[data-line]:hover + td.s { box-shadow: inset 0 0 0 999px var(--sel); color: var(--accent); }
+table.diff:not(.split) tr:hover > td.s[data-line]::after, table.diff.split td.s[data-line]:hover::after, table.diff.split td.n[data-line]:hover + td.s::after { content: "+"; position: absolute; inset: 1px 3px; display: flex; align-items: center; justify-content: center; background: var(--accent); color: #fff; border-radius: 5px; font-weight: 700; }
+table.diff td.sel { box-shadow: inset 0 0 0 999px var(--sel); }
+table.diff td.fresh { box-shadow: inset 3px 0 var(--accent); }
+.card .changed { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--sel); color: var(--accent); }
+.tree .file .tick .dot { display: inline-block; width: 8px; height: 8px; margin: 0 4px; border-radius: 50%; background: var(--accent); }
+.watch { font-size: 12.5px; color: var(--done); display: none; }
+.watch.on { display: inline; }
+.watch.off { color: var(--muted); }
 tr.cm td, tr.cform td { padding: 8px 12px 8px 64px; background: var(--panel); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; white-space: normal; }
 .cmt { border-left: 3px solid var(--accent); padding: 6px 12px; background: var(--bg); border-radius: 0 6px 6px 0; font-size: 14px; }
 .cmt-text { white-space: pre-wrap; }
@@ -177,7 +187,9 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
   <span class="spacer"></span>
   <span class="seg"><button id="tab-diff" class="on">Дифф</button><button id="tab-schema">Схема</button></span>
   <span class="seg"><button id="mode-unified">Построчно</button><button id="mode-split">Рядом</button></span>
+  <button id="ws" title="Не показывать изменения только в пробелах и отступах">Без пробелов</button>
   <span class="seg"><button id="expand">Развернуть</button><button id="collapse">Свернуть</button></span>
+ <span class="watch" id="watch">● слежу за веткой</span>
   <button id="notes-btn" title="Все замечания: скопировать или скачать Markdown"></button>
   <span class="progress"><span class="bar"><i id="bar"></i></span><span id="progress"></span></span>
 </header>
@@ -189,6 +201,7 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
     <h3>Что показывать</h3>
     <div class="kinds" id="kinds"></div>
     <div class="presets"><button id="only-code">Только код</button><button id="all-kinds">Всё</button></div>
+    <label class="opt"><input type="checkbox" id="hide-format"> скрыть файлы, где менялись только пробелы <span id="format-count"></span></label>
     <h3>Файлы</h3>
     <input type="search" id="search" placeholder="Фильтр по пути">
     <label class="opt"><input type="checkbox" id="hide-viewed"> скрыть просмотренные</label>
@@ -231,13 +244,18 @@ const state = {
   mode: store.get('mode', 'unified'),
   search: '',
   hideViewed: false,
+  ws: store.get('ws', false),
+  hideFormat: store.get('hideFormat', true),
   closedDirs: new Set(),
   hiddenDirs: new Set(store.get(`hidden:${D.current}`, [])),
   open: new Map(),
   current: null,
 };
 const viewed = (f) => store.get(`viewed:${f.id}`, false);
-const visible = (f) => state.kinds.has(f.kind) && (!state.search || f.file.toLowerCase().includes(state.search) || (f.old || '').toLowerCase().includes(state.search)) && !(state.hideViewed && viewed(f));
+// A file whose diff without whitespace is empty changed its formatting only.
+const formatOnly = (f) => f.wpatch != null && !/^@@/m.test(f.wpatch);
+const patchOf = (f) => (state.ws && f.wpatch != null ? f.wpatch : f.patch);
+const visible = (f) => state.kinds.has(f.kind) && !(state.hideFormat && formatOnly(f)) && (!state.search || f.file.toLowerCase().includes(state.search) || (f.old || '').toLowerCase().includes(state.search)) && !(state.hideViewed && viewed(f));
 // A folder hidden from the diff: its files stay in the tree, dimmed, and leave the diff, the
 // schema and the count.
 const muted = (f) => [...state.hiddenDirs].some((dir) => f.file.startsWith(`${dir}/`));
@@ -250,6 +268,25 @@ function hideDir(dir, hide) {
 }
 const cardId = (f) => `f-${f.id}`;
 
+// What a file was when it was marked viewed: its changed lines, by a short hash. A file changed
+// since shows the lines that are new to the reviewer.
+const hash = (text) => { let h = 2166136261; for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619); return (h >>> 0).toString(36); };
+const rowKey = (r) => hash(`${r.t}\0${r.s}`);
+const seenKey = (f) => `seen:${D.current}:${f.file}`;
+function remember(f) {
+  const rows = parse(f.patch).flatMap((h) => h.rows).filter((r) => r.t === 'add' || r.t === 'del').map(rowKey);
+  store.set(seenKey(f), { id: f.id, rows });
+}
+const freshCache = new Map();
+// The rows seen before, when the file changed since it was viewed; null otherwise.
+function seenRows(f) {
+  const seen = store.get(seenKey(f), null);
+  if (!seen || seen.id === f.id) return null;
+  if (!freshCache.has(f.id)) freshCache.set(f.id, new Set(seen.rows));
+  return freshCache.get(f.id);
+}
+const isFresh = (set, r) => !!set && (r.t === 'add' || r.t === 'del') && !set.has(rowKey(r));
+
 // --- header -------------------------------------------------------------------------------
 document.title = `${D.current} → ${D.target}`;
 $('title').textContent = `${D.current} → ${D.target}`;
@@ -257,7 +294,7 @@ $('meta').textContent = `${D.repo} · база ${D.base} · коммитов ${D
 $('why').textContent = D.why || `Цель указана явно: ${D.target}`;
 
 function progress() {
-  const list = D.files.filter((f) => state.kinds.has(f.kind) && !muted(f));
+  const list = D.files.filter((f) => state.kinds.has(f.kind) && !muted(f) && !(state.hideFormat && formatOnly(f)));
   const done = list.filter(viewed).length;
   $('progress').textContent = `просмотрено ${done} из ${list.length}`;
   $('bar').style.width = `${list.length ? (100 * done) / list.length : 0}%`;
@@ -279,6 +316,9 @@ $('only-code').onclick = () => { state.kinds = new Set(['code']); refresh(); };
 $('all-kinds').onclick = () => { state.kinds = new Set(D.kinds.map(({ kind }) => kind)); refresh(); };
 $('search').addEventListener('input', (e) => { state.search = e.target.value.trim().toLowerCase(); refresh(); });
 $('hide-viewed').addEventListener('change', (e) => { state.hideViewed = e.target.checked; refresh(); });
+$('hide-format').checked = state.hideFormat;
+$('format-count').textContent = `(${D.files.filter(formatOnly).length})`;
+$('hide-format').addEventListener('change', (e) => { state.hideFormat = e.target.checked; store.set('hideFormat', state.hideFormat); refresh(); });
 
 // --- tree ---------------------------------------------------------------------------------
 function buildTree(files) {
@@ -309,7 +349,7 @@ function renderNode(node, prefix, depth, out) {
   for (const f of node.files.sort((a, b) => a.file.localeCompare(b.file))) {
     const name = f.file.split('/').pop();
     out.push(`<div class="file ${viewed(f) ? 'viewed' : ''} ${muted(f) ? 'muted' : ''} ${state.current === f.file ? 'current' : ''}" data-file="${esc(f.file)}" style="padding-left:${6 + depth * 14}px" title="${esc(f.file)}">` +
-      `<span class="tick">${viewed(f) ? ICON.check : ''}</span><span class="st ${f.status}">${f.status}</span><span class="name">${esc(name)}</span>` +
+      `<span class="tick" ${seenRows(f) ? 'title="Изменился после просмотра"' : ''}>${viewed(f) ? ICON.check : seenRows(f) ? '<i class="dot"></i>' : ''}</span><span class="st ${f.status}">${f.status}</span><span class="name">${esc(name)}</span>` +
       `<span class="num"><span class="plus">+${f.added}</span> <span class="minus">−${f.removed}</span></span></div>`);
   }
 }
@@ -346,7 +386,7 @@ function parse(patch) {
   }
   return hunks;
 }
-const rowCount = (f) => (f.patch.match(/\n[-+ ]/g) || []).length;
+const rowCount = (f) => (patchOf(f).match(/\n[-+ ]/g) || []).length;
 
 // A light highlighter for the languages of a front end: words, strings, comments, numbers, tags.
 const LANG = /\.(m?[jt]sx?|cjs|json|s?css|less|html|vue|svelte|go|py|kt|java|swift)$/;
@@ -371,26 +411,28 @@ function paint(text, file) {
   return out + esc(text.slice(at));
 }
 const SIGN = { add: '+', del: '−', ctx: '' };
-function unified(hunks, file) {
+function unified(hunks, file, seen) {
   const out = ['<table class="diff"><colgroup><col class="n"><col class="n"><col class="s"><col></colgroup>'];
   for (const h of hunks) {
     out.push(`<tr class="hunk"><td colspan="4">${esc(h.head)}</td></tr>`);
     for (const r of h.rows) {
       if (r.t === 'note') { out.push(`<tr class="hunk"><td colspan="4">${esc(r.s)}</td></tr>`); continue; }
       const c = r.t === 'ctx' ? '' : r.t;
-      out.push(`<tr><td class="n ${c}"${lineAttr(r, 'old')}>${r.o ?? ''}</td><td class="n ${c}"${lineAttr(r, 'new')}>${r.n ?? ''}</td><td class="s ${c}">${SIGN[r.t]}</td><td class="c ${c}">${paint(r.s, file)}</td></tr>`);
+      const a = lineAttr(r, r.t === 'del' ? 'old' : 'new');
+      out.push(`<tr><td class="n ${c} ${isFresh(seen, r) ? 'fresh' : ''}"${a}>${r.o ?? ''}</td><td class="n ${c}"${a}>${r.n ?? ''}</td><td class="s ${c}"${a}>${SIGN[r.t]}</td><td class="c ${c}">${paint(r.s, file)}</td></tr>`);
       out.push(notesAt(file, r, null, 4));
     }
   }
   return `${out.join('')}</table>`;
 }
-function split(hunks, file) {
+function split(hunks, file, seen) {
   const out = ['<table class="diff split"><colgroup><col class="n"><col class="s"><col><col class="n"><col class="s"><col></colgroup>'];
   const cell = (r, side) => {
     const where = side === 'o' ? 'left' : 'right';
     if (!r) return `<td class="n empty"></td><td class="s empty"></td><td class="c empty ${where}"></td>`;
     const c = r.t === 'ctx' ? '' : r.t;
-    return `<td class="n ${c}"${lineAttr(r, side === 'o' ? 'old' : 'new')}>${side === 'o' ? r.o : r.n}</td><td class="s ${c}">${SIGN[r.t]}</td><td class="c ${c} ${where}">${paint(r.s, file)}</td>`;
+    const a = lineAttr(r, side === 'o' ? 'old' : 'new');
+    return `<td class="n ${c} ${isFresh(seen, r) ? 'fresh' : ''}"${a}>${side === 'o' ? r.o : r.n}</td><td class="s ${c}"${a}>${SIGN[r.t]}</td><td class="c ${c} ${where}">${paint(r.s, file)}</td>`;
   };
   for (const h of hunks) {
     out.push(`<tr class="hunk"><td colspan="6">${esc(h.head)}</td></tr>`);
@@ -420,12 +462,14 @@ function body(f, force) {
 }
 function diffOf(f, force) {
   if (/^Binary files /m.test(f.patch)) return '<div class="note">Бинарный файл</div>';
-  const hunks = parse(f.patch);
+  const hunks = parse(patchOf(f));
+  if (!hunks.length && state.ws && formatOnly(f)) return '<div class="note">Изменились только пробелы и отступы</div>';
   if (!hunks.length) return `<div class="note">${f.status === 'R' ? 'Переименован без изменений' : 'Без изменений в тексте'}</div>`;
   const rows = rowCount(f);
   if (rows > 1500 && !force) return `<div class="note">Большой дифф: ${rows} строк. <a data-show="${esc(f.file)}">Показать</a></div>`;
   // A new or deleted file has one side only: side by side it would be half empty.
-  return state.mode === 'split' && !['A', 'D'].includes(f.status) ? split(hunks, f.file) : unified(hunks, f.file);
+  const seen = seenRows(f);
+  return state.mode === 'split' && !['A', 'D'].includes(f.status) ? split(hunks, f.file, seen) : unified(hunks, f.file, seen);
 }
 // --- comments ----------------------------------------------------------------------------
 // Kept per branch in the browser; the panel turns them into one Markdown text for an agent.
@@ -441,11 +485,11 @@ function saveNotes(list) {
 const lineAttr = (r, side) => {
   if (r.t === 'ctx') side = 'new';
   const line = side === 'old' ? r.o : r.n;
-  return line == null ? '' : ` data-side="${side}" data-line="${line}" title="Оставить замечание к строке ${line}"`;
+  return line == null ? '' : ` data-side="${side}" data-line="${line}" title="Замечание к строке ${line}; протяни или Shift+клик — к нескольким"`;
 };
 const sideName = (n) => (n.side === 'old' ? 'старая версия' : 'новая версия');
 function noteBox(n) {
-  const where = n.line == null ? 'весь файл' : `строка ${n.line}, ${sideName(n)}`;
+  const where = n.line == null ? 'весь файл' : `${n.start ? `строки ${n.start}–${n.line}` : `строка ${n.line}`}, ${sideName(n)}`;
   return `<div class="cmt"><div class="cmt-text">${esc(n.text)}</div><div class="cmt-meta"><span>${where}</span><a data-edit="${n.id}">изменить</a><a data-del="${n.id}">удалить</a></div></div>`;
 }
 // Comments under a row: `left` is the old side of it, `right` the new one.
@@ -457,18 +501,39 @@ function notesAt(file, left, right, cols) {
 function formHtml(text = '') {
   return `<textarea placeholder="Замечание: что не так и что сделать">${esc(text)}</textarea><div class="acts"><button class="on" data-save>Сохранить</button><button data-cancel>Отмена</button><span>⌘/Ctrl + Enter — сохранить, Esc — отмена</span></div>`;
 }
-function openForm(f, num, note) {
+// The code cell of a gutter cell: its row's last one, or side by side the one of its half.
+function codeOf(td) {
+  if (!td.closest('table').classList.contains('split')) return td.parentElement.lastElementChild;
+  return td.classList.contains('n') ? td.nextElementSibling.nextElementSibling : td.nextElementSibling;
+}
+const cellsOf = (table, side) => [...table.querySelectorAll(`td.n[data-side="${side}"]`)];
+// A place in the diff: one line, or lines `start`..`line` of one side; the form goes under the last.
+function placeOf(table, side, from, to) {
+  const lo = Math.min(from, to), hi = Math.max(from, to);
+  const cells = cellsOf(table, side).filter((td) => +td.dataset.line >= lo && +td.dataset.line <= hi);
+  const seen = new Set();
+  const code = cells.filter((td) => !seen.has(td.dataset.line) && seen.add(td.dataset.line)).map((td) => codeOf(td).textContent);
+  return { side, line: hi, start: lo < hi ? lo : null, td: cells[cells.length - 1], code: code.join('\n') };
+}
+function mark(table, side, from, to) {
+  for (const td of document.querySelectorAll('td.sel')) td.classList.remove('sel');
+  const lo = Math.min(from, to), hi = Math.max(from, to);
+  for (const td of table.querySelectorAll(`td[data-side="${side}"]`)) {
+    if (+td.dataset.line < lo || +td.dataset.line > hi) continue;
+    td.classList.add('sel');
+    codeOf(td).classList.add('sel');
+  }
+}
+function openForm(f, at, note) {
   const el = $(cardId(f));
   el.querySelector('.cform')?.remove();
   let form;
-  if (num) {
-    const tr = num.parentElement;
-    const split = tr.closest('table').classList.contains('split');
-    const code = split ? num.nextElementSibling.nextElementSibling : tr.lastElementChild;
+  if (at) {
+    const tr = at.td.parentElement;
     form = document.createElement('tr');
     form.className = 'cform';
     form.innerHTML = `<td colspan="${tr.children.length}">${formHtml(note?.text)}</td>`;
-    Object.assign(form.dataset, { side: num.dataset.side, line: num.dataset.line, code: code.textContent });
+    Object.assign(form.dataset, { side: at.side, line: at.line, start: at.start || '', code: at.code });
     tr.after(form);
   } else {
     form = document.createElement('div');
@@ -488,9 +553,9 @@ function openForm(f, num, note) {
 }
 function openEdit(f, id) {
   const note = allNotes().find((n) => n.id === id);
-  const num = note.line == null ? null : $(cardId(f)).querySelector(`td[data-side="${note.side}"][data-line="${note.line}"]`);
   rerender(f);
-  openForm(f, num && $(cardId(f)).querySelector(`td[data-side="${note.side}"][data-line="${note.line}"]`), note);
+  const td = note.line == null ? null : $(cardId(f)).querySelector(`td.n[data-side="${note.side}"][data-line="${note.line}"]`);
+  openForm(f, td && { side: note.side, line: note.line, start: note.start, td, code: note.code }, note);
 }
 function saveForm(f, form) {
   const text = form.querySelector('textarea').value.trim();
@@ -500,7 +565,8 @@ function saveForm(f, form) {
   else if (old) old.text = text;
   else if (text) {
     const line = form.dataset.line ? Number(form.dataset.line) : null;
-    list.push({ id: Math.random().toString(36).slice(2, 10), file: f.file, side: form.dataset.side || 'new', line, code: form.dataset.code || '', text, at: Date.now() });
+    const start = form.dataset.start ? Number(form.dataset.start) : null;
+    list.push({ id: Math.random().toString(36).slice(2, 10), file: f.file, side: form.dataset.side || 'new', line, start, code: form.dataset.code || '', text, at: Date.now() });
   }
   saveNotes(list);
   rerender(f);
@@ -525,6 +591,7 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') rerender(f);
 });
 
+const lines = (n) => (n.start ? `${n.start}-${n.line}` : n.line);
 const fence = (file) => (file.split('.').pop() || '').replace(/^(m?js|cjs)$/, 'js').replace(/^(m?ts|cts)$/, 'ts');
 function sortedNotes() {
   const order = new Map(D.files.map((f, i) => [f.file, i]));
@@ -534,7 +601,7 @@ function markdown() {
   const list = sortedNotes();
   const out = [`# Замечания ревью: ${D.current} → ${D.target}`, '', `Репозиторий \`${D.repo}\`, ветка \`${D.current}\`, цель \`${D.target}\`, база \`${D.base}\`. Замечаний: ${list.length}.`, ''];
   list.forEach((n, i) => {
-    const where = n.line == null ? `\`${n.file}\` — весь файл` : `\`${n.file}:${n.line}\`${n.side === 'old' ? ' — старая версия, удалённая строка' : ''}`;
+    const where = n.line == null ? `\`${n.file}\` — весь файл` : `\`${n.file}:${lines(n)}\`${n.side === 'old' ? ` — старая версия, ${n.start ? 'удалённые строки' : 'удалённая строка'}` : ''}`;
     out.push(`## ${i + 1}. ${where}`, '');
     if (n.line != null && n.code.trim()) out.push(`\`\`\`${fence(n.file)}`, n.code, '```', '');
     out.push(n.text, '');
@@ -545,7 +612,7 @@ function renderNotes() {
   const list = sortedNotes();
   $('notes-btn').innerHTML = `${ICON.note}Замечания ${list.length}`;
   $('notes-btn').classList.toggle('on', list.length > 0);
-  $('notes-list').innerHTML = list.length ? list.map((n, i) => `<div class="item"><div class="where">${i + 1}. <a data-go="${esc(n.file)}">${esc(n.file)}</a>${n.line == null ? ' · весь файл' : `:${n.line} · ${sideName(n)}`}</div>` +
+  $('notes-list').innerHTML = list.length ? list.map((n, i) => `<div class="item"><div class="where">${i + 1}. <a data-go="${esc(n.file)}">${esc(n.file)}</a>${n.line == null ? ' · весь файл' : `:${lines(n)} · ${sideName(n)}`}</div>` +
     `${n.line != null && n.code.trim() ? `<pre>${esc(n.code)}</pre>` : ''}<div class="cmt"><div class="cmt-text">${esc(n.text)}</div><div class="cmt-meta"><a data-del="${n.id}">удалить</a></div></div></div>`).join('')
     : '<div class="note">Замечаний пока нет. Клик по номеру строки в диффе — замечание к строке, кнопка «Замечание» у файла — ко всему файлу.</div>';
 }
@@ -586,6 +653,12 @@ $('notes-list').addEventListener('click', (e) => {
   if (del) removeNote(del.dataset.del);
 });
 
+function changedBadge(f) {
+  const seen = seenRows(f);
+  if (!seen) return '';
+  const fresh = parse(f.patch).flatMap((h) => h.rows).filter((r) => isFresh(seen, r)).length;
+  return `<span class="changed" title="Новые строки отмечены полосой слева">изменён после просмотра · новых строк ${fresh}</span>`;
+}
 const link = (file) => `<a data-go="${esc(file)}">${esc(file)}</a>`;
 function card(f) {
   const open = state.open.has(f.file) ? state.open.get(f.file) : !viewed(f);
@@ -597,7 +670,7 @@ function card(f) {
   return `<div class="card ${open ? '' : 'closed'}" id="${cardId(f)}" data-file="${esc(f.file)}">` +
     `<div class="head"><span class="chev">${ICON.chev}</span><span class="st ${f.status}">${f.status}</span>` +
     `<span class="path">${f.old ? `<span class="old">${esc(f.old)} → </span>` : ''}${esc(f.file)}</span>` +
-    `<span class="kind">${esc(kindName[f.kind])}</span><span class="num"><span class="plus">+${f.added}</span> <span class="minus">−${f.removed}</span></span>` +
+    `<span class="kind">${esc(kindName[f.kind])}</span>${formatOnly(f) ? '<span class="kind">только пробелы</span>' : ''}${changedBadge(f)}<span class="num"><span class="plus">+${f.added}</span> <span class="minus">−${f.removed}</span></span>` +
  `<span class="tools"><button data-fnote title="Замечание ко всему файлу">${ICON.note}Замечание</button>${count ? `<button data-rel title="Связи с другими файлами изменения">${ICON.link}Связи ${count}</button>` : ''}` +
     `<label class="seen"><input type="checkbox" data-seen ${viewed(f) ? 'checked' : ''}> Просмотрено</label></span></div>` +
     (rows.length ? `<div class="rel"><table>${rows.map(([name, list]) => `<tr><td>${name}</td><td>${list}</td></tr>`).join('')}</table></div>` : '') +
@@ -616,6 +689,7 @@ function setOpen(f, open) {
 }
 function setViewed(f, value) {
   store.set(`viewed:${f.id}`, value);
+  if (value) remember(f);
   setOpen(f, !value);
   const box = $(cardId(f))?.querySelector('[data-seen]');
   if (box) box.checked = value;
@@ -633,8 +707,7 @@ $('diff').addEventListener('click', (e) => {
   const f = byFile.get(el.dataset.file);
   state.current = f.file;
   if (e.target.matches('[data-seen]')) return setViewed(f, e.target.checked);
-  const num = e.target.closest('td[data-line]');
-  if (num) return openForm(f, num);
+  if (e.target.closest('td[data-line]')) return; // the mouse handlers below
   if (e.target.closest('[data-fnote]')) return openForm(f, null);
   if (e.target.closest('[data-save]')) return saveForm(f, e.target.closest('.cform'));
   if (e.target.closest('[data-cancel]')) return rerender(f);
@@ -644,6 +717,31 @@ $('diff').addEventListener('click', (e) => {
   if (del) return removeNote(del.dataset.del);
   if (e.target.closest('[data-rel]')) return el.classList.toggle('rel-open');
   if (e.target.closest('.chev, .path')) setOpen(f, el.classList.contains('closed'));
+});
+// A press on the gutter starts a range, a drag stretches it over one side, the release opens the
+// form; Shift+click stretches it from the line clicked before.
+let drag = null, anchor = null;
+$('diff').addEventListener('mousedown', (e) => {
+  const td = e.target.closest('td[data-line]');
+  if (!td || e.button) return;
+  e.preventDefault();
+  const table = td.closest('table'), side = td.dataset.side, line = +td.dataset.line;
+  const from = e.shiftKey && anchor?.table === table && anchor.side === side ? anchor.line : line;
+  if (!e.shiftKey) anchor = { table, side, line };
+  drag = { f: byFile.get(td.closest('.card').dataset.file), table, side, from, to: line };
+  mark(table, side, from, line);
+});
+$('diff').addEventListener('mouseover', (e) => {
+  const td = drag && e.target.closest('td[data-line]');
+  if (!td || td.closest('table') !== drag.table || td.dataset.side !== drag.side) return;
+  drag.to = +td.dataset.line;
+  mark(drag.table, drag.side, drag.from, drag.to);
+});
+document.addEventListener('mouseup', () => {
+  if (!drag) return;
+  const { f, table, side, from, to } = drag;
+  drag = null;
+  openForm(f, placeOf(table, side, from, to));
 });
 function go(file) {
   const f = byFile.get(file);
@@ -758,6 +856,13 @@ function setMode(mode) {
   $('mode-split').classList.toggle('on', mode === 'split');
   for (const el of document.querySelectorAll('.card:not(.closed) .body')) el.innerHTML = body(byFile.get(el.parentElement.dataset.file));
 }
+function setWs(on) {
+  state.ws = on;
+  store.set('ws', on);
+  $('ws').classList.toggle('on', on);
+  for (const el of document.querySelectorAll('.card:not(.closed) .body')) el.innerHTML = body(byFile.get(el.parentElement.dataset.file));
+}
+$('ws').onclick = () => setWs(!state.ws);
 $('mode-unified').onclick = () => setMode('unified');
 $('mode-split').onclick = () => setMode('split');
 $('expand').onclick = () => D.files.filter(inDiff).forEach((f) => setOpen(f, true));
@@ -793,11 +898,50 @@ function refresh() {
   $('hidden-count').textContent = state.hiddenDirs.size;
   progress();
 }
+// --- watch --------------------------------------------------------------------------------
+// Under --watch the script answers with the version of the page; a newer one reloads it, and what
+// the reviewer set here survives the reload.
+const KEEP = 'harness-diff:reload';
+function keep() {
+  sessionStorage.setItem(KEEP, JSON.stringify({ y: scrollY, kinds: [...state.kinds], search: state.search, hideViewed: state.hideViewed, closedDirs: [...state.closedDirs], open: [...state.open], schema: document.body.classList.contains('schema') }));
+}
+function restore() {
+  const kept = JSON.parse(sessionStorage.getItem(KEEP) || 'null');
+  sessionStorage.removeItem(KEEP);
+  if (!kept) return null;
+  Object.assign(state, { kinds: new Set(kept.kinds), search: kept.search, hideViewed: kept.hideViewed, closedDirs: new Set(kept.closedDirs), open: new Map(kept.open) });
+  $('search').value = kept.search;
+  $('hide-viewed').checked = kept.hideViewed;
+  return kept;
+}
+function watch() {
+  if (!D.watch) return;
+  $('watch').classList.add('on');
+  const ask = async () => {
+    try {
+      const version = Number(await (await fetch(`http://127.0.0.1:${D.watch}/`, { cache: 'no-store' })).text());
+      $('watch').classList.remove('off');
+      $('watch').textContent = '● слежу за веткой';
+      if (version > D.version) { keep(); location.reload(); return; }
+    } catch {
+      $('watch').classList.add('off');
+      $('watch').textContent = '○ слежка остановлена';
+    }
+    setTimeout(ask, 1000);
+  };
+  setTimeout(ask, 1000);
+}
+
 // On a narrow screen the panel lies over the code: it starts closed there.
 side(store.get('side', true) && innerWidth > 1100);
+const kept = restore();
 renderNotes();
 setMode(state.mode);
+$('ws').classList.toggle('on', state.ws);
 refresh();
+if (kept?.schema) $('tab-schema').click();
+if (kept) scrollTo(0, kept.y);
+watch();
 </script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 // diff.mjs: the diff of a merge request seen locally, with tests, e2e, fixtures and docs apart.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -96,6 +96,13 @@ describe('diff', () => {
       'yarn.lock': 'generated',
       'dist/index.js': 'generated',
       'src/api.generated.ts': 'generated',
+      'src/Button.module.scss': 'styles',
+      'src/Button.styles.ts': 'styles',
+      'src/ui/styles.ts': 'styles',
+      'src/Box.styled.tsx': 'styles',
+      'src/theme/styles/colors.ts': 'styles',
+      'dist/app.min.css': 'generated',
+      'src/stylesheet.ts': 'code',
       'src/testing.ts': 'code',
       'src/contest/a.ts': 'code',
     };
@@ -158,6 +165,7 @@ describe('diff', () => {
       [['--exclude'], /нужно выражение/],
       [['--exclude', '('], /--exclude: /],
       [['--stat'], /непонятный аргумент: --stat/],
+      [['--watch'], /--watch собирает страницу, с --text он не работает/],
       [['main', 'parent'], /непонятный аргумент: parent/],
       [['nope'], /нет такой ветки или коммита: nope/],
       [['other'], /у other и текущей ветки нет общей истории/],
@@ -256,6 +264,8 @@ describe('diff: the page', () => {
     write(repo, 'packages/app/package.json', json({ name: '@acme/app', dependencies: { left: '1' } }));
     write(repo, 'packages/bare/package.json', json({ private: true }));
     write(repo, 'packages/app/src/gone.ts', 'export {};\n');
+    write(repo, 'packages/app/src/fmt.ts', 'export const a = 1;\n');
+    write(repo, 'packages/app/src/mixed.ts', 'a();\nb();\n');
     commitOk(repo, 'chore: packages');
     git(repo, ['checkout', '-q', '-b', 'feat/page']);
     const files = {
@@ -279,6 +289,8 @@ describe('diff: the page', () => {
       'packages/app/src/index.ts': "export * from './view/View';\n",
       'packages/app/package.json': json({ name: '@acme/app', dependencies: { added: '2' } }),
       'packages/app/data.json': json({ big: 'x'.repeat(500000) }),
+      'packages/app/src/fmt.ts': 'export  const a =  1;\n',
+      'packages/app/src/mixed.ts': '  a();\nc();\n',
       'README.md': '# changed\n',
     };
     for (const [file, text] of Object.entries(files)) write(repo, file, text);
@@ -311,6 +323,11 @@ describe('diff: the page', () => {
     assert.match(by['packages/app/data.json'].patch, /дифф обрезан: файл слишком большой\n$/);
     assert.ok(by['packages/app/data.json'].patch.length < 410000);
     assert.match(view.id, /^[0-9a-f]{16}$/);
+    // Without whitespace: kept where it differs, with no hunk where only the spaces moved.
+    assert.equal(view.wpatch, undefined);
+    assert.doesNotMatch(by['packages/app/src/fmt.ts'].wpatch, /^@@/m);
+    assert.match(by['packages/app/src/mixed.ts'].wpatch, /^-b\(\);\n\+c\(\);$/m);
+    assert.doesNotMatch(by['packages/app/src/mixed.ts'].wpatch, /^[-+]\s*a\(\)/m);
   });
 
   test('uncommitted files are read from the disk, and the page says how the target was chosen', () => {
@@ -320,7 +337,70 @@ describe('diff: the page', () => {
     const { data } = page(repo, '--worktree');
     assert.match(data.why, /^Цель выбрана сама, ближайшая ветка/);
     assert.equal(data.worktree, true);
-    assert.equal(data.shownKinds.length, 8);
+    assert.equal(data.shownKinds.length, 9);
     assert.deepEqual(data.files.find((f) => f.file === 'packages/app/src/index.ts').uses, ['packages/app/src/store/model.ts']);
+  });
+});
+
+describe('diff: --watch', () => {
+  const bin = newDir('watch-bin');
+  fs.writeFileSync(path.join(bin, 'open'), '#!/bin/sh\n', { mode: 0o755 });
+  const env = { ...baseEnv, PATH: `${bin}:${baseEnv.PATH}`, TMPDIR: newDir('watch-tmp') };
+
+  // Waits until the output of the child says what is expected, for up to 20 seconds.
+  function watching(cwd, ...args) {
+    const child = spawn(process.execPath, [SCRIPT, '--watch', ...args], { cwd, env });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    child.stderr.on('data', (chunk) => (err += chunk));
+    const until = async (check) => {
+      for (let at = 0; at < 200 && !check(out, err); at += 1) await new Promise((done) => setTimeout(done, 100));
+      assert.ok(check(out, err), `${out}\n${err}`);
+    };
+    const exit = new Promise((done) => child.on('exit', (code) => done(code)));
+    return { child, until, exit, out: () => out };
+  }
+
+  test('the page rebuilds after a commit and tells its version; a refusal on the way keeps it running', async () => {
+    const repo = newRepo({ hooks: false });
+    git(repo, ['checkout', '-q', '-b', 'feat/watch']);
+    write(repo, 'src/a.js', 'a\n');
+    commitOk(repo, 'feat: a');
+    const run = watching(repo, 'main');
+    await run.until((out) => /Слежу за веткой: страница обновится сама после коммита\. Ctrl\+C/.test(out));
+    const file = /Страница: (.+)\n/.exec(run.out())[1];
+    const data = () => JSON.parse(/<script id="data" type="application\/json">(.*)<\/script>/.exec(fs.readFileSync(file, 'utf8'))[1]);
+    assert.equal(data().version, 1);
+    const version = async () => (await fetch(`http://127.0.0.1:${data().watch}/`)).text();
+    assert.equal(await version(), '1');
+    write(repo, 'src/b.js', 'b\n');
+    commitOk(repo, 'feat: b');
+    await run.until((out) => /страница обновлена/.test(out));
+    assert.equal(await version(), '2');
+    assert.ok(data().files.some((f) => f.file === 'src/b.js'));
+    git(repo, ['branch', '-D', 'main']);
+    await run.until((out, err) => /diff: нет такой ветки или коммита: main/.test(err));
+    // A quiet second: nothing changed, nothing is rebuilt.
+    await new Promise((done) => setTimeout(done, 1500));
+    assert.equal((run.out().match(/страница обновлена/g) || []).length, 1);
+    run.child.kill('SIGTERM');
+    assert.equal(await run.exit, 0);
+  });
+
+  test('with --worktree an edit counts; a refusal at the start ends it', async () => {
+    const repo = newRepo({ hooks: false });
+    git(repo, ['checkout', '-q', '-b', 'feat/edit']);
+    write(repo, 'src/a.js', 'a\n');
+    commitOk(repo, 'feat: a');
+    const run = watching(repo, 'main', '--worktree');
+    await run.until((out) => /после коммита или правки/.test(out));
+    write(repo, 'src/a.js', 'a\nedit\n');
+    await run.until((out) => /страница обновлена/.test(out));
+    run.child.kill('SIGINT');
+    assert.equal(await run.exit, 0);
+    const wrong = watching(repo, 'nope');
+    assert.equal(await wrong.exit, 1);
+    await wrong.until((out, err) => /нет такой ветки или коммита: nope/.test(err));
   });
 });

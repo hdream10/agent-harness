@@ -7,16 +7,19 @@
 //                                      the diff of every file, a tree, «viewed» marks, a module map
 //   target           a branch or ref; without it, in a worktree of an epic node the base of the node
 //                    by the plan, elsewhere the nearest branch the current one grew from
-//   --arch           code only: hides tests, e2e, fixtures, stories, docs, translations, generated files
+//   --arch           code only: hides styles, tests, e2e, fixtures, stories, docs, translations, generated files
 //   --hide a,b       hide these kinds        --only a,b   show only these kinds
 //   --exclude <re>   hide paths that match a regular expression; may repeat
 //   --worktree       uncommitted changes of tracked files count too
+//   --watch          keeps running: the page rebuilds and reloads itself after a commit
+//                    (with --worktree, after an edit too); Ctrl+C stops it
 //   --text           a summary in the terminal instead of the page
 //   --patch          with --text: after the summary, the diff itself of what is shown
 
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -32,9 +35,10 @@ const KINDS = [
   ['docs', 'документация', /(^|\/)docs?\/|\.(md|mdx|rst|adoc|txt)$/i],
   ['i18n', 'переводы', /(^|\/)(locales?|i18n|translations?)\//i],
   ['generated', 'сгенерированное', /(^|\/)(dist|build|generated|__generated__)\/|(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock)$|\.min\.(js|css)$|\.map$|\.generated\./i],
+  ['styles', 'стили', /\.(s?css|sass|less|styl|pcss)$|(^|\/)styles?\/|(^|[./])(styles?|styled)\.[cm]?[jt]sx?$/i],
   ['code', 'код', /(?:)/],
 ];
-const ORDER = ['code', 'tests', 'e2e', 'fixtures', 'stories', 'docs', 'i18n', 'generated'];
+const ORDER = ['code', 'styles', 'tests', 'e2e', 'fixtures', 'stories', 'docs', 'i18n', 'generated'];
 const NAMES = Object.fromEntries(KINDS.map(([kind, name]) => [kind, name]));
 export const kindOf = (file) => KINDS.find(([, , pattern]) => pattern.test(file))[0];
 
@@ -59,7 +63,7 @@ function git(cwd, args) {
 }
 
 export function parseArgs(argv) {
-  const options = { hide: new Set(), only: null, exclude: [], worktree: false, patch: false, text: false, target: null };
+  const options = { hide: new Set(), only: null, exclude: [], worktree: false, patch: false, text: false, watch: false, target: null };
   const kinds = (value) => {
     const list = String(value || '').split(',').filter(Boolean);
     const wrong = list.filter((kind) => !NAMES[kind]);
@@ -82,6 +86,7 @@ export function parseArgs(argv) {
     } else if (arg === '--worktree') options.worktree = true;
     else if (arg === '--patch') options.patch = true;
     else if (arg === '--text') options.text = true;
+    else if (arg === '--watch') options.watch = true;
     else if (arg.startsWith('-') || options.target) refuse(`непонятный аргумент: ${arg}`);
     else options.target = arg;
   }
@@ -239,13 +244,16 @@ function page(cwd, top, range, worktree, all, meta) {
     if (name) names.set(name, path.posix.dirname(file).replace(/^\.$/, ''));
   }
   const changed = new Set(all.map((entry) => entry.file));
+  const cut = (patch) => (patch.length > LIMIT ? `${patch.slice(0, LIMIT)}\n\\ дифф обрезан: файл слишком большой\n` : patch);
   const files = all.map((entry) => {
     const paths = [entry.old, entry.file].filter(Boolean).map((one) => `:(literal)${one}`);
-    const patch = git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '-M', ...range, '--', ...paths]).raw;
-    const cut = patch.length > LIMIT ? `${patch.slice(0, LIMIT)}\n\\ дифф обрезан: файл слишком большой\n` : patch;
+    const patchOf = (...flags) => git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '-M', ...flags, ...range, '--', ...paths]).raw;
+    const patch = patchOf();
+    // Without whitespace, for the switch on the page; kept only where it differs.
+    const spaced = patchOf('-w');
     const text = entry.status === 'D' || !SOURCE.test(entry.file) ? '' : worktree ? readIf(path.join(top, entry.file)) : git(cwd, ['show', `HEAD:${entry.file}`]).raw;
     const id = crypto.createHash('sha1').update(`${entry.file}\0${patch}`).digest('hex').slice(0, 16);
-    return { ...entry, id, patch: cut, ...links(entry, text, changed, names) };
+    return { ...entry, id, patch: cut(patch), ...(spaced !== patch && { wpatch: cut(spaced) }), ...links(entry, text, changed, names) };
   });
   const data = { ...meta, kinds: ORDER.map((kind) => ({ kind, name: NAMES[kind] })), files };
   const json = JSON.stringify(data).replace(/</g, '\\u003c');
@@ -255,8 +263,15 @@ function page(cwd, top, range, worktree, all, meta) {
   return file;
 }
 
-export function main(argv, cwd = process.cwd()) {
-  const options = parseArgs(argv);
+// The browser of the system.
+function open(file) {
+  /* node:coverage ignore next */ // other platforms
+  const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+  spawnSync(opener, [file], { stdio: 'ignore' });
+}
+
+// The page, or with --text the summary printed: what the run shows, built anew on every change under --watch.
+function build(options, cwd, watch) {
   const top = git(cwd, ['rev-parse', '--show-toplevel']);
   if (!top.ok) refuse('здесь нет git-репозитория');
   const head = git(cwd, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']).out || refuse('в репозитории ещё нет коммитов');
@@ -279,17 +294,13 @@ export function main(argv, cwd = process.cwd()) {
   if (!options.text) {
     const deps = dependencies(cwd, top.out, base, options.worktree, all).map((line) => line.trim());
     // The page holds every kind: the ones hidden here start switched off there.
-    const file = page(cwd, top.out, range, options.worktree, kept, { current, target, base: base.slice(0, 7), commits, worktree: options.worktree, why, deps, shownKinds: ORDER.filter(visible), repo: path.basename(path.dirname(path.resolve(top.out, git(cwd, ['rev-parse', '--git-common-dir']).out))) });
-    // Where the page opens: the browser of the system.
-    /* node:coverage ignore next */ // other platforms
-    const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
-    spawnSync(opener, [file], { stdio: 'ignore' });
-    console.log(`${out.join('\n')}\nСтраница: ${file}`);
-    return 0;
+    const repo = path.basename(path.dirname(path.resolve(top.out, git(cwd, ['rev-parse', '--git-common-dir']).out)));
+    const file = page(cwd, top.out, range, options.worktree, kept, { current, target, base: base.slice(0, 7), commits, worktree: options.worktree, why, deps, shownKinds: ORDER.filter(visible), repo, ...watch });
+    return { file, out: `${out.join('\n')}\nСтраница: ${file}` };
   }
   if (!all.length) {
     console.log([...out, 'Изменений нет.'].join('\n'));
-    return 0;
+    return null;
   }
   out.push(`Показано: ${counted(shown) || 'ничего'}${hidden.length ? ` · скрыто: ${counted(hidden)}` : ''}`);
 
@@ -312,6 +323,60 @@ export function main(argv, cwd = process.cwd()) {
     const paths = shown.flatMap(({ file, old }) => [old, file].filter(Boolean).map((one) => `:(literal)${one}`));
     console.log('');
     spawnSync('git', ['diff', '-M', ...range, '--', ...paths], { cwd, stdio: 'inherit' });
+  }
+  return null;
+}
+
+// What a rebuild waits for: a commit, a moved branch, and with --worktree an edit of a tracked file.
+function snapshot(cwd, options) {
+  const said = [git(cwd, ['rev-parse', 'HEAD']).out, git(cwd, ['for-each-ref', '--format=%(objectname) %(refname)']).out];
+  if (options.worktree) said.push(git(cwd, ['diff', '--no-ext-diff', 'HEAD']).raw);
+  return crypto.createHash('sha1').update(said.join('\0')).digest('hex');
+}
+
+// A small server tells the page its version: the page asks it every second and reloads when it grows.
+function watch(options, cwd) {
+  if (options.text) refuse('--watch собирает страницу, с --text он не работает');
+  let version = 0;
+  let last = null;
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store', 'Content-Type': 'text/plain' });
+    res.end(String(version));
+  });
+  server.listen(0, '127.0.0.1', () => {
+    const port = server.address().port;
+    const tick = () => {
+      const now = snapshot(cwd, options);
+      if (now === last) return;
+      last = now;
+      try {
+        const built = build(options, cwd, { watch: port, version: version + 1 });
+        version += 1;
+        if (version > 1) return console.log(`${new Date().toLocaleTimeString('ru-RU')} страница обновлена`);
+        open(built.file);
+        console.log(`${built.out}\nСлежу за веткой: страница обновится сама после коммита${options.worktree ? ' или правки' : ''}. Ctrl+C — остановить.`);
+      } catch (error) {
+        // Any failure of a rebuild is said and waited out: the next change may fix it.
+        console.error(`diff: ${error.message}`);
+        if (!version) process.exit(1);
+      }
+    };
+    tick();
+    setInterval(tick, 1000);
+  });
+  const stop = () => process.exit(0);
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  return 0;
+}
+
+export function main(argv, cwd = process.cwd()) {
+  const options = parseArgs(argv);
+  if (options.watch) return watch(options, cwd);
+  const built = build(options, cwd);
+  if (built) {
+    open(built.file);
+    console.log(built.out);
   }
   return 0;
 }
