@@ -283,6 +283,59 @@ describe('verify edge cases', () => {
     }
   });
 
+  test('jest and vitest get half of the cores, unless the command sets that itself', () => {
+    const repo = newRepo();
+    pkg(repo, { lint: 'eslint .', typecheck: 'vitest typecheck --maxWorkers=2', test: 'cross-env CI=1 jest --ci' });
+    const listed = () => verify(repo, ['--list']).stdout;
+    assert.match(listed(), /lint: npm run lint\n/);
+    assert.match(listed(), /types: npm run typecheck\n/);
+    assert.match(listed(), /test: npm run test -- --maxWorkers=50%\n/);
+    write(repo, 'yarn.lock', '');
+    assert.match(listed(), /test: yarn run test --maxWorkers=50%\n/);
+
+    const file = path.join(repo, '.git', 'harness', 'verify');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const lines = ['a: npx vitest run', 'b: jest -w 2', 'c: jest && echo done', 'd: yarn run test', 'e: yarn run missing', 'f: make test'];
+    fs.writeFileSync(file, `${lines.join('\n')}\n`);
+    const out = listed();
+    for (const said of ['a: npx vitest run --maxWorkers=50%', 'b: jest -w 2\n', 'c: jest && echo done\n', 'd: yarn run test --maxWorkers=50%', 'e: yarn run missing\n', 'f: make test\n']) assert.ok(out.includes(said), `${said} в:\n${out}`);
+  });
+
+  test('in a worktree of an epic one verify runs at a time, the next one waits its turn', () => {
+    const epic = newDir('verify-epic');
+    write(epic, 'plan.json', '{}');
+    const wt = path.join(epic, 'worktrees', 'b');
+    fs.mkdirSync(wt, { recursive: true });
+    git(wt, ['init', '-q']);
+    pkg(wt, { test: 'node -e "process.exit(0)"' });
+    const lock = path.join(epic, 'verify.lock');
+
+    // A live verify of another worktree holds the turn for a second and a half.
+    // Not a child of this process: an ended child stays a zombie while spawnSync blocks, and looks alive.
+    const holder = Number(spawnSync('sh', ['-c', 'sleep 1.5 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout);
+    fs.writeFileSync(lock, JSON.stringify({ pid: holder, worktree: 'a' }));
+    const started = Date.now();
+    const waited = verify(wt);
+    assert.equal(waited.status, 0, waited.stdout);
+    assert.ok(Date.now() - started >= 1000, 'ждал своей очереди');
+    assert.match(waited.stdout, /^verify: жду — в worktrees\/a этого эпика уже идёт verify \(pid \d+\), два сразу не запускаю\nverify: очередь дошла, запускаю\n/);
+    assert.ok(!fs.existsSync(lock), 'замок отдан');
+
+    // A broken lock is nobody's; a folder closed for writing runs without a turn.
+    fs.writeFileSync(lock, '{ half');
+    assert.doesNotMatch(verify(wt).stdout, /жду/);
+    assert.ok(!fs.existsSync(lock));
+    fs.chmodSync(epic, 0o555);
+    try {
+      const closed = verify(wt, ['--install'], { npm_config_offline: 'true' });
+      assert.doesNotMatch(closed.stdout, /жду/);
+      assert.match(verify(wt).stdout, /ПРОЙДЕН/);
+    } finally {
+      fs.chmodSync(epic, 0o755);
+    }
+    assert.match(verify(path.join(epic, 'worktrees')).stdout, /ПРОЙДЕН|не нашёл команд/);
+  });
+
   test('no folder for the stamp: verify says so and still passes', () => {
     const repo = newRepo();
     pkg(repo, { test: 'node -e "process.exit(0)"' });

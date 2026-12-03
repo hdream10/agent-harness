@@ -437,8 +437,8 @@ describe('session start, verify and the stop hook', () => {
         write(repo, 'package.json', JSON.stringify({ name: 'x', scripts }));
         return runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
       };
-      assert.match(list({ test: 'jest', 'test:ci': 'jest --coverage' }), /test: npm run test:ci$/m);
-      assert.match(list({ test: 'jest' }), /test: npm run test$/m);
+      assert.match(list({ test: 'jest', 'test:ci': 'jest --coverage' }), /test: npm run test:ci -- --maxWorkers=50%$/m);
+      assert.match(list({ test: 'jest' }), /test: npm run test -- --maxWorkers=50%$/m);
     });
 
     test('a recorded install alone leaves the checks to the project', () => {

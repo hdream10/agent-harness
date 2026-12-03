@@ -14,6 +14,10 @@
 // command for --install and is not a check.
 // On success at the repository root the current state is stamped as verified;
 // the Stop hook reads that stamp.
+//
+// Jest and vitest get half of the cores (--maxWorkers=50%) unless the command sets that itself. In
+// a worktree of an epic (<epic>/worktrees/<id> next to plan.json) one verify runs at a time: the
+// next one waits for <epic>/verify.lock.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -38,6 +42,10 @@ const INSTALLED = ['node_modules/.yarn-integrity', 'node_modules/.yarn-state.yml
 const BROKEN_SETUP = /Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND|does not provide an export named|command not found|: not found$|Couldn't find the node_modules state file/m;
 // A path the project maps itself ('./x', '@/x', '~/x', '#x') is its own code, not a package.
 const OWN_MODULE = /Cannot find module '(?:\.|@\/|~\/|#)/;
+// A test runner called directly, the whole command: it takes every core unless told otherwise.
+const RUNNER = /^(?:\w+=\S*\s+)*(?:cross-env\s+(?:\w+=\S*\s+)*)?(?:(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+)?(?:jest|vitest)\b[^;&|]*$/;
+const WORKERS_SET = /--maxWorkers|--max-workers|--runInBand|--no-file-parallelism|(?:^|\s)-[wi](?:[\s=]|$)/;
+const POLL = 1000;
 
 function recordedCommands(info) {
   if (!info) return null;
@@ -141,6 +149,62 @@ function detectedCommands(dir, top) {
   return steps.length ? { steps, source: manifestPath } : null;
 }
 
+// Half of the cores for jest and vitest: called directly, or as the package script a step runs.
+function limitWorkers(command, cwd) {
+  if (WORKERS_SET.test(command)) return command;
+  if (RUNNER.test(command)) return `${command} --maxWorkers=50%`;
+  const script = /^(npm|pnpm|yarn|bun) run ([\w:.-]+)$/.exec(command);
+  const body = script ? String(readManifest(cwd)?.scripts?.[script[2]] || '') : '';
+  if (!RUNNER.test(body) || WORKERS_SET.test(body)) return command;
+  return `${command}${script[1] === 'npm' ? ' --' : ''} --maxWorkers=50%`;
+}
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// One verify at a time over the worktrees of an epic: the tests of a big project take the machine.
+// The next one waits; a lock whose process is gone is taken over. Gives back the release.
+function takeTurn(top) {
+  const epic = path.dirname(path.dirname(top));
+  if (path.basename(path.dirname(top)) !== 'worktrees' || !fs.existsSync(path.join(epic, 'plan.json'))) return () => {};
+  const lock = path.join(epic, 'verify.lock');
+  const mine = JSON.stringify({ pid: process.pid, worktree: path.basename(top), since: new Date().toISOString() });
+  let waited = false;
+  for (;;) {
+    try {
+      fs.writeFileSync(lock, mine, { flag: 'wx' });
+      break;
+    } catch (error) {
+      // A folder closed for writing: no turn to keep, the check runs as it would alone.
+      if (error.code !== 'EEXIST') return () => {};
+    }
+    let holder = {};
+    try {
+      holder = JSON.parse(fs.readFileSync(lock, 'utf8'));
+    } catch {
+      // half written or broken: nobody's
+    }
+    if (!alive(holder.pid)) {
+      fs.rmSync(lock, { force: true });
+      continue;
+    }
+    if (!waited) console.log(`verify: жду — в worktrees/${holder.worktree} этого эпика уже идёт verify (pid ${holder.pid}), два сразу не запускаю`);
+    waited = true;
+    sleep(POLL);
+  }
+  if (waited) console.log('verify: очередь дошла, запускаю');
+  return () => {
+    if (fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === mine) fs.rmSync(lock);
+  };
+}
+
 function tail(text, lines) {
   const all = text.trimEnd().split('\n');
   return (all.length > lines ? ['…', ...all.slice(-lines)] : all).join('\n');
@@ -152,7 +216,8 @@ function main(argv) {
   const info = repoInfo(cwd);
   const atRoot = !info || path.resolve(info.top) === cwd;
   const recorded = atRoot ? recordedCommands(info) : null;
-  const plan = recorded?.steps.length ? recorded : detectedCommands(cwd, info?.top);
+  const found = recorded?.steps.length ? recorded : detectedCommands(cwd, info?.top);
+  const plan = found && { ...found, steps: found.steps.map((step) => ({ ...step, command: limitWorkers(step.command, cwd) })) };
   const target = info ? path.join(info.commonDir, 'harness', 'verify') : '<репозиторий>/.git/harness/verify';
   const logDir = info ? harnessDir(info) : null;
 
@@ -198,7 +263,10 @@ function main(argv) {
       console.log(`verify: удаляю установленные зависимости (каталогов node_modules: ${stale.length})`);
       for (const dir of stale) fs.rmSync(dir, { recursive: true, force: true });
     }
-    if (run({ label: 'install', command }).ok) {
+    const release = takeTurn(info?.top || cwd);
+    const installed = run({ label: 'install', command }).ok;
+    release();
+    if (installed) {
       console.log('verify: зависимости установлены');
       return 0;
     }
@@ -221,10 +289,12 @@ function main(argv) {
   }
 
   const broken = [];
+  const release = takeTurn(info?.top || cwd);
   for (const step of plan.steps) {
     const result = run(step);
     if (!result.ok) broken.push(result.output);
   }
+  release();
 
   const total = plan.steps.length;
   if (broken.length) {
