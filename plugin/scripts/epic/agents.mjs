@@ -15,10 +15,11 @@ export function command(agent, { prompt, session, resumed, dir, folder, wt, home
       : ['exec', '--json', '-C', wt, '-s', 'workspace-write', '--add-dir', folder, prompt];
     return { file: 'codex', args, env };
   }
-  // The node writes its report into the epic folder, outside its working directory.
+  // The node writes its report into the epic folder, outside its working directory. Background
+  // roles are off: a turn that ended on them left the report „в работе“.
   const args = ['-p', prompt, '--agent', 'harness:orchestrator', '--output-format', 'json', '--permission-mode', permissionMode, '--add-dir', dir];
   args.push(...(resumed ? ['--resume', session] : ['--session-id', session]));
-  return { file: 'claude', args, env };
+  return { file: 'claude', args, env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' } };
 }
 
 // A read-only question: to a copy of the session, or, without one, to a new session.

@@ -163,6 +163,7 @@ record({
   mode: call.mode,
   cwd: process.cwd(),
   home: process.env.CODEX_HOME || null,
+  background: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS ? 'off' : 'on',
   // What the session sees when it begins.
   dirty: tryGit('status', '--porcelain').split('\n').filter(Boolean),
   head: tryGit('log', '-1', '--format=%s'),

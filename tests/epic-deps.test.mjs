@@ -78,6 +78,7 @@ describe('epic: dependencies', { concurrency: 4 }, () => {
     await e.goOn();
     assert.equal(e.note('list'), 'ready: ');
     assert.deepEqual(e.sessions('list').map((event) => event.agent), ['codex', 'claude']);
+    assert.deepEqual(e.sessions('list').map((event) => event.background), ['on', 'off'], 'claude runs its roles in the foreground');
     assert.deepEqual(what(e, 'list'), ['install', 'start', 'start', 'install', 'verify']);
   });
 
