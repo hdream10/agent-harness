@@ -34,6 +34,10 @@ button.on { background: var(--accent); border-color: var(--accent); color: #fff;
 .seg button { border-radius: 0; margin-left: -1px; }
 .seg button:first-child { border-radius: 7px 0 0 7px; margin-left: 0; }
 .seg button:last-child { border-radius: 0 7px 7px 0; }
+.commits select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); margin-left: -1px; padding: 5px 8px; max-width: 360px; }
+.commits select.on { border-color: var(--accent); color: var(--accent); }
+.commit-note { padding: 7px 18px; font-size: 13px; background: var(--sel); color: var(--accent); border-bottom: 1px solid var(--line); display: none; }
+.commit-note.on { display: block; }
 input[type=checkbox] { width: 17px; height: 17px; margin: 0; accent-color: var(--done); cursor: pointer; }
 a { color: var(--accent); text-decoration: none; cursor: pointer; }
 a:hover { text-decoration: underline; }
@@ -92,6 +96,8 @@ main { min-width: 0; padding: 16px 20px 60vh; }
 .card .chev { cursor: pointer; color: var(--muted); display: inline-flex; transition: transform .15s; }
 .card.closed .chev { transform: rotate(-90deg); }
 .card .path { font: 600 13.5px var(--mono); word-break: break-all; cursor: pointer; }
+.card .copy { padding: 2px 5px; border: 0; background: none; color: var(--muted); }
+.card .copy:hover { color: var(--accent); }
 .card .path .old { color: var(--muted); font-weight: 400; }
 .card .kind { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--chip); color: var(--muted); }
 .card .tools { margin-left: auto; display: inline-flex; gap: 8px; align-items: center; }
@@ -129,6 +135,9 @@ table.diff:not(.split) tr:hover > td[data-line], table.diff.split td.n[data-line
 table.diff:not(.split) tr:hover > td.s[data-line]::after, table.diff.split td.s[data-line]:hover::after, table.diff.split td.n[data-line]:hover + td.s::after { content: "+"; position: absolute; inset: 1px 3px; display: flex; align-items: center; justify-content: center; background: var(--accent); color: #fff; border-radius: 5px; font-weight: 700; }
 table.diff td.sel { box-shadow: inset 0 0 0 999px var(--sel); }
 table.diff td.fresh { box-shadow: inset 3px 0 var(--accent); }
+.card .kind.loose { background: color-mix(in srgb, var(--st-m) 18%, transparent); color: var(--st-m); }
+.hidden-sum { display: none; margin: 0 0 12px; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 8px; font-size: 13px; color: var(--muted); }
+.hidden-sum.on { display: block; }
 .card .changed { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--sel); color: var(--accent); }
 .tree .file .tick .dot { display: inline-block; width: 8px; height: 8px; margin: 0 4px; border-radius: 50%; background: var(--accent); }
 .watch { font-size: 12.5px; color: var(--done); display: none; }
@@ -186,6 +195,7 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
   <span class="meta" id="meta"></span>
   <span class="spacer"></span>
   <span class="seg"><button id="tab-diff" class="on">Дифф</button><button id="tab-schema">Схема</button></span>
+  <span class="seg commits"><button id="prev-commit" title="Прошлый коммит">‹</button><select id="commit" title="Вся ветка или один её коммит"></select><button id="next-commit" title="Следующий коммит">›</button></span>
   <span class="seg"><button id="mode-unified">Построчно</button><button id="mode-split">Рядом</button></span>
   <button id="ws" title="Не показывать изменения только в пробелах и отступах">Без пробелов</button>
   <span class="seg"><button id="expand">Развернуть</button><button id="collapse">Свернуть</button></span>
@@ -194,6 +204,7 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
   <span class="progress"><span class="bar"><i id="bar"></i></span><span id="progress"></span></span>
 </header>
 <div class="why" id="why"></div>
+<div class="commit-note" id="commit-note"></div>
 <div id="notes"><div class="top"><h2>Замечания</h2><button id="copy-md" class="on">Скопировать в Markdown</button><button id="save-md">Скачать .md</button><button id="clear-notes">Удалить все</button><button id="close-notes">✕</button></div><div class="list" id="notes-list"></div></div>
 <div class="toast" id="toast"></div>
 <div class="layout">
@@ -205,11 +216,13 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
     <h3>Файлы</h3>
     <input type="search" id="search" placeholder="Фильтр по пути">
     <label class="opt"><input type="checkbox" id="hide-viewed"> скрыть просмотренные</label>
+    <div class="opt">просмотренные: <a id="open-viewed">развернуть</a> · <a id="close-viewed">свернуть</a> · <a id="clear-viewed">снять все отметки</a></div>
     <div class="hidden-note" id="hidden-note">Скрыто из диффа папок: <span id="hidden-count"></span> · <a id="unhide">вернуть все</a></div>
     <div class="tree" id="tree"></div>
     <div class="keys"><kbd>j</kbd> <kbd>k</kbd> следующий и прошлый файл<br><kbd>v</kbd> просмотрено · <kbd>x</kbd> свернуть · <kbd>[</kbd> панель</div>
   </aside>
   <main>
+    <div class="hidden-sum" id="hidden-sum"></div>
     <div id="diff"></div>
     <div id="schema"></div>
   </main>
@@ -232,12 +245,20 @@ const ICON = {
   eye: '<svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   eyeOff: '<svg class="i" viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17 17 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>',
   note: '<svg class="i" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>',
+  copy: '<svg class="i" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>',
   link: '<svg class="i" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg>',
 };
 const kindName = Object.fromEntries(D.kinds.map(({ kind, name }) => [kind, name]));
-const byFile = new Map(D.files.map((f) => [f.file, f]));
-const usedBy = new Map(D.files.map((f) => [f.file, []]));
-for (const f of D.files) for (const u of f.uses) usedBy.get(u)?.push(f.file);
+// The files on screen: of the whole branch, or of one commit of it.
+let FILES = [], byFile, usedBy;
+let commit = null;
+function useFiles(list) {
+  FILES = list;
+  byFile = new Map(FILES.map((f) => [f.file, f]));
+  usedBy = new Map(FILES.map((f) => [f.file, []]));
+  for (const f of FILES) for (const u of f.uses) usedBy.get(u)?.push(f.file);
+}
+useFiles(D.files);
 
 const state = {
   kinds: new Set(D.shownKinds),
@@ -272,7 +293,7 @@ const cardId = (f) => `f-${f.id}`;
 // since shows the lines that are new to the reviewer.
 const hash = (text) => { let h = 2166136261; for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619); return (h >>> 0).toString(36); };
 const rowKey = (r) => hash(`${r.t}\0${r.s}`);
-const seenKey = (f) => `seen:${D.current}:${f.file}`;
+const seenKey = (f) => `seen:${D.current}:${commit?.sha || 'branch'}:${f.file}`;
 function remember(f) {
   const rows = parse(f.patch).flatMap((h) => h.rows).filter((r) => r.t === 'add' || r.t === 'del').map(rowKey);
   store.set(seenKey(f), { id: f.id, rows });
@@ -290,11 +311,11 @@ const isFresh = (set, r) => !!set && (r.t === 'add' || r.t === 'del') && !set.ha
 // --- header -------------------------------------------------------------------------------
 document.title = `${D.current} → ${D.target}`;
 $('title').textContent = `${D.current} → ${D.target}`;
-$('meta').textContent = `${D.repo} · база ${D.base} · коммитов ${D.commits}${D.worktree ? ' · с незакоммиченным' : ''}`;
+$('meta').textContent = `${D.repo} · база ${D.base} · коммитов ${D.commits}${D.uncommitted ? ` · не в коммите файлов: ${D.uncommitted}` : ''}${D.worktree ? '' : ' · только закоммиченное'}`;
 $('why').textContent = D.why || `Цель указана явно: ${D.target}`;
 
 function progress() {
-  const list = D.files.filter((f) => state.kinds.has(f.kind) && !muted(f) && !(state.hideFormat && formatOnly(f)));
+  const list = FILES.filter((f) => state.kinds.has(f.kind) && !muted(f) && !(state.hideFormat && formatOnly(f)));
   const done = list.filter(viewed).length;
   $('progress').textContent = `просмотрено ${done} из ${list.length}`;
   $('bar').style.width = `${list.length ? (100 * done) / list.length : 0}%`;
@@ -303,7 +324,7 @@ function progress() {
 // --- kinds --------------------------------------------------------------------------------
 function renderKinds() {
   const counts = {};
-  for (const f of D.files) counts[f.kind] = (counts[f.kind] || 0) + 1;
+  for (const f of FILES) counts[f.kind] = (counts[f.kind] || 0) + 1;
   $('kinds').innerHTML = D.kinds.filter(({ kind }) => counts[kind]).map(({ kind, name }) =>
     `<label class="${state.kinds.has(kind) ? '' : 'off'}"><input type="checkbox" data-kind="${kind}" ${state.kinds.has(kind) ? 'checked' : ''}>${esc(name)}<span class="cnt">${counts[kind]}</span></label>`).join('');
 }
@@ -317,7 +338,7 @@ $('all-kinds').onclick = () => { state.kinds = new Set(D.kinds.map(({ kind }) =>
 $('search').addEventListener('input', (e) => { state.search = e.target.value.trim().toLowerCase(); refresh(); });
 $('hide-viewed').addEventListener('change', (e) => { state.hideViewed = e.target.checked; refresh(); });
 $('hide-format').checked = state.hideFormat;
-$('format-count').textContent = `(${D.files.filter(formatOnly).length})`;
+$('format-count').textContent = `(${FILES.filter(formatOnly).length})`;
 $('hide-format').addEventListener('change', (e) => { state.hideFormat = e.target.checked; store.set('hideFormat', state.hideFormat); refresh(); });
 
 // --- tree ---------------------------------------------------------------------------------
@@ -365,7 +386,7 @@ $('tree').addEventListener('click', (e) => {
   if (dir) {
     const path = dir.dataset.dir;
     if (state.closedDirs.has(path)) state.closedDirs.delete(path); else state.closedDirs.add(path);
-    return renderTree(D.files.filter(visible));
+    return renderTree(FILES.filter(visible));
   }
   const file = e.target.closest('.file');
   if (file) go(file.dataset.file);
@@ -476,7 +497,8 @@ function diffOf(f, force) {
 const NOTES = `comments:${D.current}`;
 let placed = new Set();
 const allNotes = () => store.get(NOTES, []);
-const notesOf = (file) => allNotes().filter((n) => n.file === file);
+// A note made on a commit belongs to that commit: its lines are of that version of the file.
+const notesOf = (file) => allNotes().filter((n) => n.file === file && (n.commit || null) === (commit?.sha || null));
 function saveNotes(list) {
   store.set(NOTES, list);
   renderNotes();
@@ -566,7 +588,7 @@ function saveForm(f, form) {
   else if (text) {
     const line = form.dataset.line ? Number(form.dataset.line) : null;
     const start = form.dataset.start ? Number(form.dataset.start) : null;
-    list.push({ id: Math.random().toString(36).slice(2, 10), file: f.file, side: form.dataset.side || 'new', line, start, code: form.dataset.code || '', text, at: Date.now() });
+    list.push({ id: Math.random().toString(36).slice(2, 10), file: f.file, side: form.dataset.side || 'new', line, start, code: form.dataset.code || '', text, at: Date.now(), ...(commit && { commit: commit.sha }) });
   }
   saveNotes(list);
   rerender(f);
@@ -602,7 +624,7 @@ function markdown() {
   const out = [`# Замечания ревью: ${D.current} → ${D.target}`, '', `Репозиторий \`${D.repo}\`, ветка \`${D.current}\`, цель \`${D.target}\`, база \`${D.base}\`. Замечаний: ${list.length}.`, ''];
   list.forEach((n, i) => {
     const where = n.line == null ? `\`${n.file}\` — весь файл` : `\`${n.file}:${lines(n)}\`${n.side === 'old' ? ` — старая версия, ${n.start ? 'удалённые строки' : 'удалённая строка'}` : ''}`;
-    out.push(`## ${i + 1}. ${where}`, '');
+    out.push(`## ${i + 1}. ${where}${n.commit ? ` — в коммите ${n.commit}` : ''}`, '');
     if (n.line != null && n.code.trim()) out.push(`\`\`\`${fence(n.file)}`, n.code, '```', '');
     out.push(n.text, '');
   });
@@ -612,7 +634,7 @@ function renderNotes() {
   const list = sortedNotes();
   $('notes-btn').innerHTML = `${ICON.note}Замечания ${list.length}`;
   $('notes-btn').classList.toggle('on', list.length > 0);
-  $('notes-list').innerHTML = list.length ? list.map((n, i) => `<div class="item"><div class="where">${i + 1}. <a data-go="${esc(n.file)}">${esc(n.file)}</a>${n.line == null ? ' · весь файл' : `:${lines(n)} · ${sideName(n)}`}</div>` +
+  $('notes-list').innerHTML = list.length ? list.map((n, i) => `<div class="item"><div class="where">${i + 1}. <a data-go="${esc(n.file)}" data-commit="${n.commit || ''}">${esc(n.file)}</a>${n.line == null ? ' · весь файл' : `:${lines(n)} · ${sideName(n)}`}${n.commit ? ` · коммит ${n.commit}` : ''}</div>` +
     `${n.line != null && n.code.trim() ? `<pre>${esc(n.code)}</pre>` : ''}<div class="cmt"><div class="cmt-text">${esc(n.text)}</div><div class="cmt-meta"><a data-del="${n.id}">удалить</a></div></div></div>`).join('')
     : '<div class="note">Замечаний пока нет. Клик по номеру строки в диффе — замечание к строке, кнопка «Замечание» у файла — ко всему файлу.</div>';
 }
@@ -621,7 +643,7 @@ function toast(text) {
   $('toast').classList.add('on');
   setTimeout(() => $('toast').classList.remove('on'), 1600);
 }
-async function copy(text) {
+async function copy(text, said = 'Скопировано: вставь в промпт агенту') {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -631,7 +653,7 @@ async function copy(text) {
     document.execCommand('copy');
     area.remove();
   }
-  toast('Скопировано: вставь в промпт агенту');
+  toast(said);
 }
 $('notes-btn').onclick = () => document.body.classList.toggle('notes-open');
 $('close-notes').onclick = () => document.body.classList.remove('notes-open');
@@ -648,7 +670,7 @@ $('clear-notes').onclick = () => {
 };
 $('notes-list').addEventListener('click', (e) => {
   const to = e.target.closest('[data-go]');
-  if (to) return go(to.dataset.go);
+  if (to) { setCommit(to.dataset.commit || null); return go(to.dataset.go); }
   const del = e.target.closest('[data-del]');
   if (del) removeNote(del.dataset.del);
 });
@@ -669,8 +691,8 @@ function card(f) {
   const count = f.uses.length + usedBy.get(f.file).length + f.packages.length;
   return `<div class="card ${open ? '' : 'closed'}" id="${cardId(f)}" data-file="${esc(f.file)}">` +
     `<div class="head"><span class="chev">${ICON.chev}</span><span class="st ${f.status}">${f.status}</span>` +
-    `<span class="path">${f.old ? `<span class="old">${esc(f.old)} → </span>` : ''}${esc(f.file)}</span>` +
-    `<span class="kind">${esc(kindName[f.kind])}</span>${formatOnly(f) ? '<span class="kind">только пробелы</span>' : ''}${changedBadge(f)}<span class="num"><span class="plus">+${f.added}</span> <span class="minus">−${f.removed}</span></span>` +
+    `<span class="path">${f.old ? `<span class="old">${esc(f.old)} → </span>` : ''}${esc(f.file)}</span><button class="copy" data-copy title="Скопировать путь">${ICON.copy}</button>` +
+    `<span class="kind">${esc(kindName[f.kind])}</span>${formatOnly(f) ? '<span class="kind">только пробелы</span>' : ''}${f.uncommitted ? `<span class="kind loose" title="Правки ещё не в коммите">${f.untracked ? 'новый, не в git' : 'не в коммите'}</span>` : ''}${changedBadge(f)}<span class="num"><span class="plus">+${f.added}</span> <span class="minus">−${f.removed}</span></span>` +
  `<span class="tools"><button data-fnote title="Замечание ко всему файлу">${ICON.note}Замечание</button>${count ? `<button data-rel title="Связи с другими файлами изменения">${ICON.link}Связи ${count}</button>` : ''}` +
     `<label class="seen"><input type="checkbox" data-seen ${viewed(f) ? 'checked' : ''}> Просмотрено</label></span></div>` +
     (rows.length ? `<div class="rel"><table>${rows.map(([name, list]) => `<tr><td>${name}</td><td>${list}</td></tr>`).join('')}</table></div>` : '') +
@@ -691,10 +713,13 @@ function setViewed(f, value) {
   store.set(`viewed:${f.id}`, value);
   if (value) remember(f);
   setOpen(f, !value);
+  // Marked from inside a long file: back to its header, the next file right below it.
+  const el = $(cardId(f));
+  if (value && el && el.getBoundingClientRect().top < 0) { el.scrollIntoView({ block: 'start' }); window.scrollBy(0, -56); }
   const box = $(cardId(f))?.querySelector('[data-seen]');
   if (box) box.checked = value;
   progress();
-  renderTree(D.files.filter(visible));
+  renderTree(FILES.filter(visible));
   if (value && state.hideViewed) refresh();
 }
 $('diff').addEventListener('click', (e) => {
@@ -709,6 +734,7 @@ $('diff').addEventListener('click', (e) => {
   if (e.target.matches('[data-seen]')) return setViewed(f, e.target.checked);
   if (e.target.closest('td[data-line]')) return; // the mouse handlers below
   if (e.target.closest('[data-fnote]')) return openForm(f, null);
+  if (e.target.closest('[data-copy]')) return copy(f.file, 'Путь скопирован');
   if (e.target.closest('[data-save]')) return saveForm(f, e.target.closest('.cform'));
   if (e.target.closest('[data-cancel]')) return rerender(f);
   const edit = e.target.closest('[data-edit]');
@@ -751,7 +777,7 @@ function go(file) {
   showTab('diff');
   setOpen(f, true);
   state.current = file;
-  renderTree(D.files.filter(visible));
+  renderTree(FILES.filter(visible));
   $(cardId(f)).scrollIntoView({ block: 'start' });
   window.scrollBy(0, -56);
 }
@@ -824,7 +850,7 @@ $('schema').addEventListener('click', (e) => {
   const m = e.target.closest('[data-mod]');
   if (!m) return;
   const name = m.dataset.mod;
-  if (!D.files.some((f) => f.module === name)) return;
+  if (!FILES.some((f) => f.module === name)) return;
   state.search = name === '.' ? '' : `${name}/`.toLowerCase();
   $('search').value = state.search;
   showTab('diff');
@@ -848,7 +874,7 @@ function side(show) {
 }
 $('side').onclick = () => side(document.body.classList.contains('noside'));
 $('tab-diff').onclick = () => showTab('diff');
-$('tab-schema').onclick = () => { renderSchema(D.files.filter(inDiff)); showTab('schema'); };
+$('tab-schema').onclick = () => { renderSchema(FILES.filter(inDiff)); showTab('schema'); };
 function setMode(mode) {
   state.mode = mode;
   store.set('mode', mode);
@@ -865,8 +891,17 @@ function setWs(on) {
 $('ws').onclick = () => setWs(!state.ws);
 $('mode-unified').onclick = () => setMode('unified');
 $('mode-split').onclick = () => setMode('split');
-$('expand').onclick = () => D.files.filter(inDiff).forEach((f) => setOpen(f, true));
-$('collapse').onclick = () => D.files.filter(inDiff).forEach((f) => setOpen(f, false));
+$('expand').onclick = () => FILES.filter(inDiff).forEach((f) => setOpen(f, true));
+$('collapse').onclick = () => FILES.filter(inDiff).forEach((f) => setOpen(f, false));
+$('open-viewed').onclick = () => FILES.filter((f) => inDiff(f) && viewed(f)).forEach((f) => setOpen(f, true));
+$('close-viewed').onclick = () => FILES.filter((f) => inDiff(f) && viewed(f)).forEach((f) => setOpen(f, false));
+$('clear-viewed').onclick = () => {
+  const list = FILES.filter(viewed);
+  if (!list.length || !confirm(`Снять отметку «просмотрено» с файлов: ${list.length}?`)) return;
+  for (const f of list) store.set(`viewed:${f.id}`, false);
+  list.forEach((f) => state.open.delete(f.file));
+  refresh();
+};
 $('unhide').onclick = () => { state.hiddenDirs.clear(); store.set(`hidden:${D.current}`, []); refresh(); };
 
 // The file whose header is at the top of the window.
@@ -887,8 +922,34 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'x') { const f = byFile.get(now.dataset.file); setOpen(f, now.classList.contains('closed')); }
 });
 
+// Nothing leaves the diff unseen: every reason a file is not shown is counted above the diff.
+function hiddenSum() {
+  const reasons = new Map();
+  const add = (name) => reasons.set(name, (reasons.get(name) || 0) + 1);
+  for (const f of FILES) {
+    if (!state.kinds.has(f.kind)) add(kindName[f.kind]);
+    else if (state.hideFormat && formatOnly(f)) add('только пробелы');
+    else if (state.search && !visible(f)) add('не под поиском');
+    else if (state.hideViewed && viewed(f)) add('просмотренные');
+    else if (muted(f)) add('скрытые папки');
+  }
+  const total = [...reasons.values()].reduce((a, b) => a + b, 0);
+  $('hidden-sum').classList.toggle('on', total > 0);
+  $('hidden-sum').innerHTML = total ? `Скрыто файлов: ${total} — ${[...reasons].map(([name, n]) => `${esc(name)} ${n}`).join(' · ')}. <a id="show-all">Показать всё</a>` : '';
+}
+$('hidden-sum').addEventListener('click', (e) => {
+  if (e.target.id !== 'show-all') return;
+  Object.assign(state, { kinds: new Set(D.kinds.map(({ kind }) => kind)), search: '', hideViewed: false, hideFormat: false });
+  state.hiddenDirs.clear();
+  store.set(`hidden:${D.current}`, []);
+  $('search').value = '';
+  $('hide-viewed').checked = false;
+  $('hide-format').checked = false;
+  refresh();
+});
 function refresh() {
-  const files = D.files.filter(visible);
+  hiddenSum();
+  const files = FILES.filter(visible);
   renderKinds();
   renderTree(files);
   const shown = files.filter((f) => !muted(f));
@@ -898,6 +959,34 @@ function refresh() {
   $('hidden-count').textContent = state.hiddenDirs.size;
   progress();
 }
+// --- commits --------------------------------------------------------------------------------
+function renderCommits() {
+  const list = D.history || [];
+  $('commit').innerHTML = `<option value="">Вся ветка · коммитов ${D.commits}</option>` +
+    list.map((c, i) => `<option value="${c.sha}">${i + 1}/${list.length} · ${c.sha} · ${esc(c.subject)}</option>`).join('');
+  $('commit').value = commit?.sha || '';
+  $('commit').classList.toggle('on', !!commit);
+  const at = commit ? list.indexOf(commit) : -1;
+  $('prev-commit').disabled = at <= 0 && !!commit || !list.length;
+  $('next-commit').disabled = at === list.length - 1;
+  $('commit-note').classList.toggle('on', !!commit);
+  if (commit) $('commit-note').textContent = `Коммит ${at + 1} из ${list.length}: ${commit.sha} · ${commit.subject}. Замечания здесь — к строкам этого коммита.`;
+}
+function setCommit(sha) {
+  const next = (D.history || []).find((c) => c.sha === sha) || null;
+  if (next === commit) return;
+  commit = next;
+  state.open.clear();
+  useFiles(commit ? commit.files : D.files);
+  freshCache.clear();
+  renderCommits();
+  refresh();
+  scrollTo(0, 0);
+}
+$('commit').onchange = (e) => setCommit(e.target.value || null);
+$('prev-commit').onclick = () => { const list = D.history || []; const at = commit ? list.indexOf(commit) : list.length; if (at > 0) setCommit(list[at - 1].sha); };
+$('next-commit').onclick = () => { const list = D.history || []; const at = commit ? list.indexOf(commit) : -1; setCommit(at + 1 < list.length ? list[at + 1].sha : null); };
+
 // --- watch --------------------------------------------------------------------------------
 // Under --watch the script answers with the version of the page; a newer one reloads it, and what
 // the reviewer set here survives the reload.
@@ -935,6 +1024,7 @@ function watch() {
 // On a narrow screen the panel lies over the code: it starts closed there.
 side(store.get('side', true) && innerWidth > 1100);
 const kept = restore();
+renderCommits();
 renderNotes();
 setMode(state.mode);
 $('ws').classList.toggle('on', state.ws);

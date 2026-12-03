@@ -10,9 +10,10 @@
 //   --arch           code only: hides styles, tests, e2e, fixtures, stories, docs, translations, generated files
 //   --hide a,b       hide these kinds        --only a,b   show only these kinds
 //   --exclude <re>   hide paths that match a regular expression; may repeat
-//   --worktree       uncommitted changes of tracked files count too
-//   --watch          keeps running: the page rebuilds and reloads itself after a commit
-//                    (with --worktree, after an edit too); Ctrl+C stops it
+//   --committed      only what is committed; by default uncommitted edits and new files not yet
+//                    added to git count too, marked on the page
+//   --watch          keeps running: the page rebuilds and reloads itself after a commit or an
+//                    edit; Ctrl+C stops it
 //   --text           a summary in the terminal instead of the page
 //   --patch          with --text: after the summary, the diff itself of what is shown
 
@@ -63,7 +64,7 @@ function git(cwd, args) {
 }
 
 export function parseArgs(argv) {
-  const options = { hide: new Set(), only: null, exclude: [], worktree: false, patch: false, text: false, watch: false, target: null };
+  const options = { hide: new Set(), only: null, exclude: [], worktree: true, patch: false, text: false, watch: false, target: null };
   const kinds = (value) => {
     const list = String(value || '').split(',').filter(Boolean);
     const wrong = list.filter((kind) => !NAMES[kind]);
@@ -84,6 +85,7 @@ export function parseArgs(argv) {
         refuse(`--exclude: ${error.message}`);
       }
     } else if (arg === '--worktree') options.worktree = true;
+    else if (arg === '--committed') options.worktree = false;
     else if (arg === '--patch') options.patch = true;
     else if (arg === '--text') options.text = true;
     else if (arg === '--watch') options.watch = true;
@@ -133,11 +135,21 @@ function changes(cwd, range) {
   }
   const counts = git(cwd, ['diff', '--numstat', '-z', '-M', ...range]).raw.split('\0');
   for (let at = 0; at < counts.length - 1; ) {
-    const [added, removed, file] = counts[at++].split('\t');
+    // The name may hold a tab itself: only the first two split off the counts.
+    const [added, removed, ...rest] = counts[at++].split('\t');
+    const file = rest.join('\t');
     const name = file || counts[(at += 2) - 1];
     Object.assign(files.get(name), { added: Number(added) || 0, removed: Number(removed) || 0 });
   }
   return [...files.values()].sort((a, b) => a.file.localeCompare(b.file));
+}
+
+// New files git does not track yet, as changes of their own: an agent often has not added them.
+function untracked(top) {
+  return git(top, ['ls-files', '-z', '--others', '--exclude-standard']).raw.split('\0').filter(Boolean).map((file) => {
+    const [added] = git(top, ['diff', '--no-index', '--numstat', '--', '/dev/null', file]).out.split('\t');
+    return { file, old: null, status: 'A', added: Number(added) || 0, removed: 0, untracked: true };
+  });
 }
 
 // The package of a file (the nearest folder with a manifest, '' for the root) and its folders inside it.
@@ -233,8 +245,32 @@ function links(entry, text, changed, names) {
   return { uses: [...uses], packages: [...packages] };
 }
 
+// The commits of the branch, oldest first, each with the files it changed and their diffs: the
+// page steps through them. A file is found in a commit's diff by the names in its header.
+const COMMITS = 50;
+function commitsOf(cwd, base, keep, packages, cut) {
+  const list = git(cwd, ['log', '--reverse', '--first-parent', `--max-count=${COMMITS}`, '--format=%H%x09%s', `${base}..HEAD`]).out;
+  return list.split('\n').filter(Boolean).map((line) => {
+    const [sha, subject] = line.split('\t');
+    const range = [`${sha}^`, sha];
+    const chunks = new Map();
+    const whole = git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '-M', ...range]).raw;
+    for (const chunk of whole.split(/^(?=diff --git )/m).filter(Boolean)) {
+      const named = /^rename to (.+)$/m.exec(chunk) || /^\+\+\+ b\/(.+)$/m.exec(chunk) || /^--- a\/(.+)$/m.exec(chunk) || /^diff --git a\/(.+) b\/\1$/m.exec(chunk);
+      // A name git had to quote (a tab, a newline) is not read: that file shows no diff here.
+      if (named) chunks.set(named[1], chunk);
+    }
+    const files = changes(cwd, range).filter(keep).map((entry) => {
+      const patch = chunks.get(entry.file) || '';
+      const id = crypto.createHash('sha1').update(`${sha}\0${entry.file}\0${patch}`).digest('hex').slice(0, 16);
+      return { ...entry, kind: kindOf(entry.file), module: moduleOf(entry.file, packages), package: packageOf(entry.file, packages).dir, id, patch: cut(patch), uses: [], packages: [] };
+    });
+    return { sha: sha.slice(0, 7), subject, files };
+  });
+}
+
 // The page: every file with its diff and links, put into the template as data.
-function page(cwd, top, range, worktree, all, meta) {
+function page(cwd, top, range, worktree, all, meta, keep) {
   const packages = packageFinder(top);
   for (const entry of all) Object.assign(entry, { module: moduleOf(entry.file, packages), package: packageOf(entry.file, packages).dir });
   // Every package of the repository by its name: a change may start to use one it does not touch.
@@ -247,7 +283,10 @@ function page(cwd, top, range, worktree, all, meta) {
   const cut = (patch) => (patch.length > LIMIT ? `${patch.slice(0, LIMIT)}\n\\ дифф обрезан: файл слишком большой\n` : patch);
   const files = all.map((entry) => {
     const paths = [entry.old, entry.file].filter(Boolean).map((one) => `:(literal)${one}`);
-    const patchOf = (...flags) => git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '-M', ...flags, ...range, '--', ...paths]).raw;
+    const patchOf = (...flags) =>
+      entry.untracked
+        ? git(top, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-index', ...flags, '--', '/dev/null', entry.file]).raw
+        : git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '-M', ...flags, ...range, '--', ...paths]).raw;
     const patch = patchOf();
     // Without whitespace, for the switch on the page; kept only where it differs.
     const spaced = patchOf('-w');
@@ -255,7 +294,7 @@ function page(cwd, top, range, worktree, all, meta) {
     const id = crypto.createHash('sha1').update(`${entry.file}\0${patch}`).digest('hex').slice(0, 16);
     return { ...entry, id, patch: cut(patch), ...(spaced !== patch && { wpatch: cut(spaced) }), ...links(entry, text, changed, names) };
   });
-  const data = { ...meta, kinds: ORDER.map((kind) => ({ kind, name: NAMES[kind] })), files };
+  const data = { ...meta, kinds: ORDER.map((kind) => ({ kind, name: NAMES[kind] })), files, history: commitsOf(cwd, meta.full, keep, packages, cut) };
   const json = JSON.stringify(data).replace(/</g, '\\u003c');
   const file = path.join(os.tmpdir(), 'harness-diff', `${meta.current.replace(/[^\w.-]+/g, '_')}.html`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -280,22 +319,28 @@ function build(options, cwd, watch) {
   if (!git(cwd, ['rev-parse', '--verify', '-q', `${target}^{commit}`]).ok) refuse(`нет такой ветки или коммита: ${target}`);
   const base = git(cwd, ['merge-base', target, 'HEAD']).out || refuse(`у ${target} и текущей ветки нет общей истории`);
   const range = options.worktree ? [base] : [base, 'HEAD'];
-  const all = changes(cwd, range).map((entry) => ({ ...entry, kind: kindOf(entry.file) }));
-  const kept = all.filter(({ file, old }) => !options.exclude.some((re) => re.test(file) || (old && re.test(old))));
+  // What is not in a commit yet: edits of tracked files and new files.
+  const loose = new Set(options.worktree ? git(cwd, ['diff', '--name-only', '-z', 'HEAD']).raw.split('\0').filter(Boolean) : []);
+  const all = [...changes(cwd, range), ...(options.worktree ? untracked(top.out) : [])]
+    .sort((a, b) => a.file.localeCompare(b.file))
+    .map((entry) => ({ ...entry, kind: kindOf(entry.file), ...((entry.untracked || loose.has(entry.file)) && { uncommitted: true }) }));
+  const keep = ({ file, old }) => !options.exclude.some((re) => re.test(file) || (old && re.test(old)));
+  const kept = all.filter(keep);
   const visible = (kind) => !options.hide.has(kind) && (!options.only || options.only.has(kind));
   const shown = kept.filter(({ kind }) => visible(kind));
   const hidden = all.filter((entry) => !shown.includes(entry));
 
   const current = git(cwd, ['symbolic-ref', '-q', '--short', 'HEAD']).out || head.slice(0, 7);
   const commits = git(cwd, ['rev-list', '--count', `${base}..HEAD`]).out;
-  const out = [`ДИФФ ${current} → ${target} · база ${base.slice(0, 7)} · коммитов ${commits}${options.worktree ? ' · с незакоммиченным' : ''}`];
+  const uncommitted = all.filter((entry) => entry.uncommitted).length;
+  const out = [`ДИФФ ${current} → ${target} · база ${base.slice(0, 7)} · коммитов ${commits}${uncommitted ? ` · не в коммите файлов: ${uncommitted}` : ''}${options.worktree ? '' : ' · только закоммиченное'}`];
   const why = options.target ? '' : `Цель выбрана сама, ${epic?.why || 'ближайшая ветка, от которой выросла текущая'}. Другая — node diff.mjs <ветка>`;
   if (why) out.push(why);
   if (!options.text) {
     const deps = dependencies(cwd, top.out, base, options.worktree, all).map((line) => line.trim());
     // The page holds every kind: the ones hidden here start switched off there.
     const repo = path.basename(path.dirname(path.resolve(top.out, git(cwd, ['rev-parse', '--git-common-dir']).out)));
-    const file = page(cwd, top.out, range, options.worktree, kept, { current, target, base: base.slice(0, 7), commits, worktree: options.worktree, why, deps, shownKinds: ORDER.filter(visible), repo, ...watch });
+    const file = page(cwd, top.out, range, options.worktree, kept, { current, target, base: base.slice(0, 7), full: base, commits, worktree: options.worktree, uncommitted, why, deps, shownKinds: ORDER.filter(visible), repo, ...watch }, keep);
     return { file, out: `${out.join('\n')}\nСтраница: ${file}` };
   }
   if (!all.length) {
@@ -313,7 +358,7 @@ function build(options, cwd, watch) {
     out.push('', 'ПО МОДУЛЯМ');
     for (const { name, list, sum } of modules) out.push(`  ${lines(sum).padEnd(width)}  ${String(list.length).padStart(3)}  ${name}`);
     out.push('', 'ФАЙЛЫ');
-    for (const entry of shown) out.push(`  ${entry.status}  ${lines(entry).padEnd(width)}  ${entry.old ? `${entry.old} → ` : ''}${entry.file}`);
+    for (const entry of shown) out.push(`  ${entry.status}  ${lines(entry).padEnd(width)}  ${entry.old ? `${entry.old} → ` : ''}${entry.file}${entry.uncommitted ? '  (не в коммите)' : ''}`);
   }
   const deps = dependencies(cwd, top.out, base, options.worktree, all);
   if (deps.length) out.push('', 'ЗАВИСИМОСТИ', ...deps);
@@ -330,7 +375,15 @@ function build(options, cwd, watch) {
 // What a rebuild waits for: a commit, a moved branch, and with --worktree an edit of a tracked file.
 function snapshot(cwd, options) {
   const said = [git(cwd, ['rev-parse', 'HEAD']).out, git(cwd, ['for-each-ref', '--format=%(objectname) %(refname)']).out];
-  if (options.worktree) said.push(git(cwd, ['diff', '--no-ext-diff', 'HEAD']).raw);
+  if (options.worktree) {
+    const top = git(cwd, ['rev-parse', '--show-toplevel']).out;
+    said.push(git(cwd, ['diff', '--no-ext-diff', 'HEAD']).raw);
+    // A new file is not in git diff: its name, size and time of change stand for it.
+    for (const file of git(top, ['ls-files', '-z', '--others', '--exclude-standard']).raw.split('\0').filter(Boolean)) {
+      const stat = fs.statSync(path.join(top, file), { throwIfNoEntry: false });
+      said.push(`${file} ${stat?.size} ${stat?.mtimeMs}`);
+    }
+  }
   return crypto.createHash('sha1').update(said.join('\0')).digest('hex');
 }
 

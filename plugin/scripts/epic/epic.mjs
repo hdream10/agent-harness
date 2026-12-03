@@ -21,6 +21,8 @@
 //   node epic.mjs mr        <dir> <id> <url>
 //   node epic.mjs merged    <dir> <id>
 //   node epic.mjs size      <dir> <id>                    lines of the node, code apart from tests
+//   node epic.mjs split     <dir> <id>                    the node becomes the nodes of nodes/<id>/split.json;
+//                                                         its branch stays as their draft
 //   node epic.mjs tasks     <dir> [id]                    the cards for people
 //   node epic.mjs decisions <dir>                         what the nodes decided themselves
 //   node epic.mjs affected  <dir> <spec file>             nodes whose cards link to that file
@@ -30,9 +32,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { askCommand, outcome } from './agents.mjs';
-import { countLines, isStale, sizeOf, worktreeOf } from './branches.mjs';
+import { branchOf, countLines, isStale, sizeOf, worktreeOf } from './branches.mjs';
 import { answered, collect, giveWork, pending, sameSession, step } from './nodes.mjs';
-import { EpicError, check, checkPlan, findNode, links, loadPlan, order, refuse, sections, taskFile, taskText } from './plan.mjs';
+import { EpicError, ceilingNote, ceilingOf, check, checkPlan, findNode, links, loadPlan, order, refuse, sections, taskFile, taskText } from './plan.mjs';
 import { ACCEPTED, STATUS, endHelpers, endSessions, entryOf, held, leaveRunner, processes, readState, runnerAlive, runnerPid, sameAgent, sessionAlive, takeRunner, withState } from './state.mjs';
 
 export { check, countLines, links, loadPlan, order, readState, sections };
@@ -74,13 +76,14 @@ async function run(dir, args) {
   }
   const other = takeRunner(dir, () => process.pid);
   if (other) return console.log(`epic: скрипт уже идёт (pid ${other})`);
-  const plan = loadPlan(dir);
+  // The plan is read anew on every tick: split changes it while the runner goes on.
+  let plan = loadPlan(dir);
   // Deciding to leave and leaving are one step: a command that gives the runner something to do is
   // either seen here or finds no runner.
   const left = () =>
-    !pending(plan, readState(dir)) &&
+    !pending((plan = loadPlan(dir)), readState(dir)) &&
     withState(dir, (state) => {
-      if (pending(plan, state)) return false;
+      if (pending((plan = loadPlan(dir)), state)) return false;
       leaveRunner(dir);
       return true;
     });
@@ -97,7 +100,7 @@ function status(dir) {
   const plan = loadPlan(dir);
   const state = readState(dir);
   const { name, home } = state.agent;
-  const facts = [state.mode === 'nonstop' ? 'без остановок' : 'с остановками', `параллельно ${plan.parallel}`, `потолок ${plan.max_lines}`, `ведёт ${name}${home ? ` (${home})` : ''}`, HOLD[state.hold]];
+  const facts = [state.mode === 'nonstop' ? 'без остановок' : 'с остановками', `параллельно ${plan.parallel}`, ceilingNote(plan), `ведёт ${name}${home ? ` (${home})` : ''}`, HOLD[state.hold]];
   console.log(`ЭПИК ${plan.name} · ${facts.filter(Boolean).join(' · ')}`);
   for (const { node, level } of order(plan)) {
     const entry = entryOf(state, node.id);
@@ -291,8 +294,59 @@ function size(dir, [id]) {
   const node = findNode(plan, id);
   if (!fs.existsSync(worktreeOf(dir, id))) refuse(`у узла ${id} ещё нет worktree`);
   const lines = sizeOf(dir, plan, node, entryOf(readState(dir), id).installed);
-  console.log(`код ${lines.code} (потолок ${plan.max_lines}, оценка ${node.estimate}) · тесты ${lines.tests} · прочее ${lines.other}`);
-  if (lines.code > plan.max_lines) console.log('Выше потолка: сначала убери чужое и попутное, осталось больше — объясни в отчёте.');
+  console.log(`код ${lines.code} (потолок ${ceilingOf(plan, node)}, оценка ${node.estimate}) · тесты ${lines.tests} · прочее ${lines.other}`);
+  if (lines.code > ceilingOf(plan, node)) console.log('Выше потолка: сначала убери чужое и попутное, осталось больше — объясни в отчёте.');
+}
+
+// A node too big to review becomes several. The new nodes, their cards and nodes/<id>/split.json
+// come first, by the planner's section «Разбиение узла»; this only puts them into the plan in the
+// node's place. The node's branch and worktree stay: the new nodes take what fits them from there.
+function split(dir, [id]) {
+  const plan = loadPlan(dir);
+  const node = findNode(plan, id);
+  const file = path.join(dir, 'nodes', id, 'split.json');
+  if (!fs.existsSync(file)) refuse(`нет nodes/${id}/split.json: сначала новые узлы по разделу «Разбиение узла» в planner.md`);
+  let parts;
+  try {
+    parts = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    refuse(`nodes/${id}/split.json: ${error.message}`);
+  }
+  if (!Array.isArray(parts) || parts.length < 2 || !parts.every((part) => part && typeof part.id === 'string')) refuse(`nodes/${id}/split.json: нужен список хотя бы из двух узлов с id`);
+  const taken = parts.filter((part) => plan.nodes.some((one) => one.id === part.id)).map((part) => part.id);
+  if (taken.length) refuse(`такие узлы в плане уже есть: ${taken.join(', ')}`);
+  const into = parts.map((part) => part.id);
+  // The children hang on what nothing new depends on; a new node with no parents takes the old ones.
+  const leaves = into.filter((one) => !parts.some((part) => (part.parents || []).includes(one)));
+  const planFile = path.join(dir, 'plan.json');
+  const original = fs.readFileSync(planFile, 'utf8');
+  const put = (text) => {
+    fs.writeFileSync(`${planFile}.tmp`, text);
+    fs.renameSync(`${planFile}.tmp`, planFile);
+  };
+  withState(dir, (state) => {
+    const entry = entryOf(state, id);
+    if (['running', ...ACCEPTED].includes(entry.status)) refuse(`узел ${id} ${STATUS[entry.status]}: разбить можно узел не в работе и не принятый${entry.status === 'running' ? `. Сначала stop ${id}` : ''}`);
+    if (entry.refreshing) refuse(`узел ${id} обновляется от родителя: подожди, пока run его проверит`);
+    const started = plan.nodes.filter((one) => (one.parents || []).includes(id) && entryOf(state, one.id).run).map((one) => one.id);
+    if (started.length) refuse(`потомки узла уже начали работу на его коде: ${started.join(', ')}. Их тоже придётся переделать — реши с владельцем`);
+    const raw = JSON.parse(original);
+    raw.nodes = raw.nodes.flatMap((one) => {
+      if (one.id === id) return parts.map((part) => ({ ...part, parents: (part.parents || []).length ? part.parents : [...(node.parents || [])] }));
+      if (!(one.parents || []).includes(id)) return [one];
+      return [{ ...one, parents: [...new Set(one.parents.flatMap((parent) => (parent === id ? leaves : [parent])))] }];
+    });
+    raw.split = [...(raw.split || []), { id, into, branch: branchOf(plan, id) }];
+    put(`${JSON.stringify(raw, null, 2)}\n`);
+    const problems = checkPlan(dir);
+    if (problems.length) {
+      put(original);
+      refuse(`план после разбиения не годится, ничего не поменял:\n${problems.map((line) => `- ${line}`).join('\n')}`);
+    }
+    delete state.nodes[id];
+  });
+  console.log(`epic: узел ${id} разбит на ${into.join(', ')}. Черновик — ветка ${branchOf(plan, id)} в ${path.relative(dir, worktreeOf(dir, id))}: новые узлы берут оттуда то, что относится к ним`);
+  hintRun(dir);
 }
 
 // The cards for people: the owner copies them into a task manager.
@@ -356,6 +410,7 @@ const COMMANDS = {
   mr: moveOn('accepted', 'mr'),
   merged: moveOn('mr', 'merged'),
   size,
+  split,
   tasks,
   decisions,
   affected,

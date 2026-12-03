@@ -5,6 +5,8 @@
   "branch_prefix": "epic/participants",
   "parallel": 2,
   "max_lines": 4000,
+  "first_nodes": 3,
+  "first_max_lines": 1500,
   "nodes": [
     { "id": "list", "title": "Список участников, заводит флаг", "parents": [], "estimate": 1800 },
     { "id": "add", "title": "Добавление участника из списка", "parents": ["list"], "estimate": 2500 },

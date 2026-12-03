@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { command, outcome } from './agents.mjs';
 import { appeared, baseRef, branchGone, branchOf, buildBase, commitWork, conflicts, dirty, dropMerge, endMerge, hasMarkers, hasWorktree, isStale, mergeHead, mergeParent, prepareWorktree, sizeOf, unlock, untracked, worktreeOf } from './branches.mjs';
-import { EpicError, firstLine, git, order, readIf } from './plan.mjs';
+import { EpicError, ceilingOf, firstLine, git, order, readIf } from './plan.mjs';
 import { ACCEPTED, SETTLED, STATUS, endSessions, entryOf, held, helperAlive, helperMark, processes, readState, sameAgent, sessionAlive, withState } from './state.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -231,7 +231,7 @@ function settle(dir, plan, node, entry) {
     return { status: 'stuck', note: why.join('; ') };
   }
   const lines = sizeOf(dir, plan, node, entry.installed);
-  return { status: 'ready', lines, note: lines.code > plan.max_lines ? `выше потолка: ${lines.code} строк кода при оценке ${node.estimate}` : '' };
+  return { status: 'ready', lines, note: lines.code > ceilingOf(plan, node) ? `выше потолка ${ceilingOf(plan, node)}: ${lines.code} строк кода при оценке ${node.estimate}` : '' };
 }
 
 // The message for the script's commit; what stands there in its place is not one.

@@ -150,7 +150,11 @@ describe('diff', () => {
     remove(repo, 'packages/same/package.json');
     try {
       const out = ok(repo, 'parent', '--worktree');
-      assert.match(out, /коммитов 1 · с незакоммиченным\n/);
+      assert.match(out, /коммитов 1 · не в коммите файлов: 2\n/);
+      assert.match(out, / {2}M {2}\+1 −1 {2}packages\/web\/package\.json {2}\(не в коммите\)\n/);
+      const committed = ok(repo, 'parent', '--committed');
+      assert.match(committed, /коммитов 1 · только закоммиченное\n/);
+      assert.doesNotMatch(committed, /не в коммите/);
       assert.match(out, /packages\/web\/package\.json: − bump · ~ keep 1 → 3 · − left\n/);
       assert.match(out, /packages\/same\/package\.json: − keep\n/);
     } finally {
@@ -266,6 +270,7 @@ describe('diff: the page', () => {
     write(repo, 'packages/app/src/gone.ts', 'export {};\n');
     write(repo, 'packages/app/src/fmt.ts', 'export const a = 1;\n');
     write(repo, 'packages/app/src/mixed.ts', 'a();\nb();\n');
+    write(repo, 'packages/app/src/moved.ts', 'export const moved = 1;\nexport const kept = 2;\n');
     commitOk(repo, 'chore: packages');
     git(repo, ['checkout', '-q', '-b', 'feat/page']);
     const files = {
@@ -295,6 +300,10 @@ describe('diff: the page', () => {
     };
     for (const [file, text] of Object.entries(files)) write(repo, file, text);
     remove(repo, 'packages/app/src/gone.ts');
+    remove(repo, 'packages/app/src/moved.ts');
+    write(repo, 'packages/app/src/moved2.ts', 'export const moved = 1;\nexport const kept = 2;\n');
+    fs.writeFileSync(path.join(repo, 'packages/app/logo.bin'), Buffer.from([0, 1, 2, 0]));
+    write(repo, 'packages/app/tab\tname.txt', 'tab\n');
     commitOk(repo, 'feat: page');
     return repo;
   }
@@ -328,17 +337,42 @@ describe('diff: the page', () => {
     assert.doesNotMatch(by['packages/app/src/fmt.ts'].wpatch, /^@@/m);
     assert.match(by['packages/app/src/mixed.ts'].wpatch, /^-b\(\);\n\+c\(\);$/m);
     assert.doesNotMatch(by['packages/app/src/mixed.ts'].wpatch, /^[-+]\s*a\(\)/m);
+    // The commits of the branch, each with its own files and diffs, under the same --exclude.
+    assert.equal(data.history.length, 1);
+    const [one] = data.history;
+    assert.equal(one.subject, 'feat: page');
+    assert.match(one.sha, /^[0-9a-f]{7}$/);
+    const at = Object.fromEntries(one.files.map((f) => [f.file, f]));
+    assert.ok(!at['README.md']);
+    assert.match(at['packages/app/src/moved2.ts'].patch, /^rename to packages\/app\/src\/moved2\.ts$/m);
+    assert.match(at['packages/app/src/gone.ts'].patch, /^--- a\/packages\/app\/src\/gone\.ts$/m);
+    assert.match(at['packages/app/logo.bin'].patch, /^Binary files /m);
+    assert.match(at['packages/app/src/view/View.tsx'].patch, /^\+import \{ Model \}/m);
+    assert.equal(at['packages/app/tab\tname.txt'].patch, '');
+    assert.equal(at['packages/app/src/view/View.tsx'].module, 'packages/app/src/view');
+    assert.notEqual(at['packages/app/src/view/View.tsx'].id, view.id);
   });
 
   test('uncommitted files are read from the disk, and the page says how the target was chosen', () => {
     const repo = linkedRepo();
     write(repo, 'packages/app/src/index.ts', "export * from './store/model';\n");
     remove(repo, 'packages/bare/package.json'); // still in the index, gone from the disk
-    const { data } = page(repo, '--worktree');
+    write(repo, 'packages/app/src/fresh.ts', "import { Model } from './store/model';\n");
+    fs.writeFileSync(path.join(repo, 'packages/app/fresh.bin'), Buffer.from([0, 1, 2, 0]));
+    const { data } = page(repo);
     assert.match(data.why, /^Цель выбрана сама, ближайшая ветка/);
     assert.equal(data.worktree, true);
     assert.equal(data.shownKinds.length, 9);
     assert.deepEqual(data.files.find((f) => f.file === 'packages/app/src/index.ts').uses, ['packages/app/src/store/model.ts']);
+    // New files git does not track yet are changes too, marked as not committed.
+    const fresh = data.files.find((f) => f.file === 'packages/app/src/fresh.ts');
+    assert.deepEqual([fresh.status, fresh.added, fresh.untracked, fresh.uncommitted], ['A', 1, true, true]);
+    assert.match(fresh.patch, /^\+\+\+ b\/packages\/app\/src\/fresh\.ts$/m);
+    assert.deepEqual(fresh.uses, ['packages/app/src/store/model.ts']);
+    assert.equal(data.files.find((f) => f.file === 'packages/app/fresh.bin').added, 0);
+    assert.equal(data.files.find((f) => f.file === 'packages/app/src/index.ts').uncommitted, true);
+    assert.equal(data.files.find((f) => f.file === 'packages/app/src/view/View.tsx').uncommitted, undefined);
+    assert.equal(data.uncommitted, 4);
   });
 });
 
@@ -350,6 +384,8 @@ describe('diff: --watch', () => {
   // Waits until the output of the child says what is expected, for up to 20 seconds.
   function watching(cwd, ...args) {
     const child = spawn(process.execPath, [SCRIPT, '--watch', ...args], { cwd, env });
+    // A failed check must not leave it running: the test run would wait for it forever.
+    after(() => child.kill('SIGKILL'));
     let out = '';
     let err = '';
     child.stdout.on('data', (chunk) => (out += chunk));
@@ -367,7 +403,7 @@ describe('diff: --watch', () => {
     git(repo, ['checkout', '-q', '-b', 'feat/watch']);
     write(repo, 'src/a.js', 'a\n');
     commitOk(repo, 'feat: a');
-    const run = watching(repo, 'main');
+    const run = watching(repo, 'main', '--committed');
     await run.until((out) => /Слежу за веткой: страница обновится сама после коммита\. Ctrl\+C/.test(out));
     const file = /Страница: (.+)\n/.exec(run.out())[1];
     const data = () => JSON.parse(/<script id="data" type="application\/json">(.*)<\/script>/.exec(fs.readFileSync(file, 'utf8'))[1]);
@@ -393,10 +429,12 @@ describe('diff: --watch', () => {
     git(repo, ['checkout', '-q', '-b', 'feat/edit']);
     write(repo, 'src/a.js', 'a\n');
     commitOk(repo, 'feat: a');
-    const run = watching(repo, 'main', '--worktree');
+    const run = watching(repo, 'main');
     await run.until((out) => /после коммита или правки/.test(out));
     write(repo, 'src/a.js', 'a\nedit\n');
-    await run.until((out) => /страница обновлена/.test(out));
+    await run.until((out) => (out.match(/страница обновлена/g) || []).length === 1);
+    write(repo, 'src/new.js', 'new\n');
+    await run.until((out) => (out.match(/страница обновлена/g) || []).length === 2);
     run.child.kill('SIGINT');
     assert.equal(await run.exit, 0);
     const wrong = watching(repo, 'nope');

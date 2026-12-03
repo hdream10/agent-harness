@@ -31,8 +31,21 @@ export function readIf(file) {
 }
 
 export function loadPlan(dir) {
-  return { parallel: 2, max_lines: 4000, ...JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8')) };
+  return { parallel: 2, max_lines: 4000, first_nodes: 3, first_max_lines: 1500, ...JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8')) };
 }
+
+// The ceiling of a node in lines of code. The first nodes set the architecture and the way the rest
+// will go: they stay small, so the owner checks that way before the other nodes follow it.
+export function ceilingOf(plan, node) {
+  let first = [];
+  try {
+    first = order(plan).slice(0, plan.first_nodes).map((one) => one.node.id);
+  } catch {
+    // a cycle: reported by the check, every node gets the common ceiling meanwhile
+  }
+  return first.includes(node.id) ? Math.min(plan.first_max_lines, plan.max_lines) : plan.max_lines;
+}
+export const ceilingNote = (plan) => `потолок ${plan.max_lines}, у первых ${plan.first_nodes} — ${Math.min(plan.first_max_lines, plan.max_lines)}`;
 
 export function findNode(plan, id) {
   return plan.nodes.find((node) => node.id === id) || refuse(`в плане нет узла ${id}`);
@@ -163,7 +176,8 @@ export function checkPlan(dir) {
   }
   const problems = [];
   for (const field of ['name', 'repo', 'base', 'branch_prefix']) if (!plan[field]) problems.push(`plan.json: нет поля ${field}`);
-  for (const field of ['parallel', 'max_lines']) if (!(Number.isInteger(plan[field]) && plan[field] > 0)) problems.push(`plan.json: ${field} — целое больше нуля`);
+  for (const field of ['parallel', 'max_lines', 'first_max_lines']) if (!(Number.isInteger(plan[field]) && plan[field] > 0)) problems.push(`plan.json: ${field} — целое больше нуля`);
+  if (!(Number.isInteger(plan.first_nodes) && plan.first_nodes >= 0)) problems.push('plan.json: first_nodes — целое, ноль или больше');
   if (plan.repo && plan.base && !git(plan.repo, ['rev-parse', '--verify', '-q', `${plan.base}^{commit}`]).ok) problems.push(`plan.json: в ${plan.repo} нет ${plan.base}`);
   if (!Array.isArray(plan.nodes) || !plan.nodes.length) return [...problems, 'plan.json: нет узлов'];
   const ids = new Set();
@@ -175,8 +189,9 @@ export function checkPlan(dir) {
   for (const node of plan.nodes) {
     for (const parent of node.parents || []) if (!ids.has(parent)) problems.push(`узел ${node.id}: нет родителя ${parent}`);
     if (!(node.estimate > 0)) problems.push(`узел ${node.id}: нет оценки estimate`);
-    else if (node.estimate > plan.max_lines && !node.indivisible) {
-      problems.push(`узел ${node.id}: оценка ${node.estimate} выше потолка ${plan.max_lines} — режь на срезы мельче или укажи indivisible с причиной`);
+    else if (node.estimate > ceilingOf(plan, node) && !node.indivisible) {
+      const first = ceilingOf(plan, node) < plan.max_lines ? ` (у первых ${plan.first_nodes} узлов: на них владелец проверяет архитектуру)` : '';
+      problems.push(`узел ${node.id}: оценка ${node.estimate} выше потолка ${ceilingOf(plan, node)}${first} — режь на срезы мельче или укажи indivisible с причиной`);
     }
     problems.push(...checkCard(dir, node));
   }

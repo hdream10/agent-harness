@@ -88,7 +88,7 @@ describe('epic', { concurrency: 4 }, () => {
     assert.doesNotMatch(prompt, /^Замечания:/m);
 
     assert.deepEqual(e.entry('launch').lines, { code: 10, tests: 0, other: 0 });
-    assert.match(res.out, /launch\s+к приёмке\s+срез launch · код 10, тесты 0 · от list, add · выше потолка: 10 строк кода при оценке 5/);
+    assert.match(res.out, /launch\s+к приёмке\s+срез launch · код 10, тесты 0 · от list, add · выше потолка 8: 10 строк кода при оценке 5/);
     assert.match(res.out, /Можно принимать: base\n/);
     assert.match(res.out, /≈ \$1\.25/);
     assert.match(res.out, /скрипт не идёт/);
@@ -243,7 +243,7 @@ describe('epic', { concurrency: 4 }, () => {
     write(e.wt('list'), 'src/extra.js', 'a\nb\nc\n');
     write(e.wt('list'), 'tests/extra.test.js', 'x\n');
     write(e.wt('list'), 'empty.js', '');
-    assert.match(await e.ok('size', 'list'), /^код 13 \(потолок 4000, оценка 100\) · тесты 1 · прочее 0\n$/);
+    assert.match(await e.ok('size', 'list'), /^код 13 \(потолок 1500, оценка 100\) · тесты 1 · прочее 0\n$/);
     write(e.wt('list'), 'src/big.js', 'x\n'.repeat(4000));
     assert.match(await e.ok('size', 'list'), /Выше потолка: сначала убери чужое/);
   });
