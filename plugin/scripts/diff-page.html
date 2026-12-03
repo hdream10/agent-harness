@@ -70,6 +70,7 @@ aside h3:first-child { margin-top: 0; }
 .presets button { font-size: 13px; padding: 3px 10px; }
 input[type=search] { width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; }
 .opt { display: flex; gap: 8px; align-items: center; font-size: 13px; margin: 10px 0 6px; color: var(--muted); cursor: pointer; }
+.opt.links { display: block; cursor: default; line-height: 1.7; }
 .tree { font-size: 13.5px; }
 .tree .dir, .tree .file { display: flex; gap: 7px; align-items: center; padding: 3px 6px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
 .tree .dir { color: var(--muted); }
@@ -212,11 +213,11 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
     <h3>Что показывать</h3>
     <div class="kinds" id="kinds"></div>
     <div class="presets"><button id="only-code">Только код</button><button id="all-kinds">Всё</button></div>
-    <label class="opt"><input type="checkbox" id="hide-format"> скрыть файлы, где менялись только пробелы <span id="format-count"></span></label>
+    <label class="opt"><input type="checkbox" id="hide-format"><span>скрыть файлы, где менялись только пробелы <span id="format-count"></span></span></label>
     <h3>Файлы</h3>
     <input type="search" id="search" placeholder="Фильтр по пути">
     <label class="opt"><input type="checkbox" id="hide-viewed"> скрыть просмотренные</label>
-    <div class="opt">просмотренные: <a id="open-viewed">развернуть</a> · <a id="close-viewed">свернуть</a> · <a id="clear-viewed">снять все отметки</a></div>
+    <div class="opt links">Просмотренные: <a id="open-viewed">развернуть</a> · <a id="close-viewed">свернуть</a> · <a id="clear-viewed">снять отметки</a></div>
     <div class="hidden-note" id="hidden-note">Скрыто из диффа папок: <span id="hidden-count"></span> · <a id="unhide">вернуть все</a></div>
     <div class="tree" id="tree"></div>
     <div class="keys"><kbd>j</kbd> <kbd>k</kbd> следующий и прошлый файл<br><kbd>v</kbd> просмотрено · <kbd>x</kbd> свернуть · <kbd>[</kbd> панель</div>
