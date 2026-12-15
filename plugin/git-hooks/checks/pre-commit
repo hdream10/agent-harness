@@ -3,6 +3,7 @@
 # Usage: pre-commit                  staged changes against HEAD (the git hook)
 #        pre-commit --range OLD NEW  an already committed range (agent-side fallback)
 . "$(dirname -- "$0")/lib.sh"
+harness_throwaway_repo && exit 0
 
 if [ "${1:-}" = --range ]; then
   H_OLD=$2

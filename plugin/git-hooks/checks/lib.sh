@@ -31,6 +31,18 @@ harness_local_target() {
   [ -d "$1" ]
 }
 
+# A throwaway repository of a project test: its .git in the temp directory and no remote.
+# Commits there are fixtures, not work, so the commit checks stand aside. Worktrees and
+# clones of real projects keep them; pre-push never asks. HARNESS_HOOKS_IN_TEMP=1 keeps them too.
+harness_throwaway_repo() {
+  [ "${HARNESS_HOOKS_IN_TEMP:-}" != 1 ] || return 1
+  [ -z "$(git remote 2>/dev/null)" ] || return 1
+  _h_git=$(CDPATH='' cd -- "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) || return 1
+  _h_tmp=$(CDPATH='' cd -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || return 1
+  case "$_h_git/" in "${_h_tmp%/}/"*) return 0 ;; esac
+  return 1
+}
+
 _harness_listed() {
   tr ', ' '\n\n' | grep -qxF -e all -e "$1"
 }

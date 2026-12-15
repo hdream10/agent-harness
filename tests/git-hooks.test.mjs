@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, describe, test } from 'node:test';
-import { agentMarkers, cleanup, commit, commitOk, git, newDir, newRemotePair, newRepo, rebaseFeature, remove, write } from './helpers.mjs';
+import { agentMarkers, cleanup, commit, commitOk, git, hooksDir, newDir, newRemotePair, newRepo, rebaseFeature, remove, write } from './helpers.mjs';
 
 after(cleanup);
 
@@ -484,5 +484,48 @@ describe('dispatcher keeps the repository hooks alive', () => {
     write(repo, 'a.txt', 'a\n');
     passed(commit(repo));
     assert.ok(fs.existsSync(path.join(repo, '.git/post-ran')));
+  });
+});
+
+describe('throwaway repositories of project tests', () => {
+  // The hooks see `temp` as the temp directory; everything else lies outside it.
+  const temp = newDir('temp');
+  const inTemp = { TMPDIR: temp, HARNESS_HOOKS_IN_TEMP: '' };
+
+  function tempRepo() {
+    const repo = fs.mkdtempSync(path.join(temp, 'fixture-'));
+    git(repo, ['init', '-q', '-b', 'main']);
+    for (const [key, value] of [['user.email', 'dev@example.com'], ['user.name', 'Dev'], ['core.hooksPath', hooksDir]]) {
+      git(repo, ['config', key, value]);
+    }
+    return repo;
+  }
+
+  test('a repository in the temp directory without a remote is not checked, its own hook still runs', () => {
+    const repo = tempRepo();
+    fs.mkdirSync(path.join(repo, '.git/hooks'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.git/hooks/pre-commit'), '#!/bin/sh\necho ran > "$(git rev-parse --git-dir)/local-ran"\n', { mode: 0o755 });
+    write(repo, '.env', 'A=1\n');
+    passed(commit(repo, 'feat: fixture', inTemp));
+    assert.ok(fs.existsSync(path.join(repo, '.git/local-ran')));
+  });
+
+  test('a remote, a repository outside the temp directory or the opt-in keep the checks', () => {
+    const repo = tempRepo();
+    write(repo, '.env', 'A=1\n');
+    blocked(commit(repo, 'feat: fixture', { ...inTemp, HARNESS_HOOKS_IN_TEMP: '1' }), 'protected');
+    git(repo, ['remote', 'add', 'origin', 'https://example.com/x.git']);
+    blocked(commit(repo, 'feat: fixture', inTemp), 'protected');
+    const outside = newRepo();
+    write(outside, '.env', 'A=1\n');
+    blocked(commit(outside, 'feat: env', inTemp), 'protected');
+  });
+
+  test('a worktree of a real repository placed in the temp directory is checked', () => {
+    const main = newRepo();
+    const tree = path.join(temp, 'tree');
+    git(main, ['worktree', 'add', '-q', '-b', 'feature/x', tree]);
+    write(tree, '.env', 'A=1\n');
+    blocked(commit(tree, 'feat: env', inTemp), 'protected');
   });
 });

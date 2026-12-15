@@ -28,6 +28,9 @@ for (const name of ['HARNESS_ALLOW', ...agentMarkers]) delete baseEnv[name];
 // The usage journal must not read the real sessions of whoever runs the tests.
 for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'HARNESS_HOME']) delete baseEnv[name];
 baseEnv.HARNESS_JOURNAL = 'off';
+// The test repositories live in the temp directory, where the hooks would otherwise stand aside.
+baseEnv.HARNESS_HOOKS_IN_TEMP = '1';
+process.env.HARNESS_HOOKS_IN_TEMP = '1';
 // In-process calls (guard, installer helpers) must see the same isolated git config.
 Object.assign(process.env, { HOME: fakeHome, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' });
 delete process.env.HARNESS_ALLOW;

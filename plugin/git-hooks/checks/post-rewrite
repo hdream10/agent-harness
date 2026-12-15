@@ -4,6 +4,7 @@
 # reviewer has seen. Changes are compared without context, so a clean replay is silent.
 # Usage: post-rewrite <rebase|amend>, with "<old> <new>" pairs on stdin.
 . "$(dirname -- "$0")/lib.sh"
+harness_throwaway_repo && exit 0
 
 [ "${1:-}" = rebase ] || exit 0
 harness_agent_session || exit 0
