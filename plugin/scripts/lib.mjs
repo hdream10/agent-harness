@@ -63,6 +63,14 @@ export function protectedMatcher(cwd) {
   return (relPath) => !except.some((re) => re.test(relPath)) && deny.some((re) => re.test(relPath));
 }
 
+// Files of a plan a plan reviewer has to see: the layout of OpenSpec, and what the
+// repository names itself: git config --add harness.plans '<glob>'
+export function planMatcher(cwd) {
+  const extra = (gitOut(['config', '--get-all', 'harness.plans'], cwd) || '').split('\n').filter(Boolean);
+  const globs = ['openspec/changes/*', '*/openspec/changes/*', ...extra].map(globToRegExp);
+  return (relPath) => globs.some((re) => re.test(relPath));
+}
+
 // The commit-message patterns, without the line-start anchor: in a shell command the
 // trailer may sit in the middle of a line (-m "..." -m "Co-Authored-By: ...").
 export function aiSignatureRegexes() {
@@ -129,13 +137,16 @@ export function repoState(cwd) {
 // Files that differ between the commit `since` and the working tree, untracked included.
 // What the session itself changed: uncommitted work and the commits made after `from`
 // (ms). Commits that arrived with a branch update - a fast-forward, a merge of the fresh
-// default branch - are older than the session and are not its work. Without `from`
-// everything between `since` and the working tree counts.
+// default branch - are older than the session and are not its work. Nor is what a rebase
+// put the branch onto, however fresh: HEAD's own log names every such base. Guessing by
+// the remote branches would not do: a pushed branch stacked on this one holds its commits.
+// Without `from` everything between `since` and the working tree counts.
 export function changedSince(state, since, cwd, from) {
   if (!since || since === 'none') return [...state.untracked];
   if (!Number.isFinite(from)) return [...new Set([...gitList(['diff', '--name-only', '-z', since], cwd), ...state.untracked])];
   const uncommitted = gitList(['diff', '--name-only', '-z', 'HEAD'], cwd);
-  const own = gitList(['log', '--no-merges', '--name-only', '--format=', '-z', `--since=@${Math.floor(from / 1000)}`, `${since}..HEAD`], cwd);
+  const bases = gitList(['reflog', 'show', '--format=%H %gs', 'HEAD'], cwd).filter((entry) => /^\S+ .*rebase.*: checkout /.test(entry)).map((entry) => entry.split(' ')[0]);
+  const own = gitList(['log', '--no-merges', '--name-only', '--format=', '-z', `--since=@${Math.floor(from / 1000)}`, `${since}..HEAD`, '--not', ...new Set(bases)], cwd);
   return [...new Set([...uncommitted, ...own, ...state.untracked])];
 }
 

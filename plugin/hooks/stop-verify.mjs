@@ -3,8 +3,32 @@
 // the current state has not passed verify, the agent is sent back once.
 // The second stop always passes, so an agent that stops to ask a question is not trapped.
 // A session that waits for the agents it started is not handing in: it is left alone.
+// The same stop reminds of the review: a change wider than two code files that no reviewer
+// of the harness looked at, and a changed plan no plan reviewer replayed on the code.
+// Each reminder comes once per state of the code: an agent that only answers questions is
+// not told the same thing after every reply.
 
-import { changedSince, onlyDocs, readState, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { kindOf } from '../scripts/diff.mjs';
+import { changedSince, harnessDir, onlyDocs, planMatcher, readState, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
+
+// The always-on rules send anything wider to the flow, and the flow ends in a review.
+const SMALL_CHANGE = 2;
+const roleName = (role) => `harness${process.argv.includes('codex') ? '-' : ':'}${role}`;
+
+// How the record of a session shows that a role ran: the Agent call of Claude Code, the
+// spawn_agent call of Codex. Text that only mentions the role is quoted differently there.
+// Without a readable record there is no telling, and the hook does not guess.
+let record;
+function ran(role, transcript) {
+  try {
+    record ??= fs.readFileSync(String(transcript), 'utf8');
+  } catch {
+    return true;
+  }
+  return new RegExp(`"subagent_type":"harness:${role}"|"name":"spawn_agent".*\\\\"agent_type\\\\":\\\\"harness-${role}\\\\"`).test(record);
+}
 
 function allow() {
   process.stdout.write('{}');
@@ -24,24 +48,55 @@ try {
   const state = repoState(cwd);
   if (!state || state.head === 'none') allow();
 
-  const [snapshot] = readState(state, `session-${String(event.session_id || '').replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
+  const session = `session-${String(event.session_id || '').replace(/[^A-Za-z0-9_-]/g, '_')}`;
+  const [snapshot] = readState(state, `${session}.json`);
   if (!snapshot) allow();
   const start = JSON.parse(snapshot);
   if (start.hash === state.hash) allow();
 
-  if (readState(state, 'verified').some((stamp) => stamp.trim() === state.hash)) allow();
-
   const changed = changedSince(state, start.head, cwd, start.at);
-  if (!changed.length || onlyDocs(changed)) allow();
+  const isPlan = planMatcher(cwd);
+  const plans = changed.filter(isPlan);
+  const code = changed.length > 0 && !onlyDocs(changed);
+  if (!code && !plans.length) allow();
+
+  // What this session was already told about this very state of the code.
+  const told = (about) => readState(state, `${session}.${about}`).some((hash) => hash === state.hash);
+  const asks = [];
+  const remembered = [];
+  if (code && !readState(state, 'verified').some((stamp) => stamp.trim() === state.hash) && !told('verify')) {
+    remembered.push('verify');
+    asks.push(
+      `Проверки на текущем состоянии не проходили: запусти ${verifyCommand()} и покажи результат. ` +
+        `Проверка упала на окружении, а не на коде — это не блокер: поставь зависимости сам (${verifyCommand()} --install) и запусти её снова.`,
+    );
+  }
+  const wide = changed.filter((file) => kindOf(file) === 'code' && !isPlan(file)).length > SMALL_CHANGE;
+  if (wide && !told('review') && !ran('reviewer', event.transcript_path)) {
+    remembered.push('review');
+    asks.push(
+      `Изменение шире двух файлов кода, а ревьюер harness в этой сессии не запускался. Ревью обязательно: отдай дифф и требования роли ${roleName('reviewer')} и разбери находки. ` +
+        'Собственный просмотр и другие скиллы ревью его не заменяют.',
+    );
+  }
+  if (plans.length && !told('plan') && !ran('plan-reviewer', event.transcript_path)) {
+    remembered.push('plan');
+    asks.push(`План менялся, а его ревью по коду в этой сессии не запускалось: отдай план и требования роли ${roleName('plan-reviewer')} и разбери находки до передачи плана людям.`);
+  }
+  if (!asks.length) allow();
+  try {
+    const dir = harnessDir(state);
+    for (const about of remembered) fs.writeFileSync(path.join(dir, `${session}.${about}`), state.hash);
+    /* node:coverage disable */ // no state folder is writable: the reminder only comes again
+  } catch {
+    // nothing to remember it in
+  }
+  /* node:coverage enable */
 
   process.stdout.write(
     JSON.stringify({
       decision: 'block',
-      reason:
-        `harness: в этой сессии менялся код (файлов: ${changed.length}), а проверки на текущем состоянии не проходили. ` +
-        `Запусти ${verifyCommand()} и покажи результат. ` +
-        `Проверка упала на окружении, а не на коде — это не блокер: поставь зависимости сам (${verifyCommand()} --install) и запусти её снова. ` +
-        'Если ты не сдаёшь работу, а останавливаешься с вопросом или блокером, скажи это прямо и остановись.',
+      reason: `harness: в этой сессии ${code ? 'менялся код' : 'менялся план'} (файлов: ${changed.length}). ${asks.join(' ')} Если ты не сдаёшь работу, а останавливаешься с вопросом или блокером, скажи это прямо и остановись.`,
     }),
   );
 } catch {

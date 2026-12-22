@@ -271,6 +271,22 @@ describe('session start, verify and the stop hook', () => {
     assert.deepEqual(stop(repo, 's1', { stop_hook_active: true }), {});
   });
 
+  // Seen in a stage session: the owner asked three questions, the agent answered in words,
+  // and after every answer it was told to run verify on the code it had not touched.
+  test('the same state of the code is reminded of once, new code again', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.deepEqual(stop(repo, 's1'), {});
+    // another session in the same folder was told nothing yet
+    start(repo, 's2');
+    write(repo, 'src/b.js', 'module.exports = 1;\n');
+    assert.equal(stop(repo, 's2').decision, 'block');
+    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.deepEqual(stop(repo, 's1'), {});
+  });
+
   test('a passing verify clears the block, a later edit brings it back', () => {
     const repo = project();
     start(repo, 's1');
@@ -516,7 +532,12 @@ describe('session start, verify and the stop hook', () => {
     const repo = project();
     start(repo, 's1');
     write(repo, 'src/a.js', 'module.exports = 1;\n');
-    const tasks = (...list) => stop(repo, 's1', { background_tasks: list });
+    // every stop meets new code: the same state is not reminded of twice
+    let edit = 1;
+    const tasks = (...list) => {
+      write(repo, 'src/a.js', `module.exports = ${(edit += 1)};\n`);
+      return stop(repo, 's1', { background_tasks: list });
+    };
     assert.deepEqual(tasks({ id: 't1', type: 'subagent', status: 'running', agent_type: 'harness:developer' }), {});
     assert.deepEqual(tasks({ id: 't1', type: 'shell', status: 'running', command: 'yarn dev' }, { id: 't2', type: 'workflow', status: 'running' }), {});
     // nothing that would wake the session: this stop is a hand-in
@@ -540,8 +561,162 @@ describe('session start, verify and the stop hook', () => {
     const blocked = stop(repo, 's1');
     assert.equal(blocked.decision, 'block');
     assert.match(blocked.reason, /файлов: 1\)/);
+    write(repo, 'src/own.js', 'module.exports = 2;\n');
     commitOk(repo, 'feat: own');
     assert.match(stop(repo, 's1').reason, /файлов: 1\)/);
+  });
+
+  // The record of a session, as the hook reads it.
+  const record = (...lines) => {
+    const file = path.join(newDir(), 'session.jsonl');
+    fs.writeFileSync(file, lines.map((line) => `${line}\n`).join(''));
+    return file;
+  };
+  const agentCall = (role) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: role, prompt: 'Работай по карточке.' } }] } });
+  const spawnCall = (role) => JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', namespace: 'collaboration', arguments: JSON.stringify({ task_name: 'r', agent_type: role }) } });
+  const talk = (text) => JSON.stringify({ type: 'user', message: { content: text } });
+  const stopCodex = (repo, extra) => JSON.parse(runScript('hooks/stop-verify.mjs', ['--host', 'codex'], { cwd: repo, input: { session_id: 's1', cwd: repo, ...extra } }).stdout);
+
+  // Seen on five stages of one feature: a session wrote the code and the tests, checked itself
+  // and handed in with a green verify. No reviewer of the harness ever saw the change.
+  describe('a wide change no reviewer looked at', () => {
+    function wide(files = ['src/a.js', 'src/b.js', 'src/c.js']) {
+      const repo = project();
+      start(repo, 's1');
+      for (const file of files) write(repo, file, 'module.exports = 1;\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      return repo;
+    }
+
+    test('verify is green, the reviewer never ran: sent back for the review, once per state of the code', () => {
+      const repo = wide();
+      const transcript = record(agentCall('harness:developer'), talk('роль "subagent_type":"harness:reviewer" только упомянута в тексте'));
+      const blocked = stop(repo, 's1', { transcript_path: transcript });
+      assert.equal(blocked.decision, 'block');
+      assert.match(blocked.reason, /файлов: 3\)/);
+      assert.match(blocked.reason, /Ревью обязательно: отдай дифф и требования роли harness:reviewer/);
+      assert.doesNotMatch(blocked.reason, /verify\.mjs/);
+      // the same code, another stop: the agent answers a question and is left alone
+      assert.deepEqual(stop(repo, 's1', { transcript_path: transcript }), {});
+      // the code moved on: the reminder is back
+      write(repo, 'src/a.js', 'module.exports = 2;\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /harness:reviewer/);
+    });
+
+    test('neither verify nor the review: one message asks for both', () => {
+      const repo = wide();
+      write(repo, 'src/d.js', 'module.exports = 1;\n');
+      const blocked = stop(repo, 's1', { transcript_path: record(talk('готово')) });
+      assert.match(blocked.reason, /verify\.mjs" --install.*Ревью обязательно/);
+      assert.match(blocked.reason, /скажи это прямо и остановись\.$/);
+    });
+
+    test('the reviewer ran in the session: nothing to remind of', () => {
+      const repo = wide();
+      assert.deepEqual(stop(repo, 's1', { transcript_path: record(agentCall('harness:developer'), agentCall('harness:reviewer')) }), {});
+    });
+
+    test('Codex: the role is started by spawn_agent and is named with a hyphen', () => {
+      const repo = wide();
+      assert.deepEqual(stopCodex(repo, { transcript_path: record(spawnCall('harness-tester'), spawnCall('harness-reviewer')) }), {});
+      assert.match(stopCodex(repo, { transcript_path: record(spawnCall('harness-tester'), talk('agent_type harness-reviewer')) }).reason, /роли harness-reviewer /);
+    });
+
+    test('a small change, tests and docs around it do not count', () => {
+      const repo = wide(['src/a.js', 'src/b.js', 'tests/a.test.js', 'tests/b.test.js', 'docs/a.md', 'src/__fixtures__/a.js']);
+      assert.deepEqual(stop(repo, 's1', { transcript_path: record(talk('готово')) }), {});
+    });
+
+    test('no record of the session to read: the hook does not guess', () => {
+      const repo = wide();
+      assert.deepEqual(stop(repo, 's1'), {});
+      assert.deepEqual(stop(repo, 's1', { transcript_path: path.join(newDir(), 'gone.jsonl') }), {});
+    });
+  });
+
+  // Seen on a real plan: the agents checked that every remark was reflected in the text, and an
+  // outside architect found new holes three rounds in a row by replaying each decision on the code.
+  describe('a changed plan no plan reviewer replayed on the code', () => {
+    function planned(files = ['openspec/changes/rooms/design.md']) {
+      const repo = project();
+      start(repo, 's1');
+      for (const file of files) write(repo, file, 'v1\n');
+      return repo;
+    }
+
+    test('only the plan changed: sent back for the plan review, not for verify, once per state', () => {
+      const repo = planned(['openspec/changes/rooms/design.md', 'packages/app/openspec/changes/rooms/tasks.md', 'docs/notes.md']);
+      const transcript = record(agentCall('harness:reviewer'), talk('роль "subagent_type":"harness:plan-reviewer" только упомянута'));
+      const blocked = stop(repo, 's1', { transcript_path: transcript });
+      assert.equal(blocked.decision, 'block');
+      assert.match(blocked.reason, /менялся план \(файлов: 3\)\. План менялся, а его ревью по коду .* роли harness:plan-reviewer /);
+      assert.doesNotMatch(blocked.reason, /verify\.mjs|Ревью обязательно/);
+      assert.deepEqual(stop(repo, 's1', { transcript_path: transcript }), {});
+      write(repo, 'openspec/changes/rooms/design.md', 'v2\n');
+      assert.equal(stop(repo, 's1', { transcript_path: transcript }).decision, 'block');
+    });
+
+    test('the plan reviewer ran: the session may stop', () => {
+      const repo = planned();
+      assert.deepEqual(stop(repo, 's1', { transcript_path: record(agentCall('harness:plan-reviewer')) }), {});
+      assert.deepEqual(stopCodex(repo, { transcript_path: record(spawnCall('harness-plan-reviewer')) }), {});
+      write(repo, 'openspec/changes/rooms/design.md', 'v2\n');
+      assert.match(stopCodex(repo, { transcript_path: record(spawnCall('harness-reviewer')) }).reason, /роли harness-plan-reviewer /);
+    });
+
+    test('other docs are not a plan, the paths a repository names are', () => {
+      const repo = planned(['docs/plans/rooms.md', 'README.md']);
+      assert.deepEqual(stop(repo, 's1', { transcript_path: record(talk('готово')) }), {});
+      git(repo, ['config', '--add', 'harness.plans', 'docs/plans/*']);
+      git(repo, ['config', '--add', 'harness.plans', 'stages.yaml']);
+      assert.match(stop(repo, 's1', { transcript_path: record(talk('готово')) }).reason, /менялся план/);
+    });
+
+    test('code and the plan together: verify, the review and the plan review in one message', () => {
+      const repo = planned(['openspec/changes/rooms/stages.yaml', 'openspec/changes/rooms/more.yaml', 'src/a.js', 'src/b.js']);
+      const both = stop(repo, 's1', { transcript_path: record(talk('готово')) });
+      // a plan kept in yaml is not code for the reviewer of the diff
+      assert.match(both.reason, /менялся код \(файлов: 4\)\. Проверки .* План менялся/);
+      assert.doesNotMatch(both.reason, /Ревью обязательно/);
+      write(repo, 'src/c.js', 'module.exports = 1;\n');
+      assert.match(stop(repo, 's1', { transcript_path: record(agentCall('harness:plan-reviewer')) }).reason, /verify\.mjs.*Ревью обязательно.*скажи это прямо/);
+      // the plan reviewer does not stand in for the reviewer of the diff, nor the other way round
+      write(repo, 'src/c.js', 'module.exports = 2;\n');
+      assert.match(stop(repo, 's1', { transcript_path: record(agentCall('harness:reviewer')) }).reason, /verify\.mjs.*План менялся/);
+    });
+  });
+
+  // Seen in the stage sessions: a branch was moved onto the fresh remote branch of the stage
+  // before it, and the hook counted 1392 changed files where the session had touched a few.
+  test('what a rebase put the branch onto is not the session\'s change', () => {
+    const { repo } = newRemotePair();
+    write(repo, 'package.json', JSON.stringify({ name: 'x', scripts: { test: 'node -e "process.exit(0)"' } }));
+    commitOk(repo, 'chore: project', { HARNESS_ALLOW: 'deps' });
+    git(repo, ['checkout', '-q', '-b', 'stage-1']);
+    git(repo, ['push', '-q', 'origin', 'stage-1']);
+    git(repo, ['checkout', '-q', '-b', 'stage-2', 'origin/stage-1']);
+    write(repo, 'docs/plan.md', 'v1\n');
+    commitOk(repo, 'docs: plan');
+    start(repo, 's1');
+
+    // the others go on in stage-1 while the session runs
+    git(repo, ['checkout', '-q', 'stage-1']);
+    for (const name of ['a', 'b', 'c', 'd']) write(repo, `src/${name}.js`, 'module.exports = 0;\n');
+    commitOk(repo, 'feat: what the others did');
+    git(repo, ['push', '-q', 'origin', 'stage-1']);
+    git(repo, ['checkout', '-q', 'stage-2']);
+    assert.equal(git(repo, ['rebase', '-q', 'origin/stage-1']).status, 0);
+    assert.deepEqual(stop(repo, 's1'), {});
+    write(repo, 'docs/plan.md', 'v2\n');
+    commitOk(repo, 'docs: plan again');
+    assert.deepEqual(stop(repo, 's1'), {});
+
+    // its own commit stays its own when pushed, and when a pushed branch is stacked on it
+    write(repo, 'src/own.js', 'module.exports = 1;\n');
+    commitOk(repo, 'feat: own');
+    git(repo, ['push', '-q', 'origin', 'stage-2', 'stage-2:stage-3']);
+    assert.match(stop(repo, 's1').reason, /файлов: 2\)/);
   });
 
   test('a merge of the fresh default branch into a branch with own commits is not the session\'s change', () => {

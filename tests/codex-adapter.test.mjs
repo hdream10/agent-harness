@@ -24,9 +24,9 @@ describe('generated files', () => {
   const { target } = fakeUser();
   const result = install(target);
 
-  test('five spawned roles become TOML agents, the orchestrator stays the main session', () => {
-    assert.deepEqual(result.roles.sort(), ['architect', 'developer', 'reviewer', 'scout', 'tester']);
-    assert.deepEqual(fs.readdirSync(target.agents).sort(), ['harness-architect.toml', 'harness-developer.toml', 'harness-reviewer.toml', 'harness-scout.toml', 'harness-tester.toml']);
+  test('six spawned roles become TOML agents, the orchestrator stays the main session', () => {
+    assert.deepEqual(result.roles.sort(), ['architect', 'developer', 'plan-reviewer', 'reviewer', 'scout', 'tester']);
+    assert.deepEqual(fs.readdirSync(target.agents).sort(), ['harness-architect.toml', 'harness-developer.toml', 'harness-plan-reviewer.toml', 'harness-reviewer.toml', 'harness-scout.toml', 'harness-tester.toml']);
   });
 
   test('role files are valid TOML with the required keys', () => {
@@ -69,7 +69,7 @@ describe('generated files', () => {
       const text = read(file);
       assert.doesNotMatch(text, /\$\{CLAUDE_PLUGIN_ROOT\}/, file);
       assert.doesNotMatch(text, /\{\{VERIFY\}\}/, file);
-      assert.doesNotMatch(text, /harness:(flow|testing|review|verify|scout|architect|developer|tester|reviewer|external-review|docs-sync)\b/, file);
+      assert.doesNotMatch(text, /harness:(flow|testing|review|verify|scout|architect|developer|tester|reviewer|plan-reviewer|external-review|docs-sync)\b/, file);
     }
   });
 
