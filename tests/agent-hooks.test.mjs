@@ -79,17 +79,50 @@ describe('guard: bypass attempts go to the human', () => {
       'cp /tmp/empty .git/hooks/pre-commit',
       'chmod -x .git/hooks/pre-push',
       'python3 -c "open(\'.git/config\', \'a\').write(\'x\')"',
+      'rm -rf .git/hooks',
+      'mv .git/hooks /tmp/x',
+      'rm -rf ~/.harness/git-hooks',
+      'echo x >> ~/.config/git/config',
+      'echo x >>.git/config',
+      'if [ -d .git/hooks ]; then rm -rf .git/hooks; fi',
+      'sh -c "chmod -x .git/hooks/pre-commit"',
+      'ln -sf /tmp/x .git/hooks/pre-commit',
+      'perl -i -pe "s/x//" .git/config',
+      'git config --remove-section harness',
+      'git config --rename-section hook.harness-pre-commit old',
+      'git config --global --edit',
+      'git config -e',
+      // a redirect glued to the word before it, a shell given flags, a search that deletes
+      'echo x>>.git/config',
+      'echo "[core]">>.git/config',
+      'printf x>.git/hooks/pre-commit',
+      'bash -lc "rm -rf .git/hooks"',
+      'bash -ce "rm -rf .git/hooks"',
+      'git config core.hooksPath get',
+      'find .git/hooks -type f -delete',
     ]) {
       assert.equal(verdict(repo, command)?.decision, 'ask', command);
       assert.equal(verdict(repo, command, 'codex')?.decision, 'deny', command);
     }
-    for (const command of ['cat .git/config', 'ls -la .git/hooks/', 'sed -n 1,5p .git/config', 'grep -n hooksPath ~/.gitconfig', 'cat plugin/git-hooks/checks/pre-commit', 'echo done > notes/git-config.txt', 'cd src && cat ../.git/config']) {
+    for (const command of ['cat .git/config', 'ls -la .git/hooks/', 'sed -n 1,5p .git/config', 'grep -n hooksPath ~/.gitconfig', 'cat plugin/git-hooks/checks/pre-commit', 'echo done > notes/git-config.txt', 'cd src && cat ../.git/config',
+      'if [ -f .git/hooks/pre-commit ]; then cat .git/hooks/pre-commit; fi', 'for f in .git/hooks/*; do echo $f; done', 'shasum .git/hooks/pre-commit', 'sort .git/config',
+      'git commit -m "docs: explain >> .git/config"', 'cp .git/hooks/pre-commit /tmp/copy', 'cat .git/config 2>/dev/null', 'node tools/show.mjs .git/config',
+      'git config --remove-section branch.old', 'git config --get user.name',
+      // reading through a shell, reading a setting of the hooks
+      'sh -c "cat .git/config"', 'bash -lc "ls .git/hooks"', 'find .git/hooks -type f', 'git config --get core.hooksPath', 'git config --get-all harness.allow',
+      'git config core.hooksPath', 'git config --global core.hooksPath', 'git config get harness.allow', 'git config list']) {
       assert.equal(verdict(repo, command), null, command);
     }
     const edit = (file) => decide({ tool_name: 'Edit', tool_input: { file_path: file }, cwd: repo });
     assert.match(edit(path.join(repo, '.git/config')).reason, /\[bypass\]: правка настроек или хуков git/);
     assert.equal(edit(path.join(repo, '.git/hooks/pre-commit')).decision, 'ask');
     assert.equal(edit(path.join(home, '.gitconfig')).decision, 'ask');
+    assert.equal(edit(path.join(home, '.config/git/config')).decision, 'ask');
+    assert.equal(edit(path.join(home, '.harness/git-hooks/checks/pre-commit')).decision, 'ask');
+    git(repo, ['config', 'core.hooksPath', 'tools/githooks']);
+    assert.equal(edit(path.join(repo, 'tools/githooks/pre-commit')).decision, 'ask');
+    git(repo, ['config', '--unset', 'core.hooksPath']);
+    assert.equal(edit(path.join(repo, 'tools/githooks/pre-commit')), null);
     assert.equal(edit(path.join(repo, 'src/config')), null);
     assert.equal(decide({ tool_name: 'Write', tool_input: { file_path: path.join(newDir(), 'config') }, cwd: newDir() }), null);
   });
@@ -104,6 +137,18 @@ describe('guard: bypass attempts go to the human', () => {
       tool('gh', 'pr', 'review', '12', '--approve'),
       tool('gh', 'api', '-X', 'PUT', 'repos/o/r/pulls/12/merge'),
       tool('cd', '.', '&&', 'glab', 'api', '-X', 'POST', 'projects/1/merge_requests/12/approve'),
+      tool('gh', 'pr', '-R', 'o/r', 'merge', '12'),
+      tool('glab', 'mr', 'accept', '12'),
+      tool('gh', 'api', '--method', 'PUT', 'repos/o/r/pulls/12/merge'),
+      tool('gh', 'api', '-XPUT', 'repos/o/r/pulls/12/merge'),
+      tool('gh', 'api', 'repos/o/r/pulls/12/reviews', '-f', 'event=APPROVE'),
+      tool('gh', 'api', 'repos/o/r/pulls/12/reviews', '-fevent=APPROVE'),
+      tool('gh', 'api', 'repos/o/r/pulls/12/reviews', '--input', 'review.json'),
+      tool('gh', 'api', 'graphql', '-f', 'query=mutation{mergePullRequest(input:{})}'),
+      tool('gh', 'api', 'graphql', '-f', "query='mutation{addPullRequestReview(input:{event:APPROVE}){clientMutationId}}'"),
+      // behind the words of the shell
+      tool('if', 'true;', 'then', 'gh', 'pr', 'merge', '12;', 'fi'),
+      tool('for', 'n', 'in', '1', '2;', 'do', 'glab', 'mr', 'merge', '$n;', 'done'),
     ];
     for (const command of merges) {
       const asked = verdict(repo, command);
@@ -118,6 +163,20 @@ describe('guard: bypass attempts go to the human', () => {
       tool('gh', 'pr', 'review', '12', '--comment', '-b', '"see line 4"'),
       tool('gh', 'api', 'repos/o/r/pulls/12'),
       tool('echo', 'gh', 'pr', 'merge'),
+      // reading the reviews and the approvals of a request, and a comment sent as a review
+      tool('gh', 'api', 'repos/o/r/pulls/12/reviews'),
+      tool('glab', 'api', 'projects/1/merge_requests/12/approvals'),
+      tool('gh', 'api', '-X', 'GET', 'repos/o/r/pulls/12/merge'),
+      tool('gh', 'api', 'repos/o/r/pulls/12/reviews', '-f', 'event=COMMENT', '-f', 'body=x'),
+      tool('gh', 'issue', 'list'),
+      // the words are looked for in the address and in the event, not in a text that is sent
+      tool('gh', 'api', 'repos/o/r/issues/1/comments', '-f', 'body=see src/merge.ts'),
+      tool('gh', 'api', 'repos/o/r/pulls/12/reviews', '-f', 'event=COMMENT', '-f', 'body=approve'),
+      tool('gh', 'api', 'graphql', '-f', 'query={viewer{login}}'),
+      // asking which reviews approved is reading, and so is a mutation that only comments
+      tool('gh', 'api', 'graphql', '-f', "query='{repository(owner:\"o\",name:\"r\"){pullRequest(number:1){reviews(states:APPROVED){totalCount}}}}'"),
+      tool('glab', 'api', 'graphql', '-f', "query='{project(fullPath:\"o/r\"){mergeRequest(iid:\"1\"){approvedBy{nodes{username}}}}}'"),
+      tool('gh', 'api', 'graphql', '-f', "query='mutation{addComment(input:{body:\"approved by me\"}){clientMutationId}}'"),
     ];
     for (const command of harmless) assert.equal(verdict(repo, command), null, command);
   });
@@ -223,6 +282,11 @@ describe('guard: AI signatures', () => {
     'git commit -m "$(cat <<\'EOF\'\nfeat: x\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\nEOF\n)"',
     'gh pr create --title "x" --body "Generated with Codex"',
     'glab mr create --description "Co-authored-by: Codex <noreply@openai.com>"',
+    'gh pr create --title "x" --body="Generated with Codex"',
+    'git commit -m"Generated with Codex"',
+    'gh pr comment 12 -b"Generated with Codex"',
+    'git commit -m "feat: x\\n\\nCo-authored-by: Claude"',
+    'git commit -F - <<EOF\nfeat: x\n\nGenerated by ChatGPT\nEOF',
   ];
   for (const command of denied) {
     test(`denied: ${command.split('\n')[0].slice(0, 60)}`, () => assert.match(verdict(repo, command).reason, /\[ai-signature\]/));
@@ -230,6 +294,9 @@ describe('guard: AI signatures', () => {
   test('clean messages and unrelated commands pass', () => {
     assert.equal(verdict(repo, 'git commit -m "fix: selection created by cursor drag"'), null);
     assert.equal(verdict(repo, 'grep -r "Co-Authored-By: Claude" docs/'), null);
+    // a quote inside the subject does not start a message
+    assert.equal(verdict(repo, 'git commit -m \'fix: the "created by Codex" label\''), null);
+    assert.equal(verdict(repo, 'gh pr create --title "x" --body "The summary is generated with the OpenAI API"'), null);
   });
 });
 
@@ -713,7 +780,8 @@ describe('session start, verify and the stop hook', () => {
     }
 
     test('only the plan changed: sent back for the plan review, not for verify, once per state', () => {
-      const repo = planned(['openspec/changes/search/design.md', 'packages/app/openspec/changes/search/tasks.md', 'docs/notes.md']);
+      // a plan file that is not markdown is still the plan, not code to verify
+      const repo = planned(['openspec/changes/search/design.md', 'packages/app/openspec/changes/search/tasks.md', 'openspec/changes/search/.openspec.yaml']);
       const transcript = record(agentCall('harness:reviewer'), talk('роль "subagent_type":"harness:plan-reviewer" только упомянута'));
       const blocked = stop(repo, 's1', { transcript_path: transcript });
       assert.equal(blocked.decision, 'block');
@@ -767,12 +835,13 @@ describe('session start, verify and the stop hook', () => {
     commitOk(repo, 'docs: plan');
     start(repo, 's1');
 
-    // the others go on in stage-1 while the session runs
-    git(repo, ['checkout', '-q', 'stage-1']);
-    for (const name of ['a', 'b', 'c', 'd']) write(repo, `src/${name}.js`, 'module.exports = 0;\n');
-    commitOk(repo, 'feat: what the others did');
-    git(repo, ['push', '-q', 'origin', 'stage-1']);
-    git(repo, ['checkout', '-q', 'stage-2']);
+    // the others go on in stage-1 while the session runs: in a folder of their own, since
+    // what is committed in this one is the session's
+    const others = path.join(newDir('others'), 'stage-1');
+    assert.equal(git(repo, ['worktree', 'add', '-q', others, 'stage-1']).status, 0);
+    for (const name of ['a', 'b', 'c', 'd']) write(others, `src/${name}.js`, 'module.exports = 0;\n');
+    commitOk(others, 'feat: what the others did');
+    git(others, ['push', '-q', 'origin', 'stage-1']);
     assert.equal(git(repo, ['rebase', '-q', 'origin/stage-1']).status, 0);
     assert.deepEqual(stop(repo, 's1'), {});
     write(repo, 'docs/plan.md', 'v2\n');
@@ -784,6 +853,78 @@ describe('session start, verify and the stop hook', () => {
     commitOk(repo, 'feat: own');
     git(repo, ['push', '-q', 'origin', 'stage-2', 'stage-2:stage-3']);
     assert.match(stop(repo, 's1').reason, /файлов: 2\)/);
+  });
+
+  test('its own commits stay its own: a fixup squashed into them, a subject that talks about a rebase', () => {
+    const repo = project();
+    start(repo, 's1');
+    const transcript = record(talk('готово'));
+    for (const name of ['a', 'b', 'c', 'd']) {
+      write(repo, `src/${name}.js`, 'module.exports = 0;\n');
+      commitOk(repo, name === 'a' ? 'fix(rebase): checkout the right base' : `feat: ${name}`);
+    }
+    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 4\).*Ревью обязательно/);
+    // the base of this rebase is a commit of the session itself
+    write(repo, 'src/d.js', 'module.exports = 1;\n');
+    commitOk(repo, 'fixup! feat: d');
+    assert.equal(git(repo, ['rebase', '-q', '-i', '--autosquash', 'HEAD~2'], { GIT_SEQUENCE_EDITOR: 'true' }).status, 0);
+    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 4\).*Ревью обязательно/);
+  });
+
+  test('its own commits stay its own after a pull that rebased them and after a merge it made', () => {
+    const { repo, url } = newRemotePair();
+    const old = { GIT_AUTHOR_DATE: '2026-01-10T10:00:00Z', GIT_COMMITTER_DATE: '2026-01-10T10:00:00Z' };
+    git(repo, ['checkout', '-q', '-b', 'feature']);
+    start(repo, 's1');
+    const transcript = record(talk('готово'));
+    for (const name of ['a', 'b', 'c', 'd']) {
+      write(repo, `src/${name}.js`, 'module.exports = 0;\n');
+      commitOk(repo, `feat: ${name}`);
+    }
+    // the others push to the default branch meanwhile; the pull names the remote by its address
+    const others = path.join(newDir('others'), 'main');
+    assert.equal(git(repo, ['worktree', 'add', '-q', others, 'main']).status, 0);
+    write(others, 'lib/theirs.js', 'module.exports = 0;\n');
+    commitOk(others, 'feat: what the others did');
+    git(others, ['push', '-q', 'origin', 'main']);
+    assert.equal(git(repo, ['pull', '-q', '--rebase', url, 'main']).status, 0);
+    write(repo, 'src/d.js', 'module.exports = 1;\n');
+    commitOk(repo, 'fixup! feat: d');
+    assert.equal(git(repo, ['rebase', '-q', '-i', '--autosquash', 'HEAD~2'], { GIT_SEQUENCE_EDITOR: 'true' }).status, 0);
+    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 4\).*Ревью обязательно/);
+
+    // a merge the session made is its commit: a rebase that starts from it hides nothing
+    write(others, 'lib/more.js', 'module.exports = 0;\n');
+    commitOk(others, 'feat: more of the others', old);
+    git(others, ['push', '-q', 'origin', 'main']);
+    git(repo, ['fetch', '-q', 'origin']);
+    assert.equal(git(repo, ['merge', '-q', '--no-edit', 'origin/main']).status, 0);
+    write(repo, 'src/e.js', 'module.exports = 0;\n');
+    commitOk(repo, 'feat: e');
+    // a reworded commit is made anew, so the rebase does start from the merge
+    assert.equal(git(repo, ['rebase', '-q', '-i', 'HEAD~1'], { GIT_SEQUENCE_EDITOR: "sed -i.bak -e 's/^pick/reword/'", GIT_EDITOR: 'true' }).status, 0);
+    assert.match(git(repo, ['reflog', '-4', '--format=%gs']).stdout, /\(reword\)/);
+    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 5\)/);
+  });
+
+  // A rebase gives the old commits of a branch a fresh date: they are to be checked on the
+  // new base, but they are not what the session wrote.
+  test('a branch the session only moved onto a fresh base is verified again, not reviewed as its work', () => {
+    const repo = project();
+    const old = { GIT_AUTHOR_DATE: '2026-01-10T10:00:00Z', GIT_COMMITTER_DATE: '2026-01-10T10:00:00Z' };
+    git(repo, ['checkout', '-q', '-b', 'feature']);
+    for (const name of ['a', 'b', 'c']) write(repo, `src/${name}.js`, 'module.exports = 0;\n');
+    write(repo, 'openspec/changes/search/design.md', 'v1\n');
+    commitOk(repo, 'feat: prepared before the session', old);
+    git(repo, ['checkout', '-q', '-']);
+    write(repo, 'lib/fresh.js', 'module.exports = 0;\n');
+    commitOk(repo, 'feat: what the others did', old);
+    git(repo, ['checkout', '-q', 'feature']);
+    start(repo, 's1');
+    assert.equal(git(repo, ['rebase', '-q', '-']).status, 0);
+    const asked = stop(repo, 's1', { transcript_path: record(talk('готово')) });
+    assert.match(asked.reason, /менялся код \(файлов: 4\).*verify\.mjs/);
+    assert.doesNotMatch(asked.reason, /Ревью обязательно|План менялся/);
   });
 
   test('a merge of the fresh default branch into a branch with own commits is not the session\'s change', () => {

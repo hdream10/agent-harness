@@ -55,9 +55,13 @@ try {
   if (start.hash === state.hash) allow();
 
   const changed = changedSince(state, start.head, cwd, start.at);
+  // A review is for what the session wrote: old commits of the branch that it only moved
+  // onto a fresh base are checked again, but are not its diff or its plan.
+  const written = changedSince(state, start.head, cwd, start.at, true);
   const isPlan = planMatcher(cwd);
-  const plans = changed.filter(isPlan);
-  const code = changed.length > 0 && !onlyDocs(changed);
+  const plans = written.filter(isPlan);
+  const rest = changed.filter((file) => !isPlan(file));
+  const code = rest.length > 0 && !onlyDocs(rest);
   if (!code && !plans.length) allow();
 
   // What this session was already told about this very state of the code.
@@ -71,7 +75,7 @@ try {
         `Проверка упала на окружении, а не на коде — это не блокер: поставь зависимости сам (${verifyCommand()} --install) и запусти её снова.`,
     );
   }
-  const wide = changed.filter((file) => kindOf(file) === 'code' && !isPlan(file)).length > SMALL_CHANGE;
+  const wide = written.filter((file) => kindOf(file) === 'code' && !isPlan(file)).length > SMALL_CHANGE;
   if (wide && !told('review') && !ran('reviewer', event.transcript_path)) {
     remembered.push('review');
     asks.push(

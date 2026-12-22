@@ -43,7 +43,8 @@ export function hooksVersion() {
   const src = path.join(PLUGIN_ROOT, 'git-hooks');
   const hash = crypto.createHash('sha256');
   const walk = (dir) => {
-    for (const name of fs.readdirSync(dir).sort()) {
+    // files the system drops into a folder (.DS_Store) are not hooks
+    for (const name of fs.readdirSync(dir).filter((entry) => !entry.startsWith('.')).sort()) {
       const full = path.join(dir, name);
       if (fs.statSync(full).isDirectory()) walk(full);
       else hash.update(`${path.relative(src, full)}\0`).update(fs.readFileSync(full));

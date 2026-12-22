@@ -3,9 +3,12 @@
 # Keep the syntax valid for both `grep -E` and JavaScript RegExp (no POSIX classes).
 # A trailer names a tool, not a person who shares its name: the tool's name alone or with a
 # model after it, or an address at the vendor's domain.
-^ *[a-z-]*-by: *(github +)?(claude|codex|chatgpt|gpt-[0-9][a-z0-9.-]*|copilot|cursor|gemini|aider|devin|windsurf|codeium)( +(code|opus|sonnet|haiku|fable|agent|ai|cli|[0-9][0-9.]*|\([^)]*\)))* *(<|$|"|')
+^ *[a-z-]*-by: *(github +|openai +)?(claude|codex|chatgpt|openai|gpt-[0-9][a-z0-9.-]*|copilot|cursor|gemini|aider|devin|windsurf|codeium)(-[a-z0-9.-]+)?(\[bot\])?( +(code|opus|sonnet|haiku|fable|agent|ai|cli|pro|flash|codex|[0-9][0-9.]*|\([^)]*\)))* *(<|$|"|')
 ^ *[a-z-]*-by:.*@([a-z0-9-]+\.)*(anthropic|openai|cursor|aider|codeium|windsurf|devin)\.[a-z]+
-^ *(generated|created|written|authored|produced) (with|by|using) .*(claude|anthropic|codex|openai|chatgpt|copilot|aider)
+# A line that says so: the tool's name comes right after with/by and ends the phrase. A
+# sentence about a product ("generated with the OpenAI API", "created by the Codex adapter")
+# and a subject that only names a tool are not signatures.
+^[ >*_#-]*((this|the) (commit|pr|mr|pull request|merge request|change|patch|code|message|description) (was|is) )?(generated|created|written|authored|produced) (with|by|using) +\[?(github +|openai +)?(claude|anthropic|codex|openai|chatgpt|copilot|aider|cursor|gemini|devin)( +(code|cli|ai|agent|opus|sonnet|haiku|fable|pro|flash|codex|[0-9][0-9.]*))*(\]|[_*.! ])*($|\(|"|')
 🤖
 claude\.com/claude-code
 claude\.ai/code

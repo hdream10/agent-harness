@@ -136,6 +136,15 @@ describe('session start edge cases', () => {
     fs.writeFileSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'), `${hooksVersion()}\n`);
     assert.doesNotMatch(start(repo, { cwd: repo }, env).stdout, /старее плагина/);
     assert.match(hooksVersion(), /^\d+\.\d+\.\d+\+[0-9a-f]{8}$/);
+    // a file the system dropped next to the hooks does not make them look changed
+    const dropped = path.join(plugin, 'git-hooks', '.DS_Store');
+    const clean = hooksVersion();
+    fs.writeFileSync(dropped, 'x');
+    try {
+      assert.equal(hooksVersion(), clean);
+    } finally {
+      fs.rmSync(dropped);
+    }
 
     fs.rmSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'));
     fs.mkdirSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'));
@@ -316,9 +325,9 @@ describe('verify edge cases', () => {
     pkg(wt, { test: 'node -e "process.exit(0)"' });
     const lock = path.join(epic, 'verify.lock');
 
-    // A live verify of another worktree holds the turn for a second and a half.
+    // A live verify of another worktree holds the turn for a while.
     // Not a child of this process: an ended child stays a zombie while spawnSync blocks, and looks alive.
-    const holder = Number(spawnSync('sh', ['-c', 'sleep 1.5 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout);
+    const holder = Number(spawnSync('sh', ['-c', 'sleep 2.5 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout);
     fs.writeFileSync(lock, JSON.stringify({ pid: holder, worktree: 'a' }));
     const started = Date.now();
     const waited = verify(wt);

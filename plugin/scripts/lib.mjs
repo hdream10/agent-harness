@@ -71,10 +71,9 @@ export function planMatcher(cwd) {
   return (relPath) => globs.some((re) => re.test(relPath));
 }
 
-// The commit-message patterns, without the line-start anchor: in a shell command the
-// trailer may sit in the middle of a line (-m "..." -m "Co-Authored-By: ...").
+// The commit-message patterns, as the git hook applies them: to a line from its start.
 export function aiSignatureRegexes() {
-  return loadPatterns('ai-signature.txt').map((pattern) => new RegExp(pattern.replace(/^\^ \*/, ''), 'i'));
+  return loadPatterns('ai-signature.txt').map((pattern) => new RegExp(pattern, 'i'));
 }
 
 export function depsFile(cwd) {
@@ -134,19 +133,35 @@ export function repoState(cwd) {
   return { ...info, head, hash: hash.digest('hex'), untracked };
 }
 
+// HEAD's log: the entries that make a commit here (a pull that rebases picks them too, a
+// merge that is not a fast-forward makes one) and the entry a rebase starts with. The
+// address of a remote may stand in such an entry, colons and all.
+const MADE_HERE = /^(commit|cherry-pick|revert|am\b|(rebase|pull)\b[^(]*\((pick|reword|edit|squash|fixup|continue)\)|(merge|pull)\b.*: Merge made)/;
+const REBASE_BASE = /^(rebase|pull)\b[^(]*(\(start\))?: checkout /;
+
 // Files that differ between the commit `since` and the working tree, untracked included.
 // What the session itself changed: uncommitted work and the commits made after `from`
 // (ms). Commits that arrived with a branch update - a fast-forward, a merge of the fresh
 // default branch - are older than the session and are not its work. Nor is what a rebase
 // put the branch onto, however fresh: HEAD's own log names every such base. Guessing by
 // the remote branches would not do: a pushed branch stacked on this one holds its commits.
+// A base the session committed itself (a fixup squashed into its own commits) is its work.
 // Without `from` everything between `since` and the working tree counts.
-export function changedSince(state, since, cwd, from) {
+// `written`: only the commits written after `from`. A rebase gives every commit of the
+// branch a fresh date, and the author's date alone tells an old commit that was moved.
+export function changedSince(state, since, cwd, from, written = false) {
   if (!since || since === 'none') return [...state.untracked];
   if (!Number.isFinite(from)) return [...new Set([...gitList(['diff', '--name-only', '-z', since], cwd), ...state.untracked])];
   const uncommitted = gitList(['diff', '--name-only', '-z', 'HEAD'], cwd);
-  const bases = gitList(['reflog', 'show', '--format=%H %gs', 'HEAD'], cwd).filter((entry) => /^\S+ .*rebase.*: checkout /.test(entry)).map((entry) => entry.split(' ')[0]);
-  const own = gitList(['log', '--no-merges', '--name-only', '--format=', '-z', `--since=@${Math.floor(from / 1000)}`, `${since}..HEAD`, '--not', ...new Set(bases)], cwd);
+  const at = Math.floor(from / 1000);
+  const moves = gitList(['reflog', 'show', '--date=unix', '--format=%H %gd %gs', 'HEAD'], cwd).map((entry) => /^(\S+) \S+@\{(\d+)\} (.*)$/.exec(entry)).filter(Boolean);
+  const made = new Set(moves.filter(([, , time, action]) => Number(time) >= at && MADE_HERE.test(action)).map(([, hash]) => hash));
+  const bases = moves.filter(([, hash, , action]) => REBASE_BASE.test(action) && !made.has(hash)).map(([, hash]) => hash);
+  const commits = gitList(['log', '--no-merges', '--format=%H %at', `--since=@${at}`, `${since}..HEAD`, '--not', ...new Set(bases)], cwd)
+    .map((line) => line.split(' '))
+    .filter(([, authored]) => !written || Number(authored) >= at)
+    .map(([hash]) => hash);
+  const own = commits.length ? gitList(['log', '--no-walk', '--name-only', '--format=', '-z', ...commits], cwd) : [];
   return [...new Set([...uncommitted, ...own, ...state.untracked])];
 }
 

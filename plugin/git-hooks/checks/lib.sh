@@ -174,6 +174,9 @@ harness_check_tests() {
     [ -n "$_ct_path" ] || continue
     harness_is_test_file "$_ct_path" || continue
     _ct_o=$(harness_show_old "$_ct_path" | harness_count "$H_TEST_DECL")
+    # a file with a conflict in a merge: pre-commit says how many tests it is to keep
+    _ct_e=$(printf '%s\n' "${H_TESTS_EXPECTED:-}" | awk -F'\t' -v path="$_ct_path" '$2 == path { print $1 }')
+    [ -n "$_ct_e" ] && _ct_o=$_ct_e
     _ct_n=$(harness_show_new "$_ct_path" | harness_count "$H_TEST_DECL")
     _ct_old=$((_ct_old + _ct_o))
     _ct_new=$((_ct_new + _ct_n))

@@ -290,9 +290,9 @@ function main(argv) {
 
   // The mark is for the state that was checked: an edit made while a long run was going
   // would otherwise be marked without a check.
-  const before = atRoot ? repoState(cwd) : null;
   const broken = [];
   const release = takeTurn(info?.top || cwd);
+  const before = atRoot ? repoState(cwd) : null;
   for (const step of plan.steps) {
     const result = run(step);
     if (!result.ok) broken.push(result.output);

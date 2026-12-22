@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { harnessHome } from '../scripts/install.mjs';
 import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, protectedMatcher, readStdinJson, repoInfo } from '../scripts/lib.mjs';
 
 // --- shell command parsing ------------------------------------------------------
@@ -75,6 +76,11 @@ export function splitCommands(input) {
       endCommand();
     } else if (ch === ' ' || ch === '\t') {
       endWord();
+    } else if (ch === '>' && !/^\d*>?$/.test(word)) {
+      // `echo x>>file`: the redirect is not a part of the word before it
+      endWord();
+      word = ch;
+      hasWord = true;
     } else {
       word += ch;
       hasWord = true;
@@ -87,17 +93,20 @@ export function splitCommands(input) {
   for (const cmd of commands) {
     const words0 = stripPrefix(cmd);
     if (/^(ba|z|da)?sh$/.test(path.basename(words0[0] || '')) || words0[0] === 'eval') {
-      const index = words0[0] === 'eval' ? 0 : words0.indexOf('-c');
+      const index = words0[0] === 'eval' ? 0 : words0.findIndex((word) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(word));
       if (index !== -1 && words0[index + 1]) nested.push(...splitCommands(words0.slice(index + 1).join(' ')));
     }
   }
   return [...commands, ...nested];
 }
 
-// Drops leading VAR=value assignments and transparent wrappers.
+// Drops leading VAR=value assignments, transparent wrappers and the words of the shell a
+// command stands behind in `if ...; then <command>` or `for ...; do <command>`.
+const TRANSPARENT = new Set(['sudo', 'command', 'env', 'time', 'nohup', 'noglob', 'exec', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{']);
+
 function stripPrefix(words) {
   let i = 0;
-  while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || ['sudo', 'command', 'env', 'time', 'nohup', 'noglob', 'exec'].includes(words[i]))) i += 1;
+  while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || TRANSPARENT.has(words[i]))) i += 1;
   return words.slice(i);
 }
 
@@ -138,29 +147,56 @@ const HIDES_AGENT = new RegExp(
 );
 
 // Where the git hooks are wired in and the rules are switched off: a line written there by
-// hand does what `git config` is not allowed to. A heuristic for the plain ways to write.
-const WIRING = /(?:^|[\s"'=/])\.git\/(?:config\b|hooks\/)|\.gitconfig\b/;
-const WIRING_REDIRECT = /(?:>>?|\btee\b(?:\s+-a)?)\s*["']?[^\s"';|&]*(?:\.git\/(?:config\b|hooks\/)|\.gitconfig\b)/;
-const READERS = new Set(['cat', 'less', 'head', 'tail', 'grep', 'rg', 'ls', 'wc', 'stat', 'file', 'diff', 'git', 'cd', 'echo', 'printf', 'find', 'test', '[']);
+// hand does what `git config` is not allowed to. A heuristic for the plain ways to write: a
+// redirect into such a path or a writing command named with one. Reading stays free, and a
+// path that is only text of a message is not a write. `cd .git && echo x >> config` is not seen.
+const WIRING = /(?:^|[\s"'=/>])\.git\/(?:config|hooks)\b|\.gitconfig\b|\.config\/git\/config\b|\.harness\/git-hooks\b/;
+const WRITERS = new Set(['mv', 'rm', 'rmdir', 'unlink', 'chmod', 'chown', 'tee', 'truncate', 'dd', 'touch']);
+const COPIERS = new Set(['cp', 'ln', 'install', 'rsync']);
+// a shell is not here: the command it is given is taken apart and checked by itself
+const INTERPRETERS = /^(node|deno|bun|python[0-9.]*|perl|ruby|php)$/;
+const REDIRECT = /^\d*>>?/;
 
 function writesWiring(raw, commands) {
   if (!WIRING.test(raw)) return false;
-  if (WIRING_REDIRECT.test(raw)) return true;
-  return commands.some((words) => {
-    const rest = stripPrefix(words);
-    if (!rest.some((word) => WIRING.test(word))) return false;
-    const tool = path.basename(rest[0]);
-    return ['sed', 'awk'].includes(tool) ? rest.some((word) => /^(-[a-zA-Z]*i|--in-place)/.test(word)) : !READERS.has(tool);
+  return commands.some((all) => {
+    const words = stripPrefix(all);
+    // a redirect is a word of its own or the head of one: inside a quoted message it is text
+    if (words.some((word, i) => REDIRECT.test(word) && WIRING.test(word.replace(REDIRECT, '') || words[i + 1]))) return true;
+    const named = words.filter((word) => !REDIRECT.test(word) && WIRING.test(word));
+    if (!named.length) return false;
+    const tool = path.basename(words[0]);
+    if (WRITERS.has(tool) || (tool === 'find' && words.includes('-delete'))) return true;
+    // a copy writes where it lands: taking a hook out to look at it is reading
+    if (COPIERS.has(tool)) return WIRING.test(words.filter((word) => !word.startsWith('-') && !REDIRECT.test(word)).at(-1));
+    if (words.some((word) => /^(-[a-zA-Z]*i|--in-place)/.test(word))) return ['sed', 'awk', 'perl', 'ruby'].includes(tool);
+    return INTERPRETERS.test(tool) && words.some((word) => /^-[a-zA-Z]*[ce]$/.test(word));
   });
 }
 
-// Merging and approving a request puts code into the default branch without a push.
+// Merging and approving a request puts code into the default branch without a push. Reading
+// a request, its reviews and approvals, creating one and commenting stay free.
+const REQUEST_FLAGS_WITH_VALUE = new Set(['-R', '--repo', '--hostname', '-X', '--method', '-f', '-F', '--field', '--raw-field', '-H', '--header', '--input', '-q', '--jq', '-t', '--template']);
+
 function mergesRequest(commands) {
   return commands.some((words) => {
     const rest = stripPrefix(words);
     if (!['gh', 'glab'].includes(path.basename(rest[0] || ''))) return false;
-    if (rest[1] === 'api') return rest.some((word) => /\/(merge|approve|approvals|reviews)\b/.test(word));
-    return ['pr', 'mr'].includes(rest[1]) && (['merge', 'approve'].includes(rest[2]) || (rest[2] === 'review' && rest.some((word) => word === '--approve' || word === '-a')));
+    const args = rest.slice(1);
+    const [group, action] = args.filter((word, i) => !word.startsWith('-') && !REQUEST_FLAGS_WITH_VALUE.has(args[i - 1]));
+    if (group === 'api') {
+      // `action` is the address here. Only a call that writes counts, and for a review only
+      // an approval: its event is a field of the call or sits in a file the hook cannot see.
+      const method = args.map((word, i) => (word === '-X' || word === '--method' ? args[i + 1] : /^(?:-X|--method=)(.+)$/.exec(word)?.[1])).find(Boolean);
+      const sends = args.some((word) => /^(-f|-F|--field|--raw-field|--input)/.test(word));
+      if (!(method ? method.toUpperCase() !== 'GET' : sends)) return false;
+      // a query reads; an approval is the event of a review, not the state `APPROVED` asked about
+      if (action === 'graphql') return args.some((word) => /\bmutation\b/.test(word) && /mergePullRequest|enablePullRequestAutoMerge|mergeRequestAccept|\bAPPROVE\b/.test(word));
+      const approves = args.some((word) => /event=approve/i.test(word) || word.startsWith('--input'));
+      return /\/(merge|approve)\b/.test(action) || (/\/reviews\b/.test(action) && approves);
+    }
+    if (!['pr', 'mr'].includes(group)) return false;
+    return ['merge', 'approve', 'accept'].includes(action) || (action === 'review' && args.some((word) => word === '--approve' || word === '-a'));
   });
 }
 
@@ -173,7 +209,18 @@ function checkBypass(raw, gitCalls, commands) {
   for (const call of gitCalls) {
     if (call.sub === 'send-pack') return 'git send-pack отправляет коммиты мимо хука pre-push';
     if (call.configs.some((entry) => BYPASS_KEY.test(entry))) return 'команда подменяет настройки хуков git (-c)';
-    if (call.sub === 'config' && call.args.some((arg) => BYPASS_KEY.test(arg))) return 'команда меняет настройки хуков git или правила harness';
+    // reading a setting changes nothing
+    // by the form of the command: `get` and `list` as the action, a flag that reads, or one
+    // name with no value. A word `get` after the name is a value being set.
+    const named = call.args.filter((arg) => !arg.startsWith('-'));
+    const reads =
+      call.sub === 'config' &&
+      !call.args.some((arg) => /^(--unset(-all)?|--add|--replace-all)$/.test(arg)) &&
+      (['get', 'list'].includes(named[0]) || named.length === 1 || call.args.some((arg) => /^(--get(-all|-regexp|-urlmatch)?|--list|-l)$/.test(arg)));
+    if (call.sub === 'config' && !reads && call.args.some((arg) => BYPASS_KEY.test(arg))) return 'команда меняет настройки хуков git или правила harness';
+    // the same settings by the section, or the whole file in an editor
+    if (call.sub === 'config' && call.args.some((arg, i) => /^(--)?(remove|rename)-section$/.test(arg) && /^(harness|hook|core)(\.|$)/i.test(call.args[i + 1]))) return 'команда убирает раздел настроек хуков git или правил harness';
+    if (call.sub === 'config' && (call.args.includes('--edit') || call.args.includes('-e') || call.args[0] === 'edit')) return 'команда открывает конфиг git на правку целиком';
     if (['commit', 'push', 'merge', 'cherry-pick', 'rebase', 'am'].includes(call.sub)) {
       if (call.args.includes('--no-verify')) return 'команда отключает git-хуки (--no-verify)';
       if (call.sub === 'commit' && call.args.some((arg) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(arg))) return 'команда отключает git-хуки (git commit -n)';
@@ -265,8 +312,16 @@ function checkSignature(raw, commands, gitCalls) {
     gitCalls.some((call) => ['commit', 'merge', 'tag', 'notes', 'revert', 'cherry-pick'].includes(call.sub)) ||
     commands.some((words) => ['gh', 'glab'].includes(path.basename(stripPrefix(words)[0] || '')));
   if (!writesMessage) return '';
-  for (const line of raw.split('\n')) {
-    if (aiSignatureRegexes().some((re) => re.test(line))) return line.trim().slice(0, 120);
+  // A message is a line of the command (a heredoc, a quoted text of several lines) or an
+  // argument: `-m "..."`, `--body="..."`, with line breaks written out as \n too. A quote
+  // inside a subject does not start one.
+  // `-m"..."` and a field `body=...` carry a message too.
+  const texts = [raw.replace(/\\n/g, '\n'), ...commands.flat().flatMap((word) => [word.replace(/^-[a-zA-Z]/, ''), word.replace(/^-{0,2}[a-zA-Z_-]+=/, '')])];
+  const patterns = aiSignatureRegexes();
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
+      if (patterns.some((re) => re.test(line))) return line.trim().slice(0, 120);
+    }
   }
   return '';
 }
@@ -350,11 +405,15 @@ function checkProtected(files, cwd) {
 // worktree and of the user.
 function gitWiring(files, cwd) {
   const info = repoInfo(cwd);
-  const dirs = info ? [...new Set([info.gitDir, info.commonDir].map(realPath))] : [];
-  const user = realPath(path.join(os.homedir(), '.gitconfig'));
+  const home = os.homedir();
+  const [top, gitDirs] = info ? [info.top, [...new Set([info.gitDir, info.commonDir])]] : [cwd, []];
+  const configs = [path.join(home, '.gitconfig'), path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'git', 'config'), ...gitDirs.flatMap((dir) => [path.join(dir, 'config'), path.join(dir, 'config.worktree')])].map(realPath);
+  // the hooks of the repository, the installed hooks of harness, and wherever git is told to look
+  const elsewhere = gitOut(['config', '--get', 'core.hooksPath'], cwd);
+  const hooks = [...gitDirs.map((dir) => path.join(dir, 'hooks')), path.join(harnessHome(), 'git-hooks'), ...(elsewhere ? [path.resolve(top, elsewhere.replace(/^~(?=\/)/, home))] : [])].map(realPath);
   return files.filter((file) => {
     const full = realPath(path.resolve(cwd, file));
-    return full === user || dirs.some((dir) => [path.join(dir, 'config'), path.join(dir, 'config.worktree')].includes(full) || full.startsWith(path.join(dir, 'hooks') + path.sep));
+    return configs.includes(full) || hooks.some((dir) => full === dir || full.startsWith(dir + path.sep));
   });
 }
 

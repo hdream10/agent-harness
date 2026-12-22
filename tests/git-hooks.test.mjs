@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, describe, test } from 'node:test';
+import { decide } from '../plugin/hooks/guard.mjs';
 import { agentMarkers, cleanup, commit, commitOk, git, hooksDir, newDir, newRemotePair, newRepo, rebaseFeature, remove, write } from './helpers.mjs';
 
 after(cleanup);
@@ -41,28 +42,134 @@ describe('tests rule', () => {
 
   // A merge that ends in a conflict is concluded by a commit, and the hook compared it with
   // HEAD: the session was blamed for the tests the merged branch had removed.
-  test('concluding a merge answers for its own changes, not for what the branch brought', () => {
-    const repo = newRepo();
-    write(repo, 'src/math.test.ts', twoTests);
-    write(repo, 'src/own.test.ts', twoTests);
-    write(repo, 'notes.txt', 'one\n');
-    commitOk(repo, 'test: math');
-    git(repo, ['checkout', '-q', '-b', 'theirs']);
-    remove(repo, 'src/math.test.ts');
-    write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
-    write(repo, 'notes.txt', 'theirs\n');
-    commitOk(repo, 'chore: what the others did', { HARNESS_ALLOW: 'tests,protected' });
-    git(repo, ['checkout', '-q', 'main']);
-    write(repo, 'notes.txt', 'ours\n');
-    commitOk(repo, 'docs: notes');
-    assert.notEqual(git(repo, ['merge', '-q', 'theirs']).status, 0);
-    write(repo, 'notes.txt', 'both\n');
-    // weakening a test of its own while resolving is still the commit's own change
-    write(repo, 'src/own.test.ts', twoTests.split('\n').slice(0, 2).join('\n') + '\n');
-    blocked(commit(repo, 'merge: theirs'), 'tests');
-    write(repo, 'src/own.test.ts', twoTests);
-    passed(commit(repo, 'merge: theirs'));
-    assert.equal(git(repo, ['rev-list', '--count', '--merges', 'HEAD']).stdout.trim(), '1');
+  describe('concluding a merge', () => {
+    const pkg = (version, deps) => `${JSON.stringify({ name: 'x', version, dependencies: deps }, null, 2)}\n`;
+    const tests = (...names) => names.map((name) => `test('${name}', () => {});\n`).join('');
+    const clash = { ours: tests('one', 'two, ours', 'three'), theirs: tests('one', 'two, theirs') };
+    // each side adds a test of its own, the branch switches one off. The marker is put
+    // together at run time, as the fixtures below are: literally, it would stop this file.
+    const off = ['test', 'skip'].join('.');
+    const grow = { ours: tests('one', 'o'), theirs: `${off}('one', () => {});\n${tests('t')}`, both: `${off}('one', () => {});\n${tests('o', 't')}` };
+    // both change the first test, the branch removes the last one away from the conflict
+    const gap = '// 1\n// 2\n// 3\n// 4\n// 5\n';
+    const trim = { base: `${tests('one')}${gap}${tests('two', 'three')}`, ours: `${tests('one, ours')}${gap}${tests('two', 'three')}`, theirs: `${tests('one, theirs')}${gap}${tests('two')}`, both: `${tests('one, both')}${gap}${tests('two')}` };
+    // `theirs` removes two test files, adds CI and a dependency; `main` bumps the version.
+    // Both change the notes, tests, a workflow and a test file one of them removed, and
+    // both add the same new test file: seven conflicts, resolved the plain way.
+    function conflict() {
+      const repo = newRepo();
+      write(repo, 'src/math.test.ts', twoTests);
+      write(repo, 'src/own.test.ts', twoTests);
+      write(repo, 'src/both.test.ts', `${twoTests}// end\n`);
+      write(repo, 'src/clash.test.ts', tests('one', 'two'));
+      write(repo, 'src/gone.test.ts', tests('one', 'two'));
+      write(repo, 'src/grow.test.ts', tests('one'));
+      write(repo, 'src/trim.test.ts', trim.base);
+      write(repo, '.github/workflows/ci.yml', 'on: push\n');
+      write(repo, 'package.json', pkg('1.0.0', { a: '1.0.0' }));
+      write(repo, 'notes.txt', 'one\n');
+      commitOk(repo, 'test: math', { HARNESS_ALLOW: 'deps,protected' });
+      git(repo, ['checkout', '-q', '-b', 'theirs']);
+      remove(repo, 'src/math.test.ts');
+      remove(repo, 'src/gone.test.ts');
+      write(repo, 'src/both.test.ts', `${twoTests.split('\n').slice(0, 2).join('\n')}\n// end\n`);
+      write(repo, 'src/clash.test.ts', clash.theirs);
+      write(repo, 'src/grow.test.ts', grow.theirs);
+      write(repo, 'src/trim.test.ts', trim.theirs);
+      write(repo, 'src/same.test.ts', tests('same', 'theirs'));
+      write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
+      write(repo, '.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+      write(repo, 'package.json', pkg('1.0.0', { a: '1.0.0', lodash: '4.0.0' }));
+      write(repo, 'notes.txt', 'theirs\n');
+      commitOk(repo, 'chore: what the others did', { HARNESS_ALLOW: 'tests,protected,deps' });
+      git(repo, ['checkout', '-q', 'main']);
+      write(repo, 'notes.txt', 'ours\n');
+      write(repo, 'package.json', pkg('1.1.0', { a: '1.0.0' }));
+      write(repo, 'src/both.test.ts', `// start\n${twoTests}// end\n`);
+      write(repo, 'src/clash.test.ts', clash.ours);
+      write(repo, 'src/grow.test.ts', grow.ours);
+      write(repo, 'src/trim.test.ts', trim.ours);
+      write(repo, 'src/gone.test.ts', tests('one', 'two, renamed'));
+      write(repo, 'src/same.test.ts', tests('same', 'ours'));
+      write(repo, '.github/workflows/ci.yml', 'on: workflow_dispatch\n');
+      commitOk(repo, 'docs: notes', { HARNESS_ALLOW: 'protected' });
+      assert.notEqual(git(repo, ['merge', '-q', 'theirs']).status, 0);
+      for (const file of ['notes.txt', 'src/clash.test.ts', 'src/grow.test.ts', 'src/trim.test.ts', 'src/gone.test.ts', 'src/same.test.ts', '.github/workflows/ci.yml']) {
+        assert.match(git(repo, ['status', '--porcelain', '--', file]).stdout, /^(UU|AA|UD) /, file);
+      }
+      write(repo, 'notes.txt', 'both\n');
+      write(repo, 'src/clash.test.ts', clash.ours);
+      write(repo, 'src/grow.test.ts', grow.both);
+      write(repo, 'src/trim.test.ts', trim.both);
+      write(repo, 'src/same.test.ts', tests('same', 'ours'));
+      remove(repo, 'src/gone.test.ts');
+      write(repo, '.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+      return repo;
+    }
+
+    test('what the branch brought is not the commit\'s, nor is a conflict resolved to one of the sides', () => {
+      const repo = conflict();
+      passed(commit(repo, 'merge: theirs'));
+      assert.equal(git(repo, ['rev-list', '--count', '--merges', 'HEAD']).stdout.trim(), '1');
+      assert.ok(!fs.existsSync(path.join(repo, '.git', 'harness-merge-index')));
+    });
+
+    test('a conflicted test put together by hand keeps the tests of both sides', () => {
+      const repo = conflict();
+      write(repo, 'src/clash.test.ts', tests('one', 'two, both', 'three'));
+      passed(commit(repo, 'merge: theirs'));
+    });
+
+    test('its own tests lost in a conflict are the commit\'s: by hand, or with the branch\'s version taken whole', () => {
+      const byHand = conflict();
+      write(byHand, 'src/clash.test.ts', tests('one', 'two, both'));
+      blocked(commit(byHand, 'merge: theirs'), 'tests');
+      const taken = conflict();
+      write(taken, 'src/clash.test.ts', clash.theirs);
+      blocked(commit(taken, 'merge: theirs'), 'tests');
+    });
+
+    test('a test each side added is kept: dropped by hand or with the branch\'s version, it is the commit\'s', () => {
+      const byHand = conflict();
+      write(byHand, 'src/grow.test.ts', `${grow.theirs}// resolved\n`);
+      blocked(commit(byHand, 'merge: theirs'), 'tests');
+      const taken = conflict();
+      write(taken, 'src/grow.test.ts', grow.theirs);
+      blocked(commit(taken, 'merge: theirs'), 'tests');
+      // a test switched off while resolving is new, the one the branch switched off is not
+      const weak = conflict();
+      write(weak, 'src/grow.test.ts', grow.both.replace("test('o'", `${off}('o'`));
+      blocked(commit(weak, 'merge: theirs'), 'tests');
+    });
+
+    test('a protected file merged by hand goes to the human, left as this side has it does not', () => {
+      const repo = conflict();
+      write(repo, '.github/workflows/ci.yml', 'on: [push, workflow_dispatch]\n');
+      blocked(commit(repo, 'merge: theirs'), 'protected');
+      write(repo, '.github/workflows/ci.yml', 'on: workflow_dispatch\n');
+      passed(commit(repo, 'merge: theirs'));
+    });
+
+    test('its own weakening is: a test dropped while resolving', () => {
+      const repo = conflict();
+      write(repo, 'src/own.test.ts', twoTests.split('\n').slice(0, 2).join('\n') + '\n');
+      blocked(commit(repo, 'merge: theirs'), 'tests');
+    });
+
+    test('its own side thrown away is: a test file the branch never had', () => {
+      const repo = conflict();
+      remove(repo, 'src/own.test.ts');
+      blocked(commit(repo, 'merge: theirs'), 'tests');
+    });
+
+    test('a dependency and a protected file of its own are', () => {
+      const repo = conflict();
+      write(repo, 'package.json', pkg('1.1.0', { a: '1.0.0', lodash: '4.0.0', 'left-pad': '1.0.0' }));
+      blocked(commit(repo, 'merge: theirs'), 'deps');
+      write(repo, 'package.json', pkg('1.1.0', { a: '1.0.0', lodash: '4.0.0' }));
+      write(repo, '.gitlab-ci.yml', 'stages: [test, deploy]\n');
+      blocked(commit(repo, 'merge: theirs'), 'protected');
+    });
   });
 
   // Fixtures that the rules catch are assembled at run time: written out literally,
@@ -257,6 +364,8 @@ describe('secrets rule', () => {
 });
 
 describe('ai-signature rule', () => {
+  // The same lists go through the agent's guard: it reads the patterns too.
+  const asCommand = (message) => ({ tool_name: 'Bash', tool_input: { command: `git commit -m "${message.replaceAll('"', '\\"')}"` }, cwd: process.cwd() });
   const signed = [
     'feat: x\n\nCo-Authored-By: Claude Opus <noreply@anthropic.com>',
     'feat: x\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)',
@@ -267,12 +376,22 @@ describe('ai-signature rule', () => {
     'feat: x\n\nCo-authored-by: aider (gpt-4o) <aider@aider.chat>',
     'feat: x\n\nSigned-off-by: Release Bot <bot@devin.ai>',
     'feat: x\n\nCo-authored-by: GitHub Copilot',
+    'feat: x\n\nCo-authored-by: copilot-swe-agent[bot] <1+Copilot@users.noreply.github.com>',
+    'feat: x\n\nCo-authored-by: claude[bot] <1+claude[bot]@users.noreply.github.com>',
+    'feat: x\n\nCo-authored-by: gemini-code-assist[bot] <1+g@users.noreply.github.com>',
+    'feat: x\n\nCo-authored-by: Gemini 2.5 Pro <bot@example.com>',
+    'feat: x\n\nCo-authored-by: OpenAI Codex <bot@example.com>',
+    'feat: x\n\nThis commit was generated by Claude',
+    'feat: x\n\n- Generated with Codex',
+    'feat: x\n\n_Generated by GitHub Copilot._',
+    'feat: x\n\nWritten with Claude Code',
   ];
   for (const message of signed) {
     test(`blocked: ${JSON.stringify(message.split('\n').pop())}`, () => {
       const repo = newRepo();
       write(repo, 'a.txt', 'a\n');
       blocked(commit(repo, message), 'ai-signature');
+      assert.match(decide(asCommand(message)).reason, /\[ai-signature\]/);
     });
   }
 
@@ -285,12 +404,20 @@ describe('ai-signature rule', () => {
     'feat: x\n\nSigned-off-by: Claude Dupont <claude.dupont@example.org>',
     'feat: x\n\nCo-authored-by: Devin Smith <devin@example.org>',
     'fix: handle sessions created by Codex CLI',
+    'docs: list files generated with the codex adapter',
+    'fix: the "created by Codex" label',
+    'feat: x\n\nThe summary is generated with the OpenAI API',
+    'feat: x\n\nThe files were created by the Codex adapter',
+    'feat: x\n\ngenerated by the codex adapter on install',
+    'feat: x\n\nGenerated by Codex adapter, checked by hand',
+    'feat: x\n\nCo-authored-by: Claudette Colbert <claudette@example.org>',
   ];
   for (const message of clean) {
     test(`passes: ${JSON.stringify(message.split('\n').pop())}`, () => {
       const repo = newRepo();
       write(repo, 'a.txt', 'a\n');
       passed(commit(repo, message));
+      assert.equal(decide(asCommand(message)), null);
     });
   }
 });
