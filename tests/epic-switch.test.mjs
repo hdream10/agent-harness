@@ -86,7 +86,7 @@ describe('epic: codex leads a node', { concurrency: 4 }, () => {
 
   test('--home is the profile of codex: it reaches CODEX_HOME, and another one means another session', LIMITED, async () => {
     const e = newEpic([{ id: 'list' }]);
-    const work = newDir('codex-work');
+    const work = newDir('codex-second');
     const own = newDir('codex-own');
     await e.ok('agent', 'codex', '--home', work);
     assert.deepEqual(e.readState().agent, { name: 'codex', home: work });

@@ -531,7 +531,7 @@ describe('journal: collecting', () => {
 
   test('Codex profiles the adapter was installed into are read too', async () => {
     const box = machine();
-    const work = path.join(box.home, '.codex-work');
+    const work = path.join(box.home, '.codex-second');
     install(userTarget({ ...box.env, CODEX_HOME: work }));
     codexRoot(work);
     assert.equal((await collect({ env: box.env })).updated, 1);

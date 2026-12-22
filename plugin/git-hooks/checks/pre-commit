@@ -17,6 +17,14 @@ else
 fi
 
 H_CHANGES=$(harness_git_diff --name-status)
+# Concluding a merge: what the merged branch brought is its authors' work, checked where it
+# was made. Only the paths that differ from that branch too are this commit's own.
+if [ "$H_NEW" = INDEX ] && git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+  _pc_own=$(git -c core.quotePath=false diff --cached --no-renames --name-only MERGE_HEAD)
+  H_CHANGES=$(printf '%s\n' "$H_CHANGES" | while IFS='	' read -r _pc_status _pc_path; do
+    printf '%s\n' "$_pc_own" | grep -qxF -- "$_pc_path" && printf '%s\t%s\n' "$_pc_status" "$_pc_path"
+  done)
+fi
 [ -n "$H_CHANGES" ] || exit 0
 
 harness_check_tests

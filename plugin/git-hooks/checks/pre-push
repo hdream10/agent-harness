@@ -69,7 +69,7 @@ while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
 
   if ! _pp_is_zero "$_pp_local_sha" && [ -n "$_pp_has_tracking" ]; then
     _pp_signed=
-    for _pp_sha in $(git rev-list --max-count=500 "$_pp_local_sha" --not --remotes="$_pp_remote" 2>/dev/null); do
+    for _pp_sha in $(git rev-list --max-count=500 "$_pp_local_sha" --not --remotes 2>/dev/null); do
       if git log -1 --format=%B "$_pp_sha" | harness_ai_signature >/dev/null; then
         _pp_signed="$_pp_signed $(git rev-parse --short "$_pp_sha")"
       fi

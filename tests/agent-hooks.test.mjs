@@ -70,6 +70,58 @@ describe('guard: bypass attempts go to the human', () => {
     assert.equal(verdict(repo, 'env HARNESS_ALLOW=all git commit -m "x"').decision, 'ask');
   });
 
+  // `git config harness.allow` was guarded, the same line written into the file was not.
+  test('the config and the hooks of git are not written around `git config`', () => {
+    for (const command of [
+      "printf '[harness]\\n\\tallow = all\\n' >> .git/config",
+      'echo "[harness]" | tee -a .git/config',
+      'sed -i "" "s/hooksPath.*//" ~/.gitconfig',
+      'cp /tmp/empty .git/hooks/pre-commit',
+      'chmod -x .git/hooks/pre-push',
+      'python3 -c "open(\'.git/config\', \'a\').write(\'x\')"',
+    ]) {
+      assert.equal(verdict(repo, command)?.decision, 'ask', command);
+      assert.equal(verdict(repo, command, 'codex')?.decision, 'deny', command);
+    }
+    for (const command of ['cat .git/config', 'ls -la .git/hooks/', 'sed -n 1,5p .git/config', 'grep -n hooksPath ~/.gitconfig', 'cat plugin/git-hooks/checks/pre-commit', 'echo done > notes/git-config.txt', 'cd src && cat ../.git/config']) {
+      assert.equal(verdict(repo, command), null, command);
+    }
+    const edit = (file) => decide({ tool_name: 'Edit', tool_input: { file_path: file }, cwd: repo });
+    assert.match(edit(path.join(repo, '.git/config')).reason, /\[bypass\]: правка настроек или хуков git/);
+    assert.equal(edit(path.join(repo, '.git/hooks/pre-commit')).decision, 'ask');
+    assert.equal(edit(path.join(home, '.gitconfig')).decision, 'ask');
+    assert.equal(edit(path.join(repo, 'src/config')), null);
+    assert.equal(decide({ tool_name: 'Write', tool_input: { file_path: path.join(newDir(), 'config') }, cwd: newDir() }), null);
+  });
+
+  // The default branch was closed for a push and open for a merge of the request into it.
+  test('merging and approving a request is the human\'s call', () => {
+    const tool = (name, ...words) => [name, ...words].join(' ');
+    const merges = [
+      tool('gh', 'pr', 'merge', '12', '--squash'),
+      tool('glab', 'mr', 'merge', '12'),
+      tool('glab', 'mr', 'approve', '12'),
+      tool('gh', 'pr', 'review', '12', '--approve'),
+      tool('gh', 'api', '-X', 'PUT', 'repos/o/r/pulls/12/merge'),
+      tool('cd', '.', '&&', 'glab', 'api', '-X', 'POST', 'projects/1/merge_requests/12/approve'),
+    ];
+    for (const command of merges) {
+      const asked = verdict(repo, command);
+      assert.equal(asked?.decision, 'ask', command);
+      assert.match(asked.reason, /\[merge\]/);
+      assert.equal(verdict(repo, command, 'codex').decision, 'deny', command);
+    }
+    const harmless = [
+      tool('gh', 'pr', 'view', '12'),
+      tool('gh', 'pr', 'create', '--title', '"feat: x"', '--body', '"y"'),
+      tool('glab', 'mr', 'list'),
+      tool('gh', 'pr', 'review', '12', '--comment', '-b', '"see line 4"'),
+      tool('gh', 'api', 'repos/o/r/pulls/12'),
+      tool('echo', 'gh', 'pr', 'merge'),
+    ];
+    for (const command of harmless) assert.equal(verdict(repo, command), null, command);
+  });
+
   test('dry-run push and ordinary commits are not a bypass', () => {
     assert.equal(verdict(repo, 'git commit -m "feat: x"'), null);
     assert.equal(verdict(repo, 'git commit -am "feat: x"'), null);
@@ -297,6 +349,21 @@ describe('session start, verify and the stop hook', () => {
     assert.deepEqual(stop(repo, 's1'), {});
     write(repo, 'src/a.js', 'module.exports = 2;\n');
     assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  test('an edit made while verify was running is not marked as checked', () => {
+    const repo = project();
+    write(repo, 'check.js', "require('fs').writeFileSync('src/late.js', 'module.exports = 2;\\n');\n");
+    commitOk(repo, 'chore: a check that leaves a file behind');
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    const first = runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(first.status, 0, first.stdout);
+    assert.match(first.stdout, /за время проверки файлы изменились.*отметка не поставлена/);
+    assert.equal(stop(repo, 's1').decision, 'block');
+    // nothing moves on the next run: this state is the one that was checked
+    assert.doesNotMatch(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /отметка не поставлена/);
+    assert.deepEqual(stop(repo, 's1'), {});
   });
 
   test('committing or staging the verified state does not ask for verify again', () => {
@@ -638,7 +705,7 @@ describe('session start, verify and the stop hook', () => {
   // Seen on a real plan: the agents checked that every remark was reflected in the text, and an
   // outside architect found new holes three rounds in a row by replaying each decision on the code.
   describe('a changed plan no plan reviewer replayed on the code', () => {
-    function planned(files = ['openspec/changes/rooms/design.md']) {
+    function planned(files = ['openspec/changes/search/design.md']) {
       const repo = project();
       start(repo, 's1');
       for (const file of files) write(repo, file, 'v1\n');
@@ -646,14 +713,14 @@ describe('session start, verify and the stop hook', () => {
     }
 
     test('only the plan changed: sent back for the plan review, not for verify, once per state', () => {
-      const repo = planned(['openspec/changes/rooms/design.md', 'packages/app/openspec/changes/rooms/tasks.md', 'docs/notes.md']);
+      const repo = planned(['openspec/changes/search/design.md', 'packages/app/openspec/changes/search/tasks.md', 'docs/notes.md']);
       const transcript = record(agentCall('harness:reviewer'), talk('роль "subagent_type":"harness:plan-reviewer" только упомянута'));
       const blocked = stop(repo, 's1', { transcript_path: transcript });
       assert.equal(blocked.decision, 'block');
       assert.match(blocked.reason, /менялся план \(файлов: 3\)\. План менялся, а его ревью по коду .* роли harness:plan-reviewer /);
       assert.doesNotMatch(blocked.reason, /verify\.mjs|Ревью обязательно/);
       assert.deepEqual(stop(repo, 's1', { transcript_path: transcript }), {});
-      write(repo, 'openspec/changes/rooms/design.md', 'v2\n');
+      write(repo, 'openspec/changes/search/design.md', 'v2\n');
       assert.equal(stop(repo, 's1', { transcript_path: transcript }).decision, 'block');
     });
 
@@ -661,12 +728,12 @@ describe('session start, verify and the stop hook', () => {
       const repo = planned();
       assert.deepEqual(stop(repo, 's1', { transcript_path: record(agentCall('harness:plan-reviewer')) }), {});
       assert.deepEqual(stopCodex(repo, { transcript_path: record(spawnCall('harness-plan-reviewer')) }), {});
-      write(repo, 'openspec/changes/rooms/design.md', 'v2\n');
+      write(repo, 'openspec/changes/search/design.md', 'v2\n');
       assert.match(stopCodex(repo, { transcript_path: record(spawnCall('harness-reviewer')) }).reason, /роли harness-plan-reviewer /);
     });
 
     test('other docs are not a plan, the paths a repository names are', () => {
-      const repo = planned(['docs/plans/rooms.md', 'README.md']);
+      const repo = planned(['docs/plans/search.md', 'README.md']);
       assert.deepEqual(stop(repo, 's1', { transcript_path: record(talk('готово')) }), {});
       git(repo, ['config', '--add', 'harness.plans', 'docs/plans/*']);
       git(repo, ['config', '--add', 'harness.plans', 'stages.yaml']);
@@ -674,7 +741,7 @@ describe('session start, verify and the stop hook', () => {
     });
 
     test('code and the plan together: verify, the review and the plan review in one message', () => {
-      const repo = planned(['openspec/changes/rooms/stages.yaml', 'openspec/changes/rooms/more.yaml', 'src/a.js', 'src/b.js']);
+      const repo = planned(['openspec/changes/search/stages.yaml', 'openspec/changes/search/more.yaml', 'src/a.js', 'src/b.js']);
       const both = stop(repo, 's1', { transcript_path: record(talk('готово')) });
       // a plan kept in yaml is not code for the reviewer of the diff
       assert.match(both.reason, /менялся код \(файлов: 4\)\. Проверки .* План менялся/);
@@ -687,8 +754,8 @@ describe('session start, verify and the stop hook', () => {
     });
   });
 
-  // Seen in the stage sessions: a branch was moved onto the fresh remote branch of the stage
-  // before it, and the hook counted 1392 changed files where the session had touched a few.
+  // Seen on stacked branches: a branch was moved onto the fresh remote branch it stands on,
+  // and the hook counted over a thousand changed files where the session had touched a few.
   test('what a rebase put the branch onto is not the session\'s change', () => {
     const { repo } = newRemotePair();
     write(repo, 'package.json', JSON.stringify({ name: 'x', scripts: { test: 'node -e "process.exit(0)"' } }));

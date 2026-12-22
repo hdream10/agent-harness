@@ -8,7 +8,7 @@ import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, git, home, newDir, newRemotePair, newRepo, remove, write } from './helpers.mjs';
 import { copyTree, install as codexInstall, parseFrontmatter, projectTarget, userTarget } from '../adapters/codex/build.mjs';
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
-import { claudeSettingsPath, gitHooksStatus, harnessHome, installGitHooks, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
+import { claudeSettingsPath, gitHooksStatus, harnessHome, hooksVersion, installGitHooks, pluginVersion, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
 import { advice, fromMeminfo, fromVmStat } from '../plugin/scripts/resources.mjs';
 import { changedSince, depHasReason, depsFile, harnessDir, repoInfo, repoState, stateDirs } from '../plugin/scripts/lib.mjs';
 
@@ -130,6 +130,12 @@ describe('session start edge cases', () => {
     installGitHooks({ env: { ...baseEnv, ...env } });
     fs.writeFileSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'), '0.0.1\n');
     assert.match(start(repo, { cwd: repo }, env).stdout, /старее плагина/);
+    // the plugin's number alone says nothing: it stays while the checks change
+    fs.writeFileSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'), `${pluginVersion()}\n`);
+    assert.match(start(repo, { cwd: repo }, env).stdout, /старее плагина/);
+    fs.writeFileSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'), `${hooksVersion()}\n`);
+    assert.doesNotMatch(start(repo, { cwd: repo }, env).stdout, /старее плагина/);
+    assert.match(hooksVersion(), /^\d+\.\d+\.\d+\+[0-9a-f]{8}$/);
 
     fs.rmSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'));
     fs.mkdirSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'));

@@ -179,8 +179,8 @@ export function newEpic(nodes, { install, checks, files = {}, ...plan } = {}) {
   write(dir, 'spec/index.md', '# ТЗ\n\n- [Участники](source/participants.md) — список и добавление\n- [Участники: наше](added/participants.md) — что додумали\n');
   write(dir, 'spec/source/participants.md', '# Участники\n');
   write(dir, 'spec/added/participants.md', '# Участники: дополнения\n');
-  write(dir, 'epic.md', '# Эпик\n\n## Цель\n\nУчастники конференции.\n\n## Флаг\n\nИмя: `participants`.\n');
-  write(dir, 'task.md', task(600, { title: 'Участники конференции' }));
+  write(dir, 'epic.md', '# Эпик\n\n## Цель\n\nУчастники проекта.\n\n## Флаг\n\nИмя: `participants`.\n');
+  write(dir, 'task.md', task(600, { title: 'Участники проекта' }));
   for (const node of nodes) {
     write(dir, `nodes/${node.id}/card.md`, card(node.id));
     write(dir, `nodes/${node.id}/task.md`, task(400, { title: `Срез ${node.id}` }));

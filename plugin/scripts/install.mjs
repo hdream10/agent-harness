@@ -10,6 +10,7 @@
 //          --no-claude-settings     do not touch ~/.claude/settings.json
 
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,6 +37,22 @@ export function pluginVersion() {
   return JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version;
 }
 
+// What the installed hooks are compared by: the plugin's number alone does not move when a
+// check or a pattern changes, so a hash of the hook files goes with it.
+export function hooksVersion() {
+  const src = path.join(PLUGIN_ROOT, 'git-hooks');
+  const hash = crypto.createHash('sha256');
+  const walk = (dir) => {
+    for (const name of fs.readdirSync(dir).sort()) {
+      const full = path.join(dir, name);
+      if (fs.statSync(full).isDirectory()) walk(full);
+      else hash.update(`${path.relative(src, full)}\0`).update(fs.readFileSync(full));
+    }
+  };
+  walk(src);
+  return `${pluginVersion()}+${hash.digest('hex').slice(0, 8)}`;
+}
+
 export function copyGitHooks(dest) {
   const src = path.join(PLUGIN_ROOT, 'git-hooks');
   fs.rmSync(dest, { recursive: true, force: true });
@@ -46,7 +63,7 @@ export function copyGitHooks(dest) {
     fs.copyFileSync(path.join(src, 'dispatch'), path.join(dest, name));
     fs.chmodSync(path.join(dest, name), 0o755);
   }
-  fs.writeFileSync(path.join(dest, 'VERSION'), `${pluginVersion()}\n`);
+  fs.writeFileSync(path.join(dest, 'VERSION'), `${hooksVersion()}\n`);
   return dest;
 }
 
@@ -115,7 +132,7 @@ export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) 
   const versionFile = path.join(dir, 'VERSION');
   const installed = fs.existsSync(versionFile);
   const version = installed ? fs.readFileSync(versionFile, 'utf8').trim() : '';
-  const status = { installed, version, stale: installed && version !== pluginVersion(), dir, mode: 'none', active: false, reason: '' };
+  const status = { installed, version, stale: installed && version !== hooksVersion(), dir, mode: 'none', active: false, reason: '' };
   if (!installed) {
     status.reason = 'git-хуки harness не установлены';
     return status;

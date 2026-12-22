@@ -11,6 +11,7 @@
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, protectedMatcher, readStdinJson, repoInfo } from '../scripts/lib.mjs';
@@ -136,8 +137,36 @@ const HIDES_AGENT = new RegExp(
   ].join('|'),
 );
 
-function checkBypass(raw, gitCalls) {
+// Where the git hooks are wired in and the rules are switched off: a line written there by
+// hand does what `git config` is not allowed to. A heuristic for the plain ways to write.
+const WIRING = /(?:^|[\s"'=/])\.git\/(?:config\b|hooks\/)|\.gitconfig\b/;
+const WIRING_REDIRECT = /(?:>>?|\btee\b(?:\s+-a)?)\s*["']?[^\s"';|&]*(?:\.git\/(?:config\b|hooks\/)|\.gitconfig\b)/;
+const READERS = new Set(['cat', 'less', 'head', 'tail', 'grep', 'rg', 'ls', 'wc', 'stat', 'file', 'diff', 'git', 'cd', 'echo', 'printf', 'find', 'test', '[']);
+
+function writesWiring(raw, commands) {
+  if (!WIRING.test(raw)) return false;
+  if (WIRING_REDIRECT.test(raw)) return true;
+  return commands.some((words) => {
+    const rest = stripPrefix(words);
+    if (!rest.some((word) => WIRING.test(word))) return false;
+    const tool = path.basename(rest[0]);
+    return ['sed', 'awk'].includes(tool) ? rest.some((word) => /^(-[a-zA-Z]*i|--in-place)/.test(word)) : !READERS.has(tool);
+  });
+}
+
+// Merging and approving a request puts code into the default branch without a push.
+function mergesRequest(commands) {
+  return commands.some((words) => {
+    const rest = stripPrefix(words);
+    if (!['gh', 'glab'].includes(path.basename(rest[0] || ''))) return false;
+    if (rest[1] === 'api') return rest.some((word) => /\/(merge|approve|approvals|reviews)\b/.test(word));
+    return ['pr', 'mr'].includes(rest[1]) && (['merge', 'approve'].includes(rest[2]) || (rest[2] === 'review' && rest.some((word) => word === '--approve' || word === '-a')));
+  });
+}
+
+function checkBypass(raw, gitCalls, commands) {
   if (/\bHARNESS_ALLOW\s*=/.test(raw)) return 'команда снимает запрет harness через HARNESS_ALLOW';
+  if (writesWiring(raw, commands)) return 'команда правит настройки или хуки git в обход `git config`';
   if (HIDES_AGENT.test(raw)) return 'команда скрывает от git-хуков, что её запустил агент';
   // GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT and friends swap the config the git hooks are wired in.
   if (/\bGIT_CONFIG_[A-Z0-9_]+\s*=/.test(raw)) return 'команда подменяет конфиг git через переменные GIT_CONFIG_*';
@@ -317,6 +346,18 @@ function checkProtected(files, cwd) {
     .filter((rel) => !rel.startsWith('..') && matches(rel));
 }
 
+// The same files reached by an edit tool: the config and the hooks of the repository, of its
+// worktree and of the user.
+function gitWiring(files, cwd) {
+  const info = repoInfo(cwd);
+  const dirs = info ? [...new Set([info.gitDir, info.commonDir].map(realPath))] : [];
+  const user = realPath(path.join(os.homedir(), '.gitconfig'));
+  return files.filter((file) => {
+    const full = realPath(path.resolve(cwd, file));
+    return full === user || dirs.some((dir) => [path.join(dir, 'config'), path.join(dir, 'config.worktree')].includes(full) || full.startsWith(path.join(dir, 'hooks') + path.sep));
+  });
+}
+
 // --- decision ---------------------------------------------------------------------
 
 export function decide(event, host = 'claude') {
@@ -337,8 +378,9 @@ export function decide(event, host = 'claude') {
     const commands = splitCommands(raw);
     const gitCalls = commands.map((words) => parseGit(words, cwd)).filter(Boolean);
 
-    const bypass = checkBypass(raw, gitCalls);
+    const bypass = checkBypass(raw, gitCalls, commands);
     if (bypass) return human('bypass', bypass);
+    if (mergesRequest(commands)) return human('merge', 'слияние и одобрение MR или PR');
 
     for (const call of gitCalls.filter((item) => item.sub === 'push')) {
       const hit = checkPush(call);
@@ -355,6 +397,8 @@ export function decide(event, host = 'claude') {
     return null;
   }
 
+  const wiring = gitWiring(editedFiles(tool, input), cwd);
+  if (wiring.length) return human('bypass', `правка настроек или хуков git: ${wiring.join(', ')}`);
   const hits = checkProtected(editedFiles(tool, input), cwd);
   if (hits.length) return human('protected', `правка защищённого файла (CI, проверки, деплой, секреты): ${hits.join(', ')}`);
   return null;

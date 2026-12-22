@@ -94,7 +94,7 @@ describe('epic: the cards for people', { concurrency: 4 }, () => {
   test('tasks gives the cards: the epic, then the nodes parents first, without the comments they were written by', LIMITED, async () => {
     const e = newEpic([{ id: 'add', parents: ['list'] }, { id: 'list' }]);
     const cards = (await e.ok('tasks')).trim().split(/\n+---\n+/);
-    assert.deepEqual(cards.map((text) => text.split('\n')[0]), ['# Участники конференции', '# Срез list', '# Срез add']);
+    assert.deepEqual(cards.map((text) => text.split('\n')[0]), ['# Участники проекта', '# Срез list', '# Срез add']);
     assert.equal(cards[1].trim(), fs.readFileSync(path.join(e.dir, NODE), 'utf8').trim(), 'as it is, ready to copy');
     assert.equal((await e.ok('tasks', 'add')).trim(), fs.readFileSync(path.join(e.dir, 'nodes/add/task.md'), 'utf8').trim());
     assert.match(await e.refused('tasks', 'ghost'), /в плане нет узла ghost/);

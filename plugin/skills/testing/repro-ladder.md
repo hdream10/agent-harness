@@ -18,17 +18,15 @@ Playwright, Cypress или то, что уже стоит в проекте. С�
   - `open <url>` открывает браузер без окна. Дальше команды идут в ту же сессию: `snapshot`, `click`, `fill`, `eval`, `console`, `requests`. Остальные — в `--help`. Браузера нет — `install-browser`.
   - Запускай из временной папки вне репозитория: снимки страниц и логи CLI складывает в `.playwright-cli/` текущей папки.
   - Параллельным задачам — разные сессии: `-s=<имя>` перед командой.
-  - Два участника в одном браузере: `tab-new <url> --isolated-context=<имя>`.
+  - Два пользователя в одном браузере: `tab-new <url> --isolated-context=<имя>`.
   - Закончил — `close`. Забытый браузер провисит час.
 - **Свой код Playwright** — `run-code "async page => { ... }"` в той же сессии или скрипт во временной папке вне репозитория (`npm init -y && npm i playwright` там же).
 - **Electron**, два способа:
   - запустить приложение с `--remote-debugging-port=9222` и подключиться к нему: `npx -y @playwright/cli@latest attach --cdp=http://localhost:9222` или `chromium.connectOverCDP('http://localhost:9222')` в скрипте. Точность ниже, чем при обычном запуске;
   - скрипт с `_electron.launch({ args: ['<main.js>'] })`. API экспериментальный, нужен Electron 21 или новее.
-- **Звонки и медиа**: фейковые камера и микрофон включаются флагами Chromium `--use-fake-device-for-media-stream` и `--use-fake-ui-for-media-stream`. Свой сигнал — `--use-file-for-fake-video-capture=<файл.y4m>` и `--use-file-for-fake-audio-capture=<файл.wav>`. Для CLI флаги задаются файлом настроек: `open <url> --config=<файл>`, в файле `{ "browser": { "launchOptions": { "args": [<флаги>] } } }`. При подключении к уже запущенному Electron флаги передаются самому приложению при старте. Камера и микрофон доступны только на `https` и `localhost`: на `file:` и `data:` страницах `navigator.mediaDevices` нет.
 - **Плохая сеть**:
   - обычные запросы — `network-state-set offline` и `route <шаблон>` в CLI, в скрипте `context.setOffline(true)` и `page.route`;
-  - WebRTC этим не ломается: медиа идёт по UDP мимо такой эмуляции. Потери пакетов задаются через CDP: `Network.emulateNetworkConditions` с параметрами `packetLoss`, `packetQueueLength`, `packetReordering` в сессии `page.context().newCDPSession(page)` — из `run-code` или скрипта;
-  - обрыв связи — остановить TURN-сервер или закрыть трафик на уровне системы (macOS: `dnctl` и `pfctl`, Linux: `tc netem`). Это требует прав администратора, поэтому сначала вопрос пользователю.
+  - обрыв связи — закрыть трафик на уровне системы (macOS: `dnctl` и `pfctl`, Linux: `tc netem`). Это требует прав администратора, поэтому сначала вопрос пользователю.
 
 ## 3. Прямой запуск приложения
 
