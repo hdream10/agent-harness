@@ -132,14 +132,19 @@ export function repoState(cwd) {
     const ids = gitList(['hash-object', '--stdin-paths'], info.top, `${onDisk.join('\n')}\n`);
     onDisk.forEach((file, index) => blobs.set(file, ids[index] || 'unreadable'));
   }
+  return { ...info, head, ...fingerprint(blobs, [...blobs.keys()]), blobs, untracked };
+}
+
+// The two fingerprints over the named files only.
+export function fingerprint(blobs, files) {
   const hash = crypto.createHash('sha256');
   const code = crypto.createHash('sha256');
-  for (const file of [...blobs.keys()].sort()) {
+  for (const file of [...files].sort()) {
     const entry = `${file}\0${blobs.get(file)}\n`;
     hash.update(entry);
     if (!DOC_FILE.test(file)) code.update(entry);
   }
-  return { ...info, head, hash: hash.digest('hex'), code: code.digest('hex'), untracked };
+  return { hash: hash.digest('hex'), code: code.digest('hex') };
 }
 
 // HEAD's log: the entries that make a commit here (a pull that rebases picks them too, a
@@ -147,6 +152,8 @@ export function repoState(cwd) {
 // address of a remote may stand in such an entry, colons and all.
 const MADE_HERE = /^(commit|cherry-pick|revert|am\b|(rebase|pull)\b[^(]*\((pick|reword|edit|squash|fixup|continue)\)|(merge|pull)\b.*: Merge made)/;
 const REBASE_BASE = /^(rebase|pull)\b[^(]*(\(start\))?: checkout /;
+// The log itself, newest first: [, hash, time in seconds, action].
+const headMoves = (cwd) => gitList(['reflog', 'show', '--date=unix', '--format=%H %gd %gs', 'HEAD'], cwd).map((entry) => /^(\S+) \S+@\{(\d+)\} (.*)$/.exec(entry)).filter(Boolean);
 
 // Files that differ between the commit `since` and the working tree, untracked included.
 // What the session itself changed: uncommitted work and the commits made after `from`
@@ -163,7 +170,7 @@ export function changedSince(state, since, cwd, from, written = false) {
   if (!Number.isFinite(from)) return [...new Set([...gitList(['diff', '--name-only', '-z', since], cwd), ...state.untracked])];
   const uncommitted = gitList(['diff', '--name-only', '-z', 'HEAD'], cwd);
   const at = Math.floor(from / 1000);
-  const moves = gitList(['reflog', 'show', '--date=unix', '--format=%H %gd %gs', 'HEAD'], cwd).map((entry) => /^(\S+) \S+@\{(\d+)\} (.*)$/.exec(entry)).filter(Boolean);
+  const moves = headMoves(cwd);
   const made = new Set(moves.filter(([, , time, action]) => Number(time) >= at && MADE_HERE.test(action)).map(([, hash]) => hash));
   const bases = moves.filter(([, hash, , action]) => REBASE_BASE.test(action) && !made.has(hash)).map(([, hash]) => hash);
   const commits = gitList(['log', '--no-merges', '--format=%H %at', `--since=@${at}`, `${since}..HEAD`, '--not', ...new Set(bases)], cwd)
@@ -172,6 +179,25 @@ export function changedSince(state, since, cwd, from, written = false) {
     .map(([hash]) => hash);
   const own = commits.length ? gitList(['log', '--no-walk', '--name-only', '--format=', '-z', ...commits], cwd) : [];
   return [...new Set([...uncommitted, ...own, ...state.untracked])];
+}
+
+// Of these files, the ones a branch update after `from` (ms) did not bring: a file that is now
+// the same as in what was merged, or in what the branch was put onto, is not in its diff.
+// A rebase onto a commit the branch already had (a squash of a fixup) brings nothing.
+export function notBrought(state, files, from) {
+  const at = Math.floor(from / 1000);
+  const moves = headMoves(state.top);
+  const recent = moves.filter(([, , time]) => Number(time) >= at);
+  if (!recent.length) return files;
+  const had = (hash, index) => gitOut(['merge-base', '--is-ancestor', hash, String(moves[index + 1]?.[1])], state.top) !== null;
+  const tips = recent.filter(([, hash, , action], index) => /: Fast-forward$/.test(action) || (REBASE_BASE.test(action) && !had(hash, index))).map(([, hash]) => hash);
+  const merged = gitList(['log', '--no-walk', '--merges', '--format=%P', ...recent.map(([, hash]) => hash)], state.top).flatMap((parents) => parents.split(' ').slice(1));
+  let left = files;
+  for (const tip of new Set([...tips, ...merged])) {
+    const theirs = new Map(gitList(['ls-tree', '-r', '-z', tip], state.top).map((entry) => [entry.slice(entry.indexOf('\t') + 1), entry.split(/[ \t]/)[2]]));
+    left = left.filter((file) => theirs.get(file) !== state.blobs.get(file));
+  }
+  return left;
 }
 
 export function onlyDocs(files) {
@@ -298,10 +324,11 @@ function rememberTree(session, top, env) {
   }
 }
 
-// The closest folder up the tree that holds `.git`: a repository, its worktree, a submodule.
-// A worktree may lie inside the repository it belongs to, so the path alone does not tell.
-function nearestRepo(dir) {
-  let at = dir;
+// The closest folder up the tree from a file that holds `.git`: a repository, its worktree, a
+// submodule. The file and its folder may not exist yet. A worktree may lie inside the repository
+// it belongs to, so the path alone does not tell.
+function nearestRepo(file) {
+  let at = path.dirname(file);
   while (!fs.existsSync(path.join(at, '.git')) && path.dirname(at) !== at) at = path.dirname(at);
   return fs.existsSync(path.join(at, '.git')) ? at : null;
 }
@@ -326,15 +353,13 @@ export function noteTrees(session, cwd, files, env = process.env) {
   if (!session || !files.length) return;
   try {
     const known = sessionTrees(session, env);
-    for (const file of files) {
-      let dir = path.dirname(path.resolve(cwd, file));
-      while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
-      const near = nearestRepo(dir);
-      if (!near || known.includes(near)) continue;
-      const top = repoInfo(near)?.top;
-      if (!top || known.includes(top) || throwaway(top, env) || !markStart(repoState(top), session)) continue;
-      rememberTree(session, top, env);
-      known.push(top);
+    for (const near of new Set(files.map((file) => nearestRepo(path.resolve(cwd, file))).filter(Boolean))) {
+      const info = repoInfo(near);
+      // A worktree deleted and made again at the same path is known but has lost its start.
+      if (!info || (known.includes(info.top) && readState(info, `${sessionKey(session)}.json`).length)) continue;
+      if (throwaway(info.top, env) || !markStart(repoState(info.top), session) || known.includes(info.top)) continue;
+      rememberTree(session, info.top, env);
+      known.push(info.top);
     }
   } catch {
     // the list is a convenience of the stop hook: an edit never waits for it
@@ -352,44 +377,71 @@ export function realPath(file) {
   return path.join(fs.realpathSync(current), ...missing);
 }
 
-// The files the tools of a session wrote after a reviewer was last started or asked to go
-// on: the guard empties the list at that moment and adds every file edited since. No list -
-// the guard saw no reviewer start (Codex, a session after a restart of the machine). What a
-// branch update brought is nobody's edit; in a repository first edited after the review the
-// files the tools edited count like anywhere else.
+// What the guard saw of a session, a line each: `<ms> <file>` for an edit made by its tools,
+// `review` once a reviewer was started. No such line - the guard saw no start (Codex, a session
+// after a restart of the machine) - and the record of the session is all there is to go by.
 const editedFile = (session, env) => `${treesFile(session, env)}.edited`;
 
-export function markReviewed(session, env = process.env) {
-  if (!session) return;
-  try {
-    fs.mkdirSync(path.dirname(editedFile(session, env)), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(editedFile(session, env), '');
-  } catch {
-    // nowhere to keep the list: one start of the reviewer covers the session, as before
-  }
+function noteLines(session, lines, env) {
+  fs.mkdirSync(path.dirname(editedFile(session, env)), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(editedFile(session, env), lines.map((line) => `${line}\n`).join(''));
 }
 
 export function noteEdits(session, cwd, files, env = process.env) {
   try {
-    if (session && files.length && fs.existsSync(editedFile(session, env))) fs.appendFileSync(editedFile(session, env), files.map((file) => `${realPath(path.resolve(cwd, file))}\n`).join(''));
+    const inRepos = files.map((file) => path.resolve(cwd, file)).filter(nearestRepo);
+    if (session && inRepos.length) noteLines(session, inRepos.map((file) => `${Date.now()} ${realPath(file)}`), env);
   } catch {
     // an edit never waits for the list
   }
 }
 
-export function editedSince(session, env = process.env) {
+// { files: Map of an edited file to the time of its last edit, reviewSeen }, or null: no list.
+export function sessionEdits(session, env = process.env) {
   try {
-    return new Set(fs.readFileSync(editedFile(session, env), 'utf8').split('\n').filter(Boolean));
+    const lines = fs.readFileSync(editedFile(session, env), 'utf8').split('\n');
+    const files = new Map(lines.map((line) => /^(\d+) (.+)$/.exec(line)).filter(Boolean).map(([, at, file]) => [file, Number(at)]));
+    return { files, reviewSeen: lines.includes('review') };
   } catch {
     return null;
   }
 }
 
-// Whether a message of the session goes to a reviewer it started: by the name the session gave
-// the agent or by the id the start returned, as the record of the session (Claude Code) has them.
-export function reviewerAsked(to, transcript) {
+// The trees a text names by their paths. The longest path goes first and is taken out of the
+// text: a worktree inside a repository does not name the repository, and `<repo>-second` is
+// not `<repo>`.
+function namedTrees(text, trees) {
+  let rest = String(text || '');
+  return [...trees].sort((a, b) => b.length - a.length).filter((top) => {
+    const before = rest;
+    rest = rest.replace(new RegExp(`(?<![\\p{L}\\p{N}_./~-])${top.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_@+~-]|\\.[\\p{L}\\p{N}_])`, 'gu'), ' ');
+    return rest !== before;
+  });
+}
+
+// Remembers what the reviewer was given: the content of every file of the tree at that moment.
+// The trees are the ones the first of the texts that names any speaks of, else the home one.
+export function markReviewed(session, cwd, texts, env = process.env) {
+  if (!session) return;
+  try {
+    const home = [repoInfo(cwd)?.top].filter(Boolean);
+    const trees = new Set([...home, ...sessionTrees(session, env)]);
+    const named = texts.map((text) => namedTrees(text, trees)).find((list) => list.length) || home;
+    noteLines(session, ['review'], env);
+    for (const state of named.map(repoState).filter(Boolean)) {
+      fs.writeFileSync(path.join(harnessDir(state), `${sessionKey(session)}.reviewed`), JSON.stringify({ at: Date.now(), blobs: [...state.blobs] }));
+    }
+  } catch {
+    // nowhere to keep the mark: one start of the reviewer covers the session, as before
+  }
+}
+
+// The card of the reviewer a message of the session goes to, or null when it goes to anybody
+// else: by the name the session gave the agent or by the id the start returned, as the record
+// of the session (Claude Code) has them.
+export function reviewerCard(to, transcript) {
   const name = String(to || '').replace(/ \[[^\]]*\]$/, '');
-  if (!name) return false;
+  if (!name) return null;
   const parse = (line) => {
     try {
       return JSON.parse(line);
@@ -401,15 +453,15 @@ export function reviewerAsked(to, transcript) {
   try {
     lines = fs.readFileSync(String(transcript), 'utf8').split('\n');
   } catch {
-    return false;
+    return null;
   }
   const calls = lines
     .filter((line) => line.includes('"subagent_type":"harness:reviewer"'))
     .flatMap((line) => parse(line)?.message?.content ?? [])
     .filter((part) => part?.type === 'tool_use' && part.input?.subagent_type === 'harness:reviewer');
-  if (calls.some((call) => call.input.name === name)) return true;
   const started = lines.filter((line) => line.includes(`"agentId":${JSON.stringify(name)}`)).map((line) => parse(line)?.message?.content?.[0]?.tool_use_id);
-  return calls.some((call) => started.includes(call.id));
+  const call = calls.findLast((item) => item.input.name === name || started.includes(item.id));
+  return call ? String(call.input.prompt || '') : null;
 }
 
 // Whether a process with this id is running. A broken or empty id is nobody's.

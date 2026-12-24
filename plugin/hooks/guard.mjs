@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { harnessHome } from '../scripts/install.mjs';
-import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, markReviewed, noteEdits, noteTrees, protectedMatcher, readStdinJson, realPath, repoInfo, reviewerAsked } from '../scripts/lib.mjs';
+import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, markReviewed, noteEdits, noteTrees, protectedMatcher, readStdinJson, realPath, repoInfo, reviewerCard } from '../scripts/lib.mjs';
 
 // --- shell command parsing ------------------------------------------------------
 
@@ -453,14 +453,15 @@ export function decide(event, host = 'claude') {
 }
 
 // What the stop hook will need to know of this call: another repository the session edits, a
-// file edited after the review, a reviewer started or asked to go on. Kept after the verdict
+// file it edits, a reviewer started or asked to go on. Kept after the verdict
 // is out, and a denied call changes nothing and is not kept.
 function remember(event) {
   const [tool, input, cwd] = [event.tool_name || '', event.tool_input || {}, event.cwd || process.cwd()];
   noteTrees(event.session_id, cwd, editedFiles(tool, input));
   noteEdits(event.session_id, cwd, editedFiles(tool, input));
-  const starts = (tool === 'Agent' || tool === 'Task') && input.subagent_type === 'harness:reviewer';
-  if (starts || (tool === 'SendMessage' && reviewerAsked(input.to, event.transcript_path))) markReviewed(event.session_id);
+  if ((tool === 'Agent' || tool === 'Task') && input.subagent_type === 'harness:reviewer') markReviewed(event.session_id, cwd, [input.prompt]);
+  const card = tool === 'SendMessage' ? reviewerCard(input.to, event.transcript_path) : null;
+  if (card !== null) markReviewed(event.session_id, cwd, [input.message, card]);
 }
 
 function main() {

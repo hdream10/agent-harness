@@ -7,18 +7,20 @@
 // of the harness looked at, and a changed plan no plan reviewer replayed on the code.
 // Each reminder comes once per state of the code: an agent that only answers questions is
 // not told the same thing after every reply.
-// A reviewer that ran once does not cover what was written later: the guard lists the files
-// the tools of the session edit after the reviewer starts, and more than two code files of
-// that list ask for a round on the diff of the fixes.
+// A reviewer that ran once does not cover what was written later: the guard keeps the content
+// of the tree the reviewer was given, and more than two code files that differ from it ask for
+// a round on the diff of the fixes. In Codex the guard sees no start of a reviewer: there the
+// files patched after the last start in the record of the session are counted.
 // The session may edit other repositories and worktrees than the one it started in: the guard
-// notes them, and each is looked at in the same way.
+// notes them, and each is looked at in the same way. Others may work there too, so only the
+// files the tools of this session edited count.
 // The checks go by the code alone: an edit of a document after a green verify does not ask
 // for them again, and a verify that is running right now is not asked for a second time.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { kindOf } from '../scripts/diff.mjs';
-import { changedSince, editedSince, harnessDir, onlyDocs, planMatcher, readState, readStdinJson, repoInfo, repoState, sessionKey, sessionTrees, stamped, verifyCommand, verifyRunning } from '../scripts/lib.mjs';
+import { changedSince, fingerprint, harnessDir, notBrought, onlyDocs, planMatcher, readState, readStdinJson, repoInfo, repoState, sessionEdits, sessionKey, sessionTrees, stamped, verifyCommand, verifyRunning } from '../scripts/lib.mjs';
 
 // The always-on rules send anything wider to the flow, and the flow ends in a review.
 const SMALL_CHANGE = 2;
@@ -26,15 +28,18 @@ const roleName = (role) => `harness${process.argv.includes('codex') ? '-' : ':'}
 
 // How the record of a session shows that a role ran: the Agent call of Claude Code, the
 // spawn_agent call of Codex. Text that only mentions the role is quoted differently there.
-// Without a readable record there is no telling, and the hook does not guess.
+// Returns the time of the last start (ms), or null when there was none. Without a readable
+// record there is no telling, and the hook does not guess: Infinity, nothing is later than that.
 let record;
-function ran(role, transcript) {
+function lastRun(role, transcript) {
   try {
-    record ??= fs.readFileSync(String(transcript), 'utf8');
+    record ??= fs.readFileSync(String(transcript), 'utf8').split('\n');
   } catch {
-    return true;
+    return Infinity;
   }
-  return new RegExp(`"subagent_type":"harness:${role}"|"name":"spawn_agent".*\\\\"agent_type\\\\":\\\\"harness-${role}\\\\"`).test(record);
+  const call = new RegExp(`"subagent_type":"harness:${role}"|"name":"spawn_agent".*\\\\"agent_type\\\\":\\\\"harness-${role}\\\\"`);
+  const line = record.findLast((item) => call.test(item));
+  return line === undefined ? null : Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1]) || Infinity;
 }
 
 function allow() {
@@ -48,9 +53,21 @@ const WORKERS = new Set(['subagent', 'workflow', 'teammate']);
 const OVER = /^(completed|complete|done|failed|error|killed|stopped|cancell?ed)$/i;
 const waitsForAgents = (event) => Array.isArray(event.background_tasks) && event.background_tasks.some((task) => WORKERS.has(task?.type) && !OVER.test(String(task?.status || '')));
 
+// Which of these files changed since the reviewer saw them; null - it saw none of this tree.
+function afterReview(state, session, files, editedAt, reviewSeen, transcript) {
+  const [given] = readState(state, `${session}.reviewed`);
+  if (given) {
+    const { at, blobs } = JSON.parse(given);
+    const before = new Map(blobs);
+    return notBrought(state, files.filter((file) => before.get(file) !== state.blobs.get(file)), at);
+  }
+  const at = reviewSeen ? null : lastRun('reviewer', transcript);
+  return at === null ? null : files.filter((file) => editedAt(file) > at);
+}
+
 // One repository of the session: what it is asked to do there before handing in, or null.
 // `elsewhere`: not the folder the session runs in, so the message names it.
-function look(cwd, session, transcript, elsewhere, edited) {
+function look(cwd, session, transcript, elsewhere, edits) {
   const state = repoState(cwd);
   if (!state || state.head === 'none') return null;
   const [snapshot] = readState(state, `${session}.json`);
@@ -58,10 +75,12 @@ function look(cwd, session, transcript, elsewhere, edited) {
   const start = JSON.parse(snapshot);
   if (start.hash === state.hash) return null;
 
-  const changed = changedSince(state, start.head, cwd, start.at);
+  const editedAt = (file) => edits?.files.get(path.join(state.top, file));
+  const own = (file) => !elsewhere || !edits || editedAt(file) !== undefined;
+  const changed = changedSince(state, start.head, cwd, start.at).filter(own);
   // A review is for what the session wrote: old commits of the branch that it only moved
   // onto a fresh base are checked again, but are not its diff or its plan.
-  const written = changedSince(state, start.head, cwd, start.at, true);
+  const written = changedSince(state, start.head, cwd, start.at, true).filter(own);
   const isPlan = planMatcher(cwd);
   const isCode = (file) => kindOf(file) === 'code' && !isPlan(file);
   const plans = written.filter(isPlan);
@@ -69,26 +88,30 @@ function look(cwd, session, transcript, elsewhere, edited) {
   const code = rest.length > 0 && !onlyDocs(rest);
   if (!code && !plans.length) return null;
 
-  // What this session was already told about this very state of the code.
-  const mark = (about) => (about === 'verify' ? state.code : state.hash);
+  // What this session was already told about this very state of the code. Where others work
+  // too, it is the state of its own files.
+  const seen = elsewhere ? fingerprint(state.blobs, changed) : state;
+  const mark = (about) => (about === 'verify' ? seen.code : seen.hash);
   const told = (about) => readState(state, `${session}.${about}`).some((hash) => hash === mark(about));
   const asks = [];
   const remembered = [];
-  if (code && !stamped(state) && !told('verify') && !verifyRunning(state)) {
+  const passed = stamped(state);
+  // Its own files passed here: what others change next to them does not ask for the checks again.
+  if (elsewhere && passed) remembered.push('verify');
+  if (code && !passed && !told('verify') && !verifyRunning(state)) {
     remembered.push('verify');
     asks.push(
       `Проверки на текущем состоянии не проходили: запусти ${verifyCommand()}${elsewhere ? ' из этой папки' : ''} и покажи результат. ` +
         `Проверка упала на окружении, а не на коде — это не блокер: поставь зависимости сам (${verifyCommand()} --install) и запусти её снова.`,
     );
   }
-  if (written.filter(isCode).length > SMALL_CHANGE && !told('review')) {
-    // `edited`: what the tools of the session wrote after the last review, by the guard's list.
-    // Without the list one start of the reviewer covers the session, as before.
-    const later = written.filter((file) => isCode(file) && edited?.has(path.join(state.top, file)));
-    if (!ran('reviewer', transcript)) {
+  const wide = written.filter(isCode);
+  if (wide.length > SMALL_CHANGE && !told('review')) {
+    const later = afterReview(state, session, wide, editedAt, edits?.reviewSeen, transcript);
+    if (!later) {
       remembered.push('review');
       asks.push(
-        `Изменение шире двух файлов кода, а ревьюер harness в этой сессии не запускался. Ревью обязательно: отдай дифф и требования роли ${roleName('reviewer')} и разбери находки. ` +
+        `Изменение шире двух файлов кода, а ревьюеру harness его в этой сессии не отдавали. Ревью обязательно: отдай дифф и требования роли ${roleName('reviewer')} и разбери находки. ` +
           'Собственный просмотр и другие скиллы ревью его не заменяют.',
       );
     } else if (later.length > SMALL_CHANGE) {
@@ -96,11 +119,10 @@ function look(cwd, session, transcript, elsewhere, edited) {
       asks.push(`После последнего ревью менялся код (файлов: ${later.length}), и ревьюер этих правок не видел: отдай дифф правок роли ${roleName('reviewer')} — круг по правкам — и разбери находки.`);
     }
   }
-  if (plans.length && !told('plan') && !ran('plan-reviewer', transcript)) {
+  if (plans.length && !told('plan') && lastRun('plan-reviewer', transcript) === null) {
     remembered.push('plan');
     asks.push(`План менялся, а его ревью по коду в этой сессии не запускалось: отдай план и требования роли ${roleName('plan-reviewer')} и разбери находки до передачи плана людям.`);
   }
-  if (!asks.length) return null;
   try {
     const dir = harnessDir(state);
     for (const about of remembered) fs.writeFileSync(path.join(dir, `${session}.${about}`), mark(about));
@@ -109,6 +131,7 @@ function look(cwd, session, transcript, elsewhere, edited) {
     // nothing to remember it in
   }
   /* node:coverage enable */
+  if (!asks.length) return null;
   const what = `${code ? 'менялся код' : 'менялся план'} (файлов: ${changed.length})`;
   return `${elsewhere ? `В папке ${state.top} эта сессия тоже работала: ${what}` : `в этой сессии ${what}`}. ${asks.join(' ')}`;
 }
@@ -119,11 +142,11 @@ try {
   const cwd = event.cwd || process.cwd();
   const home = repoInfo(cwd)?.top;
   const others = sessionTrees(event.session_id).filter((top) => top !== home && fs.existsSync(top));
-  const edited = editedSince(event.session_id);
+  const edits = sessionEdits(event.session_id);
   // A repository that cannot be read - a broken note of the hooks, say - does not silence the rest.
   const safe = (dir, index) => {
     try {
-      return look(dir, sessionKey(event.session_id), event.transcript_path, index > 0, edited);
+      return look(dir, sessionKey(event.session_id), event.transcript_path, index > 0, edits);
     } catch {
       return null;
     }
