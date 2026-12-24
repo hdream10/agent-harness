@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitHooksStatus } from '../scripts/install.mjs';
-import { PLUGIN_ROOT, harnessDir, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
+import { PLUGIN_ROOT, markStart, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
 
 const event = readStdinJson();
 const cwd = event.cwd || process.cwd();
@@ -21,10 +21,8 @@ if (host === 'claude') {
 
 try {
   const state = repoState(cwd);
-  const dir = state && event.session_id ? harnessDir(state) : null;
+  const dir = state && event.session_id ? markStart(state, event.session_id) : null;
   if (dir) {
-    const file = path.join(dir, `session-${String(event.session_id).replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
-    if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ head: state.head, hash: state.hash, at: Date.now() }));
     const monthAgo = Date.now() - 30 * 24 * 3600 * 1000;
     for (const name of fs.readdirSync(dir)) {
       if (name.startsWith('session-') && fs.statSync(path.join(dir, name)).mtimeMs < monthAgo) fs.rmSync(path.join(dir, name));

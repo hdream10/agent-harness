@@ -860,6 +860,312 @@ describe('session start, verify and the stop hook', () => {
       assert.deepEqual(stop(repo, 's1'), {});
       assert.deepEqual(stop(repo, 's1', { transcript_path: path.join(newDir(), 'gone.jsonl') }), {});
     });
+
+    // Seen on a branch of ninety files: the reviewers ran, the code was fixed after their remarks,
+    // and the fix went out with no reviewer. One start of the role covered the whole session.
+    const all = ['src/a.js', 'src/b.js', 'src/c.js'];
+    const reviewed = record(agentCall('harness:reviewer'));
+    // One session with a place of its own for the lists of the guard.
+    function sitting(repo = wide()) {
+      const env = { HARNESS_HOME: newDir() };
+      const tool = (name, input, extra = {}) => runScript('hooks/guard.mjs', [], { cwd: repo, input: { session_id: 's1', cwd: repo, tool_name: name, tool_input: input, ...extra }, env });
+      const check = () => assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      return {
+        repo,
+        env,
+        tool,
+        check,
+        review: (name = 'Agent') => tool(name, { subagent_type: 'harness:reviewer', prompt: 'Работай по карточке.' }),
+        // the edit goes through the guard first, as the tools of a session do
+        fix: (files, value = 2) => {
+          for (const file of files) {
+            assert.equal(tool('Edit', { file_path: path.join(repo, file) }).stdout, '');
+            write(repo, file, `module.exports = ${value};\n`);
+          }
+          check();
+        },
+        stop: () => JSON.parse(runScript('hooks/stop-verify.mjs', [], { cwd: repo, input: { session_id: 's1', cwd: repo, transcript_path: reviewed }, env }).stdout),
+      };
+    }
+    const AFTER = /После последнего ревью менялся код \(файлов: 3\), и ревьюер этих правок не видел: отдай дифф правок роли harness:reviewer — круг по правкам — и разбери находки\./;
+
+    test('the code was fixed after the review: a round on the diff of the fixes, once per state', () => {
+      const s = sitting();
+      assert.deepEqual([s.review().status, s.review().stdout], [0, '']);
+      assert.deepEqual(s.stop(), {});
+      s.fix(all);
+      const blocked = s.stop();
+      assert.equal(blocked.decision, 'block');
+      assert.match(blocked.reason, AFTER);
+      assert.doesNotMatch(blocked.reason, /Ревью обязательно|verify\.mjs/);
+      assert.deepEqual(s.stop(), {});
+      // the reviewer is started again on the fixes: nothing is left to remind of
+      s.fix(all, 3);
+      s.review('Task');
+      assert.deepEqual(s.stop(), {});
+    });
+
+    test('two files fixed after the review are a small change; another role started is not a review', () => {
+      const s = sitting();
+      s.review();
+      s.fix(['src/a.js', 'src/b.js']);
+      s.tool('Agent', { subagent_type: 'harness:developer' });
+      assert.deepEqual(s.stop(), {});
+      s.fix(['src/c.js', 'docs/note.md']);
+      assert.match(s.stop().reason, AFTER);
+    });
+
+    test('what git does to the branch is not an edit: a commit, a rebase, a merge that brought the code of others', () => {
+      const repo = project();
+      git(repo, ['checkout', '-q', '-b', 'feature']);
+      start(repo, 's1');
+      const s = sitting(repo);
+      s.fix(all, 1);
+      s.review();
+      commitOk(repo, 'feat: wide');
+      assert.deepEqual(s.stop(), {});
+      const others = (value) => {
+        git(repo, ['checkout', '-q', 'main']);
+        for (const file of ['src/x.js', 'src/y.js', 'src/z.js']) write(repo, file, `module.exports = ${value};\n`);
+        commitOk(repo, `feat: others ${value}`);
+        git(repo, ['checkout', '-q', 'feature']);
+      };
+      others(1);
+      assert.equal(git(repo, ['rebase', '-q', 'main']).status, 0);
+      s.check();
+      assert.deepEqual(s.stop(), {});
+      others(2);
+      assert.equal(git(repo, ['merge', '-q', '--no-edit', 'main']).status, 0);
+      s.check();
+      assert.deepEqual(s.stop(), {});
+    });
+
+    test('a fix is an edit whatever git does with it next: folded into the old commit', () => {
+      const s = sitting();
+      commitOk(s.repo, 'feat: wide');
+      s.review();
+      s.fix(all);
+      git(s.repo, ['add', '-A']);
+      assert.equal(git(s.repo, ['commit', '-q', '--amend', '--no-edit']).status, 0);
+      assert.match(s.stop().reason, AFTER);
+    });
+
+    test('the fixes go to the same reviewer by a message: by its name, by the id of its start', () => {
+      const started = (id, name) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Agent', input: { subagent_type: 'harness:reviewer', ...(name ? { name } : {}) } }] } });
+      const result = (id, agentId) => JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id }] }, toolUseResult: { agentId } });
+      const transcript = record(
+        talk('только текст с "subagent_type":"harness:reviewer" и "agentId":"a11"'),
+        JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't0', name: 'Agent', input: { subagent_type: 'harness:developer', name: 'dev' } }] } }),
+        started('t1', 'branch-review'),
+        started('t2'),
+        result('t0', 'a00'),
+        result('t2', 'a22'),
+        '{"type":"user","toolUseResult":{"agentId":"a22"',
+        '{"type":"assistant","message":{"content":[{"input":{"subagent_type":"harness:reviewer"',
+      );
+      const s = sitting();
+      const send = (to, extra = { transcript_path: transcript }) => s.tool('SendMessage', { to, message: 'Круг 2.' }, extra);
+      s.review();
+      s.fix(all);
+      // a message to another role, to nobody, with no record to tell by: the fixes stay unseen
+      for (const to of ['dev', 'a00', 'a11', '', undefined]) send(to);
+      send('branch-review', {});
+      send('branch-review', { transcript_path: path.join(newDir(), 'gone.jsonl') });
+      assert.match(s.stop().reason, AFTER);
+      send('branch-review [3fa9c1]');
+      assert.deepEqual(s.stop(), {});
+      s.fix(all, 3);
+      send('a22');
+      assert.deepEqual(s.stop(), {});
+    });
+
+    test('the guard saw no reviewer start, or has nowhere to keep the list: one start covers the session, as before', () => {
+      // Codex, a session that goes on after a restart of the machine
+      const s = sitting();
+      s.fix(all);
+      assert.deepEqual(s.stop(), {});
+      // the place of the list is taken: the edits and the reviewer go through all the same
+      const taken = sitting();
+      fs.mkdirSync(path.join(taken.env.HARNESS_HOME, 'trees', 'session-s1.edited'), { recursive: true });
+      assert.deepEqual([taken.review().status, taken.review().stdout], [0, '']);
+      taken.fix(all);
+      assert.deepEqual(taken.stop(), {});
+      const nowhere = sitting();
+      fs.writeFileSync(path.join(nowhere.env.HARNESS_HOME, 'trees'), '');
+      assert.deepEqual([nowhere.review().status, nowhere.review().stdout], [0, '']);
+      // a reviewer started with no session, outside any repository
+      const res = runScript('hooks/guard.mjs', [], { cwd: s.repo, input: { cwd: s.repo, tool_name: 'Agent', tool_input: { subagent_type: 'harness:reviewer' } }, env: s.env });
+      assert.deepEqual([res.status, res.stdout, res.stderr], [0, '', '']);
+      assert.equal(sitting(newDir()).review().status, 0);
+    });
+  });
+
+  // Seen on a feature of two merge requests: the lead session sat in one worktree, the code was
+  // written in another, and the stop hook, looking at its own folder only, had nothing to say.
+  describe('the session edits another repository', () => {
+    const noted = (cwd, input, home, args = []) => runScript('hooks/guard.mjs', args, { cwd, input: { session_id: 's1', cwd, ...input }, env: { HARNESS_HOME: home } });
+    const edit = (cwd, file, home) => noted(cwd, { tool_name: 'Edit', tool_input: { file_path: file } }, home);
+    const stopAt = (cwd, home, extra = {}) => JSON.parse(runScript('hooks/stop-verify.mjs', [], { cwd, input: { session_id: 's1', cwd, ...extra }, env: { HARNESS_HOME: home } }).stdout);
+    const list = (home) => (fs.existsSync(path.join(home, 'trees', 'session-s1')) ? fs.readFileSync(path.join(home, 'trees', 'session-s1'), 'utf8').split('\n').filter(Boolean) : []);
+    const real = (dir) => fs.realpathSync(dir);
+    const quote = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const code = (repo, ...files) => files.forEach((file) => write(repo, file, 'module.exports = 1;\n'));
+
+    test('another repository is noted before the edit and checked at the stop', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      start(here, 's1');
+      assert.equal(edit(here, path.join(there, 'src/a.js'), home).stdout, '');
+      assert.deepEqual(list(home), [real(there)]);
+      code(there, 'src/a.js', 'src/b.js', 'src/c.js');
+      // the same repository by its real path, by a link to it and in a folder that is not there yet: still one line
+      const link = path.join(newDir(), 'link');
+      fs.symlinkSync(there, link);
+      for (const file of [path.join(real(there), 'src/b.js'), path.join(link, 'src/c.js'), path.join(there, 'src/deep/new/d.js')]) edit(here, file, home);
+      assert.deepEqual(list(home), [real(there)]);
+
+      const transcript = record(talk('готово'));
+      const blocked = stopAt(here, home, { transcript_path: transcript });
+      assert.equal(blocked.decision, 'block');
+      assert.match(
+        blocked.reason,
+        new RegExp(`^harness: В папке ${quote(real(there))} эта сессия тоже работала: менялся код \\(файлов: 3\\)\\. Проверки на текущем состоянии не проходили: запусти node ".*verify\\.mjs" из этой папки и покажи результат\\..*Ревью обязательно.*скажи это прямо и остановись\\.$`),
+      );
+      // told once per state of that repository
+      assert.deepEqual(stopAt(here, home, { transcript_path: transcript }), {});
+      write(there, 'src/a.js', 'module.exports = 2;\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: there }).status, 0);
+      assert.match(stopAt(here, home, { transcript_path: transcript }).reason, /тоже работала: менялся код \(файлов: 3\)\. Изменение шире двух файлов кода/);
+      write(there, 'src/a.js', 'module.exports = 3;\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: there }).status, 0);
+      assert.deepEqual(stopAt(here, home, { transcript_path: record(agentCall('harness:reviewer')) }), {});
+    });
+
+    test('a worktree of the same repository is a tree of its own, and both are asked about in one message', () => {
+      const [here, home] = [project(), newDir()];
+      const side = path.join(newDir(), 'side');
+      assert.equal(git(here, ['worktree', 'add', '-q', '-b', 'side', side]).status, 0);
+      start(here, 's1');
+      edit(here, path.join(here, 'src/a.js'), home);
+      edit(here, path.join(side, 'src/a.js'), home);
+      assert.deepEqual(list(home), [real(here), real(side)]);
+      code(here, 'src/a.js');
+      code(side, 'src/a.js', 'src/b.js');
+      const reason = stopAt(here, home).reason;
+      assert.match(reason, new RegExp(`^harness: в этой сессии менялся код \\(файлов: 1\\)\\. Проверки .*verify\\.mjs" и покажи результат\\..* В папке ${quote(real(side))} эта сессия тоже работала: менялся код \\(файлов: 2\\)\\. Проверки .* из этой папки`));
+      assert.equal(reason.match(/скажи это прямо и остановись/g).length, 1);
+    });
+
+    test('the session moved to another folder: the repository it left is still checked', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      start(here, 's1');
+      edit(here, path.join(here, 'src/a.js'), home);
+      code(here, 'src/a.js');
+      start(there, 's1');
+      const reason = stopAt(there, home).reason;
+      assert.match(reason, new RegExp(`^harness: В папке ${quote(real(here))} эта сессия тоже работала: менялся код \\(файлов: 1\\)`));
+      assert.doesNotMatch(reason, /в этой сессии/);
+      // a folder that is no repository at all is a place to stop in as well
+      code(here, 'src/b.js');
+      assert.match(stopAt(newDir(), home).reason, /^harness: В папке .* менялся код \(файлов: 2\)/);
+    });
+
+    test('a worktree inside a repository that is already noted is noted as well', () => {
+      const [here, home] = [project(), newDir()];
+      const inner = path.join(here, '.claude/worktrees/task');
+      start(here, 's1');
+      edit(here, path.join(here, 'src/a.js'), home);
+      assert.equal(git(here, ['worktree', 'add', '-q', '-b', 'task', inner]).status, 0);
+      edit(here, path.join(inner, 'src/a.js'), home);
+      assert.deepEqual(list(home), [real(here), real(inner)]);
+      code(inner, 'src/a.js', 'src/b.js', 'src/c.js');
+      assert.match(stopAt(here, home).reason, new RegExp(`В папке ${quote(real(inner))} эта сессия тоже работала: менялся код \\(файлов: 3\\)`));
+    });
+
+    test('a repository first edited after the review is counted whole', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      const transcript = record(agentCall('harness:reviewer'));
+      start(here, 's1');
+      noted(here, { tool_name: 'Agent', tool_input: { subagent_type: 'harness:reviewer' } }, home);
+      for (const file of ['src/a.js', 'src/b.js', 'src/c.js']) edit(here, path.join(there, file), home);
+      code(there, 'src/a.js', 'src/b.js', 'src/c.js');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: there }).status, 0);
+      assert.match(stopAt(here, home, { transcript_path: transcript }).reason, /тоже работала: менялся код \(файлов: 3\)\. После последнего ревью менялся код \(файлов: 3\)/);
+    });
+
+    test('a note of the hooks that cannot be read in one repository does not silence the others', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      start(here, 's1');
+      edit(here, path.join(there, 'src/a.js'), home);
+      code(here, 'src/a.js');
+      code(there, 'src/a.js');
+      fs.writeFileSync(path.join(stateDirs(repoState(there))[0], 'session-s1.json'), '{');
+      const reason = stopAt(here, home).reason;
+      assert.match(reason, /^harness: в этой сессии менялся код \(файлов: 1\)/);
+      assert.doesNotMatch(reason, /В папке/);
+    });
+
+    test('a scratch repository of the agent in the temp directory is not work to check', () => {
+      const [here, scratch, cloned, home] = [project(), project(), project(), newDir()];
+      const asAgent = (file, env) => runScript('hooks/guard.mjs', [], { cwd: here, input: { session_id: 's1', cwd: here, tool_name: 'Edit', tool_input: { file_path: file } }, env: { HARNESS_HOME: home, HARNESS_HOOKS_IN_TEMP: '', ...env } });
+      const tmp = path.dirname(real(scratch));
+      asAgent(path.join(scratch, 'src/a.js'), { TMPDIR: tmp });
+      assert.deepEqual(list(home), []);
+      // a clone of a real project in the same place is work, and so is anything when the temp directory cannot be told
+      git(cloned, ['remote', 'add', 'origin', 'https://example.com/team/project.git']);
+      asAgent(path.join(cloned, 'src/a.js'), { TMPDIR: tmp });
+      asAgent(path.join(scratch, 'src/a.js'), { TMPDIR: path.join(tmp, 'gone') });
+      assert.deepEqual(list(home), [real(cloned), real(scratch)]);
+    });
+
+    test('an edit the guard denies, and a folder that only looks like a repository, are not noted', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      const patch = `*** Begin Patch\n*** Update File: ${path.join(there, '.github/workflows/ci.yml')}\n@@\n-1\n+2\n*** End Patch\n`;
+      const res = runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: there, input: { session_id: 's1', cwd: there, tool_name: 'apply_patch', tool_input: { command: patch } }, env: { HARNESS_HOME: home } });
+      assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, 'deny');
+      const fake = newDir();
+      fs.mkdirSync(path.join(fake, '.git'));
+      edit(here, path.join(fake, 'src/a.js'), home);
+      assert.deepEqual(list(home), []);
+    });
+
+    test('Codex: the files of a patch', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      const patch = `*** Begin Patch\n*** Update File: ${path.join(there, 'src/a.js')}\n@@\n-1\n+2\n*** End Patch\n`;
+      noted(here, { tool_name: 'apply_patch', tool_input: { command: patch } }, home, ['--host', 'codex']);
+      assert.deepEqual(list(home), [real(there)]);
+    });
+
+    test('what is not noted: a command, a file outside any repository, a call without a session', () => {
+      const [here, home] = [project(), newDir()];
+      noted(here, { tool_name: 'Bash', tool_input: { command: 'ls' } }, home);
+      edit(here, path.join(newDir(), 'notes/today.md'), home);
+      runScript('hooks/guard.mjs', [], { cwd: here, input: { cwd: here, tool_name: 'Edit', tool_input: { file_path: path.join(here, 'src/a.js') } }, env: { HARNESS_HOME: home } });
+      assert.deepEqual(fs.readdirSync(home), []);
+    });
+
+    test('a noted repository that is gone or was left as it was asks for nothing', () => {
+      const [here, there, gone, home] = [project(), project(), project(), newDir()];
+      start(here, 's1');
+      edit(here, path.join(there, 'src/a.js'), home);
+      edit(here, path.join(gone, 'src/a.js'), home);
+      code(gone, 'src/a.js');
+      fs.rmSync(gone, { recursive: true });
+      assert.deepEqual(stopAt(here, home), {});
+    });
+
+    test('nowhere to keep the list: the edit goes through all the same, and old lists are cleared', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      const file = path.join(newDir(), 'not-a-folder');
+      fs.writeFileSync(file, '');
+      const res = edit(here, path.join(there, 'src/a.js'), file);
+      assert.deepEqual([res.status, res.stdout, res.stderr], [0, '', '']);
+
+      write(home, 'trees/session-old', '/gone\n');
+      const old = (Date.now() - 31 * 24 * 3600 * 1000) / 1000;
+      fs.utimesSync(path.join(home, 'trees/session-old'), old, old);
+      edit(here, path.join(there, 'src/a.js'), home);
+      assert.deepEqual(fs.readdirSync(path.join(home, 'trees')), ['session-s1']);
+    });
   });
 
   // Seen on a real plan: the agents checked that every remark was reflected in the text, and an

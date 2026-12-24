@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { harnessHome } from '../scripts/install.mjs';
-import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, protectedMatcher, readStdinJson, repoInfo } from '../scripts/lib.mjs';
+import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, markReviewed, noteEdits, noteTrees, protectedMatcher, readStdinJson, realPath, repoInfo, reviewerAsked } from '../scripts/lib.mjs';
 
 // --- shell command parsing ------------------------------------------------------
 
@@ -381,17 +381,6 @@ function editedFiles(tool, input) {
   return [input.file_path, input.notebook_path].filter(Boolean);
 }
 
-// Resolves symlinks for a path that may not exist yet (git reports real paths).
-function realPath(file) {
-  const missing = [];
-  let current = file;
-  while (!fs.existsSync(current) && path.dirname(current) !== current) {
-    missing.unshift(path.basename(current));
-    current = path.dirname(current);
-  }
-  return path.join(fs.realpathSync(current), ...missing);
-}
-
 function checkProtected(files, cwd) {
   if (!files.length || isAllowed('protected', cwd)) return [];
   const top = realPath(repoInfo(cwd)?.top || cwd);
@@ -463,11 +452,24 @@ export function decide(event, host = 'claude') {
   return null;
 }
 
+// What the stop hook will need to know of this call: another repository the session edits, a
+// file edited after the review, a reviewer started or asked to go on. Kept after the verdict
+// is out, and a denied call changes nothing and is not kept.
+function remember(event) {
+  const [tool, input, cwd] = [event.tool_name || '', event.tool_input || {}, event.cwd || process.cwd()];
+  noteTrees(event.session_id, cwd, editedFiles(tool, input));
+  noteEdits(event.session_id, cwd, editedFiles(tool, input));
+  const starts = (tool === 'Agent' || tool === 'Task') && input.subagent_type === 'harness:reviewer';
+  if (starts || (tool === 'SendMessage' && reviewerAsked(input.to, event.transcript_path))) markReviewed(event.session_id);
+}
+
 function main() {
   const host = process.argv.includes('codex') ? 'codex' : 'claude';
   let verdict = null;
+  let event = {};
   try {
-    verdict = decide(readStdinJson(), host);
+    event = readStdinJson();
+    verdict = decide(event, host);
   } catch (error) {
     process.stderr.write(`harness guard: внутренняя ошибка, вызов пропущен (${error.message})\n`);
   }
@@ -478,6 +480,7 @@ function main() {
       }),
     );
   }
+  if (verdict?.decision !== 'deny') remember(event);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) main();

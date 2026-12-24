@@ -259,6 +259,159 @@ export function readState(state, name) {
     .map((file) => fs.readFileSync(file, 'utf8'));
 }
 
+// The name a session keeps its state under.
+export const sessionKey = (id) => `session-${String(id || '').replace(/[^A-Za-z0-9_-]/g, '_')}`;
+
+// What the tree was like when the session first met it: the stop hook counts from here.
+// Returns the folder of the state, or null when there is nowhere to keep it.
+export function markStart(state, session) {
+  const dir = harnessDir(state);
+  /* node:coverage ignore next */ // no state folder is writable: the system refuses, a test cannot arrange it
+  if (!dir) return null;
+  const file = path.join(dir, `${sessionKey(session)}.json`);
+  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ head: state.head, hash: state.hash, at: Date.now() }));
+  return dir;
+}
+
+// The repositories a session edits: the guard notes each on the first edit there, before the
+// edit is made, whatever folder the session or its subagent runs in. The stop hook then looks
+// at every one, not only at the folder it is called in: a lead sits in one worktree while the
+// code is written in another. The list lives where a sandboxed session can write as well.
+const treesFile = (session, env) => path.join(env.HARNESS_HOME || sharedTmp(), 'trees', sessionKey(session));
+const MONTH = 30 * 24 * 3600 * 1000;
+
+export function sessionTrees(session, env = process.env) {
+  try {
+    return fs.readFileSync(treesFile(session, env), 'utf8').split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function rememberTree(session, top, env) {
+  const list = treesFile(session, env);
+  const dir = path.dirname(list);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.appendFileSync(list, `${top}\n`);
+  for (const name of fs.readdirSync(dir)) {
+    if (fs.statSync(path.join(dir, name)).mtimeMs < Date.now() - MONTH) fs.rmSync(path.join(dir, name));
+  }
+}
+
+// The closest folder up the tree that holds `.git`: a repository, its worktree, a submodule.
+// A worktree may lie inside the repository it belongs to, so the path alone does not tell.
+function nearestRepo(dir) {
+  let at = dir;
+  while (!fs.existsSync(path.join(at, '.git')) && path.dirname(at) !== at) at = path.dirname(at);
+  return fs.existsSync(path.join(at, '.git')) ? at : null;
+}
+
+// A throwaway repository, as the git hooks see it: `.git` in the temp directory and no remote.
+// An agent's scratch repository is not work to be checked. HARNESS_HOOKS_IN_TEMP=1 keeps it.
+function throwaway(top, env) {
+  if (env.HARNESS_HOOKS_IN_TEMP === '1' || gitOut(['remote'], top)) return false;
+  const real = (dir) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return null;
+    }
+  };
+  const git = real(repoInfo(top).commonDir);
+  // The temp directory of the system and `/tmp` as well: an agent is given a scratch folder there.
+  return [os.tmpdir(), '/tmp'].map(real).some((tmp) => tmp && `${git}${path.sep}`.startsWith(`${tmp}${path.sep}`));
+}
+
+export function noteTrees(session, cwd, files, env = process.env) {
+  if (!session || !files.length) return;
+  try {
+    const known = sessionTrees(session, env);
+    for (const file of files) {
+      let dir = path.dirname(path.resolve(cwd, file));
+      while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+      const near = nearestRepo(dir);
+      if (!near || known.includes(near)) continue;
+      const top = repoInfo(near)?.top;
+      if (!top || known.includes(top) || throwaway(top, env) || !markStart(repoState(top), session)) continue;
+      rememberTree(session, top, env);
+      known.push(top);
+    }
+  } catch {
+    // the list is a convenience of the stop hook: an edit never waits for it
+  }
+}
+
+// Resolves symlinks for a path that may not exist yet (git reports real paths).
+export function realPath(file) {
+  const missing = [];
+  let current = file;
+  while (!fs.existsSync(current) && path.dirname(current) !== current) {
+    missing.unshift(path.basename(current));
+    current = path.dirname(current);
+  }
+  return path.join(fs.realpathSync(current), ...missing);
+}
+
+// The files the tools of a session wrote after a reviewer was last started or asked to go
+// on: the guard empties the list at that moment and adds every file edited since. No list -
+// the guard saw no reviewer start (Codex, a session after a restart of the machine). What a
+// branch update brought is nobody's edit; in a repository first edited after the review the
+// files the tools edited count like anywhere else.
+const editedFile = (session, env) => `${treesFile(session, env)}.edited`;
+
+export function markReviewed(session, env = process.env) {
+  if (!session) return;
+  try {
+    fs.mkdirSync(path.dirname(editedFile(session, env)), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(editedFile(session, env), '');
+  } catch {
+    // nowhere to keep the list: one start of the reviewer covers the session, as before
+  }
+}
+
+export function noteEdits(session, cwd, files, env = process.env) {
+  try {
+    if (session && files.length && fs.existsSync(editedFile(session, env))) fs.appendFileSync(editedFile(session, env), files.map((file) => `${realPath(path.resolve(cwd, file))}\n`).join(''));
+  } catch {
+    // an edit never waits for the list
+  }
+}
+
+export function editedSince(session, env = process.env) {
+  try {
+    return new Set(fs.readFileSync(editedFile(session, env), 'utf8').split('\n').filter(Boolean));
+  } catch {
+    return null;
+  }
+}
+
+// Whether a message of the session goes to a reviewer it started: by the name the session gave
+// the agent or by the id the start returned, as the record of the session (Claude Code) has them.
+export function reviewerAsked(to, transcript) {
+  const name = String(to || '').replace(/ \[[^\]]*\]$/, '');
+  if (!name) return false;
+  const parse = (line) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return null;
+    }
+  };
+  let lines;
+  try {
+    lines = fs.readFileSync(String(transcript), 'utf8').split('\n');
+  } catch {
+    return false;
+  }
+  const calls = lines
+    .filter((line) => line.includes('"subagent_type":"harness:reviewer"'))
+    .flatMap((line) => parse(line)?.message?.content ?? [])
+    .filter((part) => part?.type === 'tool_use' && part.input?.subagent_type === 'harness:reviewer');
+  if (calls.some((call) => call.input.name === name)) return true;
+  const started = lines.filter((line) => line.includes(`"agentId":${JSON.stringify(name)}`)).map((line) => parse(line)?.message?.content?.[0]?.tool_use_id);
+  return calls.some((call) => started.includes(call.id));
+}
+
 // Whether a process with this id is running. A broken or empty id is nobody's.
 export function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
