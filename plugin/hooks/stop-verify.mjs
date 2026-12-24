@@ -7,11 +7,13 @@
 // of the harness looked at, and a changed plan no plan reviewer replayed on the code.
 // Each reminder comes once per state of the code: an agent that only answers questions is
 // not told the same thing after every reply.
+// The checks go by the code alone: an edit of a document after a green verify does not ask
+// for them again, and a verify that is running right now is not asked for a second time.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { kindOf } from '../scripts/diff.mjs';
-import { changedSince, harnessDir, onlyDocs, planMatcher, readState, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
+import { changedSince, harnessDir, onlyDocs, planMatcher, readState, readStdinJson, repoState, stamped, verifyCommand, verifyRunning } from '../scripts/lib.mjs';
 
 // The always-on rules send anything wider to the flow, and the flow ends in a review.
 const SMALL_CHANGE = 2;
@@ -65,10 +67,11 @@ try {
   if (!code && !plans.length) allow();
 
   // What this session was already told about this very state of the code.
-  const told = (about) => readState(state, `${session}.${about}`).some((hash) => hash === state.hash);
+  const mark = (about) => (about === 'verify' ? state.code : state.hash);
+  const told = (about) => readState(state, `${session}.${about}`).some((hash) => hash === mark(about));
   const asks = [];
   const remembered = [];
-  if (code && !readState(state, 'verified').some((stamp) => stamp.trim() === state.hash) && !told('verify')) {
+  if (code && !stamped(state) && !told('verify') && !verifyRunning(state)) {
     remembered.push('verify');
     asks.push(
       `Проверки на текущем состоянии не проходили: запусти ${verifyCommand()} и покажи результат. ` +
@@ -90,7 +93,7 @@ try {
   if (!asks.length) allow();
   try {
     const dir = harnessDir(state);
-    for (const about of remembered) fs.writeFileSync(path.join(dir, `${session}.${about}`), state.hash);
+    for (const about of remembered) fs.writeFileSync(path.join(dir, `${session}.${about}`), mark(about));
     /* node:coverage disable */ // no state folder is writable: the reminder only comes again
   } catch {
     // nothing to remember it in

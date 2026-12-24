@@ -20,7 +20,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // docs/decisions.md, 2026-11-30.
 export function sources(root = ROOT) {
   const listed = spawnSync('git', ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard', '--', 'plugin', 'adapters', 'bench'], { encoding: 'utf8' }).stdout;
-  return listed.split('\n').filter((file) => /\.m?js$/.test(file) && !/\/(fixture|hidden)\//.test(file) && !file.startsWith('plugin/scripts/epic/'));
+  return listed.split('\n').filter((file) => /\.[cm]?js$/.test(file) && !/\/(fixture|hidden)\//.test(file) && !file.startsWith('plugin/scripts/epic/'));
 }
 
 // Lines left out by `node:coverage` comments, and comments that give no reason.
@@ -93,7 +93,9 @@ export function report(dir, files, root = ROOT) {
 /* node:coverage disable */ // the command itself: it runs the tests, so no test can run it
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-coverage-'));
-  const run = spawnSync(process.execPath, ['--test', 'tests/*.test.mjs'], { cwd: ROOT, stdio: 'inherit', env: { ...process.env, NODE_V8_COVERAGE: dir } });
+  // The built-in runner does not look at the share of the cores a queued command is given: tell it.
+  const share = Number(process.env.HARNESS_CORES) > 0 ? [`--test-concurrency=${Number(process.env.HARNESS_CORES)}`] : [];
+  const run = spawnSync(process.execPath, ['--test', ...share, 'tests/*.test.mjs'], { cwd: ROOT, stdio: 'inherit', env: { ...process.env, NODE_V8_COVERAGE: dir } });
   const files = sources();
   const problems = run.status === 0 ? report(dir, files) : [];
   fs.rmSync(dir, { recursive: true, force: true });

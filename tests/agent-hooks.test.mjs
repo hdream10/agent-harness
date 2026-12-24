@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, rebaseFeature, write } from './helpers.mjs';
@@ -418,6 +419,98 @@ describe('session start, verify and the stop hook', () => {
     assert.equal(stop(repo, 's1').decision, 'block');
   });
 
+  // Seen over a month of sessions: a third of the verify time went into runs on a state that
+  // had already passed, or after an edit of a document alone.
+  test('a state of the code that has passed is not run a second time, unless asked to', () => {
+    const repo = project();
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    assert.match(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /✓ lint[^]*verify: ПРОЙДЕН \(2 из 2\)/);
+    const again = runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(again.status, 0);
+    assert.match(again.stdout, /^verify: ПРОЙДЕН ранее на этом же состоянии кода — повторно не запускаю \(.*--force\)\n$/);
+    const forced = runScript('scripts/verify.mjs', ['--force'], { cwd: repo });
+    assert.match(forced.stdout, /✓ lint[^]*verify: ПРОЙДЕН \(2 из 2\)/);
+
+    // a state that failed has no stamp: it is run every time
+    write(repo, 'broken', '');
+    for (const attempt of [1, 2]) assert.match(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /✗ test/, `попытка ${attempt}`);
+  });
+
+  test('an edit of a document alone keeps the stamp; a .txt and the code do not', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+    write(repo, 'docs/notes.md', '# notes\n');
+    assert.deepEqual(stop(repo, 's1'), {});
+    assert.match(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /^verify: ПРОЙДЕН ранее/);
+
+    // a list the build reads is not a document
+    write(repo, 'requirements.txt', 'left-pad\n');
+    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /✓ lint[^]*verify: ПРОЙДЕН \(2 из 2\)/);
+    assert.deepEqual(stop(repo, 's1'), {});
+    write(repo, 'src/a.js', 'module.exports = 2;\n');
+    assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  test('told about verify once, an edit of a document does not repeat it', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    assert.equal(stop(repo, 's1').decision, 'block');
+    write(repo, 'docs/notes.md', '# notes\n');
+    assert.deepEqual(stop(repo, 's1'), {});
+    write(repo, 'src/a.js', 'module.exports = 2;\n');
+    assert.equal(stop(repo, 's1').decision, 'block');
+  });
+
+  // Seen in the same month: the hook asked for verify 129 times while the verify of that very
+  // session was still running in the background.
+  test('a verify that is running is not asked for again; a mark left by a process that is gone, or from before the machine was started, says nothing', () => {
+    const repo = project();
+    start(repo, 's1');
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    const mark = (pid) => path.join(stateDirs(repoState(repo))[0], `verify.running.${pid}`);
+    fs.writeFileSync(mark(process.pid), '');
+    // the mark of another verify, one that is gone, changes nothing
+    fs.writeFileSync(mark(spawnSync('node', ['-e', '']).pid), '');
+    assert.deepEqual(stop(repo, 's1'), {});
+    // nothing was remembered as told: once that verify is gone, the reminder comes. After a
+    // restart of the machine its process id may be somebody else's: the mark is older than that.
+    const old = new Date(Date.now() - (os.uptime() + 3600) * 1000);
+    fs.utimesSync(mark(process.pid), old, old);
+    assert.equal(stop(repo, 's1').decision, 'block');
+    fs.rmSync(mark(process.pid));
+    for (const broken of ['', 'not-a-pid', '0']) {
+      fs.writeFileSync(mark(broken), '');
+      write(repo, 'src/b.js', `module.exports = '${broken}';\n`);
+      assert.equal(stop(repo, 's1').decision, 'block', `метка «${broken}»`);
+    }
+  });
+
+  test('the mark of a running verify is there during the run and gone after it, also after a failed step; the mark of another run stays', () => {
+    const repo = project();
+    const seen = path.join(newDir('verify-mark'), 'seen');
+    write(repo, 'check.js', "const fs = require('fs');\nconst marks = fs.readdirSync('.git/harness').filter((name) => name.startsWith('verify.running.')).sort();\nfs.writeFileSync(process.env.MARK_COPY, marks.join(' '));\nprocess.exit(fs.existsSync('broken') ? 1 : 0);\n");
+    const dir = stateDirs(repoState(repo))[0];
+    const marks = () => fs.readdirSync(dir).filter((name) => name.startsWith('verify.running'));
+    // Another verify of this repository is running: its mark is its own.
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'verify.running.1'), '');
+    for (const [file, status] of [['src/a.js', 0], ['broken', 1]]) {
+      write(repo, file, '');
+      fs.rmSync(seen, { force: true });
+      const run = runScript('scripts/verify.mjs', [], { cwd: repo, env: { MARK_COPY: seen } });
+      assert.equal(run.status, status, run.stdout);
+      assert.match(fs.readFileSync(seen, 'utf8'), /^verify\.running\.1 verify\.running\.\d+$/);
+      assert.deepEqual(marks(), ['verify.running.1'], 'после прогона остаётся только чужая метка');
+    }
+    // what only lists the commands or checks one package leaves no mark
+    assert.equal(runScript('scripts/verify.mjs', ['--list'], { cwd: repo, env: { MARK_COPY: seen } }).status, 0);
+    assert.deepEqual(marks(), ['verify.running.1']);
+  });
+
   test('an edit made while verify was running is not marked as checked', () => {
     const repo = project();
     write(repo, 'check.js', "require('fs').writeFileSync('src/late.js', 'module.exports = 2;\\n');\n");
@@ -587,8 +680,8 @@ describe('session start, verify and the stop hook', () => {
         write(repo, 'package.json', JSON.stringify({ name: 'x', scripts }));
         return runScript('scripts/verify.mjs', ['--list'], { cwd: repo }).stdout;
       };
-      assert.match(list({ test: 'jest', 'test:ci': 'jest --coverage' }), /test: npm run test:ci -- --maxWorkers=50%$/m);
-      assert.match(list({ test: 'jest' }), /test: npm run test -- --maxWorkers=50%$/m);
+      assert.match(list({ test: 'jest', 'test:ci': 'jest --coverage' }), /test: npm run test:ci$/m);
+      assert.match(list({ test: 'jest' }), /test: npm run test$/m);
     });
 
     test('a recorded install alone leaves the checks to the project', () => {
@@ -901,8 +994,9 @@ describe('session start, verify and the stop hook', () => {
     assert.equal(git(repo, ['merge', '-q', '--no-edit', 'origin/main']).status, 0);
     write(repo, 'src/e.js', 'module.exports = 0;\n');
     commitOk(repo, 'feat: e');
-    // a reworded commit is made anew, so the rebase does start from the merge
-    assert.equal(git(repo, ['rebase', '-q', '-i', 'HEAD~1'], { GIT_SEQUENCE_EDITOR: "sed -i.bak -e 's/^pick/reword/'", GIT_EDITOR: 'true' }).status, 0);
+    // a reworded commit is made anew, so the rebase does start from the merge. The message does
+    // change: the same message within the same second gives the same commit and no entry.
+    assert.equal(git(repo, ['rebase', '-q', '-i', 'HEAD~1'], { GIT_SEQUENCE_EDITOR: "sed -i.bak -e 's/^pick/reword/'", GIT_EDITOR: "sed -i.bak -e '1s/$/, said anew/'" }).status, 0);
     assert.match(git(repo, ['reflog', '-4', '--format=%gs']).stdout, /\(reword\)/);
     assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 5\)/);
   });

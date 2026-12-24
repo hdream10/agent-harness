@@ -93,7 +93,9 @@ export function depHasReason(name, file) {
     });
 }
 
-const DOC_FILE = /\.(md|mdx|txt|rst|adoc|png|jpe?g|gif|svg|webp)$/i;
+// Texts and pictures. A .txt is not one of them: requirements.txt, CMakeLists.txt and lists of
+// patterns are read by the build and by the checks.
+const DOC_FILE = /\.(md|mdx|rst|adoc|png|jpe?g|gif|svg|webp)$/i;
 
 function gitList(args, cwd, input) {
   const res = spawnSync('git', args, { cwd, input, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
@@ -103,6 +105,8 @@ function gitList(args, cwd, input) {
 // Fingerprint of the working tree content: every tracked and untracked (not ignored) file
 // with its blob id. It does not depend on what is staged or committed, so committing an
 // already verified state keeps the fingerprint.
+// `code` is the same fingerprint without the documents: the checks are stamped by it, so an
+// edit of a document alone does not ask for them again.
 export function repoState(cwd) {
   const info = repoInfo(cwd);
   if (!info) return null;
@@ -129,8 +133,13 @@ export function repoState(cwd) {
     onDisk.forEach((file, index) => blobs.set(file, ids[index] || 'unreadable'));
   }
   const hash = crypto.createHash('sha256');
-  for (const file of [...blobs.keys()].sort()) hash.update(`${file}\0${blobs.get(file)}\n`);
-  return { ...info, head, hash: hash.digest('hex'), untracked };
+  const code = crypto.createHash('sha256');
+  for (const file of [...blobs.keys()].sort()) {
+    const entry = `${file}\0${blobs.get(file)}\n`;
+    hash.update(entry);
+    if (!DOC_FILE.test(file)) code.update(entry);
+  }
+  return { ...info, head, hash: hash.digest('hex'), code: code.digest('hex'), untracked };
 }
 
 // HEAD's log: the entries that make a commit here (a pull that rebases picks them too, a
@@ -181,6 +190,51 @@ export function stateDirs(state) {
   return [path.join(state.gitDir, 'harness'), ...[...new Set(roots)].map((root) => path.join(root, `harness-${user}`, key))];
 }
 
+// The folder in the temp dir that every session of this user can write, a sandboxed one too.
+/* node:coverage ignore next 2 */ // another platform: no getuid and no /tmp on Windows
+const TMP_USER = typeof process.getuid === 'function' ? process.getuid() : 'user';
+const TMP_ROOT = process.platform === 'win32' ? os.tmpdir() : '/tmp';
+export const sharedTmp = () => path.join(TMP_ROOT, `harness-${TMP_USER}`);
+
+// When this machine was started. A record older than that speaks of processes that are gone:
+// their ids belong to somebody else now. A sandbox may not let the system say it: then the time
+// is not known (0), and no record is too old.
+export function bootTime(uptime = os.uptime) {
+  try {
+    return Date.now() - uptime() * 1000;
+  } catch {
+    return 0;
+  }
+}
+
+// Whether this state of the code has the stamp of a verify that passed, and no later mark of one
+// that failed. A failed run that cannot remove the stamp (a sandbox keeps .git closed) leaves the
+// mark where it can write: `verify.failed`, a line "<code> <time>" for each of the last states
+// that failed. With `plan` the stamp must be for these very commands of the check.
+export function stamped(state, plan) {
+  const files = (name) =>
+    stateDirs(state).flatMap((dir) => {
+      const file = path.join(dir, name);
+      try {
+        return [{ lines: fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => line.split(' ')), at: fs.statSync(file).mtimeMs }];
+      } catch {
+        return [];
+      }
+    });
+  const passed = files('verified').filter(({ lines: [[code, steps]] }) => code === state.code && (!plan || steps === plan));
+  const failed = files('verify.failed').flatMap((file) => file.lines).filter(([code]) => code === state.code);
+  return Math.max(0, ...passed.map((file) => file.at)) > Math.max(0, ...failed.map(([, at]) => Number(at)));
+}
+
+// Marks this state as one that failed its verify; the marks of the last states are kept.
+export function markFailed(state) {
+  const dir = harnessDir(state);
+  if (!dir) return;
+  const file = path.join(dir, 'verify.failed');
+  const kept = (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n') : []).filter((line) => line && !line.startsWith(`${state.code} `));
+  fs.writeFileSync(file, [...kept.slice(-49), `${state.code} ${Date.now()}`, ''].join('\n'));
+}
+
 // The first state folder this process can really write to, or null.
 export function harnessDir(state) {
   for (const dir of stateDirs(state)) {
@@ -203,6 +257,36 @@ export function readState(state, name) {
     .map((dir) => path.join(dir, name))
     .filter((file) => fs.existsSync(file))
     .map((file) => fs.readFileSync(file, 'utf8'));
+}
+
+// Whether a process with this id is running. A broken or empty id is nobody's.
+export function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// A verify that is running right now at the root of this repository: a mark of its own for
+// every run, `verify.running.<pid>`, in the state folders. A mark left by a process that is
+// gone, or made before the machine was started, says nothing.
+export function verifyRunning(state) {
+  const started = bootTime() - 1000;
+  return stateDirs(state).some((dir) => {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      // no such folder
+    }
+    return names.some((name) => {
+      const pid = /^verify\.running\.(\d+)$/.exec(name)?.[1];
+      return pid && alive(Number(pid)) && fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.mtimeMs >= started;
+    });
+  });
 }
 
 export function verifyCommand() {

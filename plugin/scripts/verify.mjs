@@ -3,6 +3,7 @@
 // commands so the project does not have to add anything. Node >= 18, no dependencies.
 //
 //   node verify.mjs            run every step, print a short result, exit 1 on any failure
+//   node verify.mjs --force    run the steps even when this state of the code has already passed
 //   node verify.mjs --list     show which commands would run and where they come from
 //   node verify.mjs --cwd DIR  run for a package directory (partial check, no stamp)
 //   node verify.mjs --install  put the dependencies in place exactly as the lockfile says
@@ -12,17 +13,25 @@
 // (one per line, optional "label: " prefix, "#" comments), otherwise from the
 // lint / typecheck / test scripts of package.json. A recorded "install: " line is the
 // command for --install and is not a check.
-// On success at the repository root the current state is stamped as verified;
-// the Stop hook reads that stamp.
+// On success at the repository root the current state of the code is stamped as verified;
+// the Stop hook reads that stamp. The stamp does not count the documents, so an edit of a
+// document alone keeps it. A state that has the stamp is not run again: verify says so and
+// exits 0, unless --force is given or the commands of the check have changed. A run that fails
+// takes the stamp of its state away. While a run from the root goes on (waiting for its turn
+// included) the state folder holds `verify.running.<pid>`: the Stop hook does not ask for a
+// verify that is already running.
 //
-// Jest and vitest get half of the cores (--maxWorkers=50%) unless the command sets that itself. In
-// a worktree of an epic (<epic>/worktrees/<id> next to plan.json) one verify runs at a time: the
-// next one waits for <epic>/verify.lock.
+// Every step takes its turn in the queue of the machine (queue.mjs): it runs at a low priority on
+// its share of the cores, and waits while the machine has no room. When the room does not come
+// (memory stayed short), verify stops with code 75: nothing failed, the run is to be repeated later.
+// With --wait it waits as long as it takes.
 
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { harnessDir, repoInfo, repoState, verifyCommand } from './lib.mjs';
+import { harnessDir, markFailed, repoInfo, repoState, stamped, stateDirs, verifyCommand } from './lib.mjs';
+import { BUSY, cpuSeconds, fullHere, lowPriority, noteShare, shareEnv, shareOf, take } from './queue.mjs';
 
 // By priority: a named check, then the project's own lint:ts, the bare compiler last.
 const TYPE_SCRIPTS = ['typecheck', 'type-check', 'types', 'check-types', 'check:types', 'lint:ts', 'tsc'];
@@ -42,10 +51,6 @@ const INSTALLED = ['node_modules/.yarn-integrity', 'node_modules/.yarn-state.yml
 const BROKEN_SETUP = /Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND|does not provide an export named|command not found|: not found$|Couldn't find the node_modules state file/m;
 // A path the project maps itself ('./x', '@/x', '~/x', '#x') is its own code, not a package.
 const OWN_MODULE = /Cannot find module '(?:\.|@\/|~\/|#)/;
-// A test runner called directly, the whole command: it takes every core unless told otherwise.
-const RUNNER = /^(?:\w+=\S*\s+)*(?:cross-env\s+(?:\w+=\S*\s+)*)?(?:(?:npx|bunx|pnpm\s+exec|yarn(?:\s+exec)?)\s+)?(?:jest|vitest)\b[^;&|]*$/;
-const WORKERS_SET = /--maxWorkers|--max-workers|--runInBand|--no-file-parallelism|(?:^|\s)-[wi](?:[\s=]|$)/;
-const POLL = 1000;
 
 function recordedCommands(info) {
   if (!info) return null;
@@ -149,62 +154,6 @@ function detectedCommands(dir, top) {
   return steps.length ? { steps, source: manifestPath } : null;
 }
 
-// Half of the cores for jest and vitest: called directly, or as the package script a step runs.
-function limitWorkers(command, cwd) {
-  if (WORKERS_SET.test(command)) return command;
-  if (RUNNER.test(command)) return `${command} --maxWorkers=50%`;
-  const script = /^(npm|pnpm|yarn|bun) run ([\w:.-]+)$/.exec(command);
-  const body = script ? String(readManifest(cwd)?.scripts?.[script[2]] || '') : '';
-  if (!RUNNER.test(body) || WORKERS_SET.test(body)) return command;
-  return `${command}${script[1] === 'npm' ? ' --' : ''} --maxWorkers=50%`;
-}
-
-const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-function alive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
-// One verify at a time over the worktrees of an epic: the tests of a big project take the machine.
-// The next one waits; a lock whose process is gone is taken over. Gives back the release.
-function takeTurn(top) {
-  const epic = path.dirname(path.dirname(top));
-  if (path.basename(path.dirname(top)) !== 'worktrees' || !fs.existsSync(path.join(epic, 'plan.json'))) return () => {};
-  const lock = path.join(epic, 'verify.lock');
-  const mine = JSON.stringify({ pid: process.pid, worktree: path.basename(top), since: new Date().toISOString() });
-  let waited = false;
-  for (;;) {
-    try {
-      fs.writeFileSync(lock, mine, { flag: 'wx' });
-      break;
-    } catch (error) {
-      // A folder closed for writing: no turn to keep, the check runs as it would alone.
-      if (error.code !== 'EEXIST') return () => {};
-    }
-    let holder = {};
-    try {
-      holder = JSON.parse(fs.readFileSync(lock, 'utf8'));
-    } catch {
-      // half written or broken: nobody's
-    }
-    if (!alive(holder.pid)) {
-      fs.rmSync(lock, { force: true });
-      continue;
-    }
-    if (!waited) console.log(`verify: жду — в worktrees/${holder.worktree} этого эпика уже идёт verify (pid ${holder.pid}), два сразу не запускаю`);
-    waited = true;
-    sleep(POLL);
-  }
-  if (waited) console.log('verify: очередь дошла, запускаю');
-  return () => {
-    if (fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === mine) fs.rmSync(lock);
-  };
-}
-
 function tail(text, lines) {
   const all = text.trimEnd().split('\n');
   return (all.length > lines ? ['…', ...all.slice(-lines)] : all).join('\n');
@@ -217,22 +166,53 @@ function main(argv) {
   const atRoot = !info || path.resolve(info.top) === cwd;
   const recorded = atRoot ? recordedCommands(info) : null;
   const found = recorded?.steps.length ? recorded : detectedCommands(cwd, info?.top);
-  const plan = found && { ...found, steps: found.steps.map((step) => ({ ...step, command: limitWorkers(step.command, cwd) })) };
+  const plan = found;
   const target = info ? path.join(info.commonDir, 'harness', 'verify') : '<репозиторий>/.git/harness/verify';
   const logDir = info ? harnessDir(info) : null;
 
-  // One step: the command itself decides the result, nothing is piped or cut on the way.
-  const run = (step) => {
+  // One step, in its turn in the queue of the machine and on its share of the cores. The command
+  // itself decides the result, nothing is piped or cut on the way. The shell then says how much
+  // processor the step took (`times`, on a descriptor of its own, closed for the step itself:
+  // what the step leaves running must not hold verify): the next run holds that many in the queue.
+  const most = fullHere();
+  // The stamp of a state counts while the commands of the check are the ones it was put for.
+  const steps = crypto.createHash('sha256').update(JSON.stringify((plan?.steps || []).map((step) => [step.label, step.command]))).digest('hex').slice(0, 16);
+  const passed = (known) => {
+    if (!atRoot || argv.includes('--force')) return false;
+    const state = known || repoState(cwd);
+    return Boolean(state) && stamped(state, steps);
+  };
+  const said = () => {
+    console.log('verify: ПРОЙДЕН ранее на этом же состоянии кода — повторно не запускаю (правки только в документах проверок не задевают; прогнать заново — --force)');
+    return 0;
+  };
+  // `ready` is what must wait for the turn: nothing is touched while the run only stands in the line.
+  const run = (step, check = false, ready = () => {}) => {
+    const key = `${cwd}:${step.label}`;
+    const turn = take({ label: `verify ${step.label}`, want: most, hold: shareOf(key, most), patient: argv.includes('--wait'), say: console.log });
+    if (!turn) return { ok: false, busy: true, output: '' };
+    // Another verify may have passed this very state while this one stood in the line.
+    if (check && turn.waited && passed()) {
+      turn.release();
+      return { ok: true, passed: true, output: '' };
+    }
+    ready();
     const started = Date.now();
-    const res = spawnSync('sh', ['-c', `${step.command} 2>&1`], {
+    const { file, args } = lowPriority(`(\n${step.command}\n) 2>&1 3>&-\ncode=$?\ntimes >&3\nexit $code`, turn.mark);
+    const res = spawnSync(file, args, {
       cwd,
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,
-      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      env: { ...shareEnv(turn.cores), NO_COLOR: '1', FORCE_COLOR: '0' },
     });
-    const seconds = ((Date.now() - started) / 1000).toFixed(1);
-    /* node:coverage ignore next */ // an error comes only when sh is missing or the output passes 256 MB
+    turn.release();
+    const wall = (Date.now() - started) / 1000;
+    const seconds = wall.toFixed(1);
+    /* node:coverage ignore next 2 */ // an error comes only when sh is missing or the output passes 256 MB
     const output = `${res.stdout || ''}${res.error ? `\n${res.error.message}` : ''}`;
+    const cpu = res.error ? null : cpuSeconds(res.output[3]);
+    if (res.status === 0) noteShare(key, { cpu, wall, most, cores: turn.cores, held: turn.held });
     const logFile = logDir ? path.join(logDir, `verify-${step.label}.log`) : null;
     if (logFile) fs.writeFileSync(logFile, output);
     if (res.status === 0) {
@@ -257,15 +237,16 @@ function main(argv) {
       return 0;
     }
     const clean = argv.includes('--clean');
-    if (clean) {
+    // What is installed is deleted when the turn has come: a run that only waits leaves it in place.
+    const wipe = () => {
       const lock = lockfile(cwd, info?.top || cwd);
       const stale = installedDirs(lock ? path.dirname(lock.file) : cwd);
       console.log(`verify: удаляю установленные зависимости (каталогов node_modules: ${stale.length})`);
       for (const dir of stale) fs.rmSync(dir, { recursive: true, force: true });
-    }
-    const release = takeTurn(info?.top || cwd);
-    const installed = run({ label: 'install', command }).ok;
-    release();
+    };
+    const result = run({ label: 'install', command }, false, clean ? wipe : undefined);
+    if (result.busy) return BUSY;
+    const installed = result.ok;
     if (installed) {
       console.log('verify: зависимости установлены');
       return 0;
@@ -288,20 +269,47 @@ function main(argv) {
     return 0;
   }
 
+  // A state of the code that has already passed these very commands is not run a second time.
+  const seen = atRoot ? repoState(cwd) : null;
+  if (passed(seen)) return said();
+
   // The mark is for the state that was checked: an edit made while a long run was going
   // would otherwise be marked without a check.
   const broken = [];
-  const release = takeTurn(info?.top || cwd);
-  const before = atRoot ? repoState(cwd) : null;
-  for (const step of plan.steps) {
-    const result = run(step);
-    if (!result.ok) broken.push(result.output);
+  let busy = false;
+  let ran = 0;
+  const running = seen && logDir ? path.join(logDir, `verify.running.${process.pid}`) : null;
+  let before = null;
+  try {
+    if (running) fs.writeFileSync(running, String(process.pid));
+    before = atRoot ? repoState(cwd) : null;
+    for (const step of plan.steps) {
+      // A step of this very run has failed: what another session says about the state changes nothing.
+      const result = run(step, !broken.length);
+      busy = result.busy;
+      if (result.passed) return said();
+      if (busy) break;
+      ran += 1;
+      if (!result.ok) broken.push(result.output);
+    }
+  } finally {
+    if (running) fs.rmSync(running, { force: true });
   }
-  release();
 
   const total = plan.steps.length;
   if (broken.length) {
-    console.log(`verify: НЕ ПРОЙДЕН (${total - broken.length} из ${total})`);
+    // The state did not pass: a stamp it got earlier (a run that was lucky) is not true any more.
+    // Where the stamp cannot be removed (a sandbox keeps .git closed) a later mark says the same.
+    for (const dir of before ? stateDirs(before) : []) {
+      try {
+        const stamp = path.join(dir, 'verified');
+        if (fs.readFileSync(stamp, 'utf8').trim().split(' ')[0] === before.code) fs.rmSync(stamp);
+      } catch {
+        // no stamp here, or the folder is closed for writing
+      }
+    }
+    if (before) markFailed(before);
+    console.log(`verify: НЕ ПРОЙДЕН (${ran - broken.length} из ${total})${busy ? ' — остальные шаги не запускались: машине не хватило места' : ''}`);
     const trouble = setupTrouble(cwd, info?.top, broken);
     if (trouble) {
       console.log(`verify: возможно, дело в окружении, а не в коде — ${trouble}.`);
@@ -310,11 +318,15 @@ function main(argv) {
     }
     return 1;
   }
+  if (busy) {
+    console.log('verify: НЕ ДОШЁЛ ДО КОНЦА — машине не хватило места для прогона. Проверки не падали: займись другим и запусти verify позже.');
+    return BUSY;
+  }
   const state = atRoot ? repoState(cwd) : null;
-  const moved = state && before && state.hash !== before.hash;
+  const moved = state && before && state.code !== before.code;
   const stampDir = state && !moved ? harnessDir(state) : null;
   if (moved) console.log('verify: за время проверки файлы изменились. Проверено прежнее состояние, отметка не поставлена: запусти проверку ещё раз, когда правки закончены.');
-  else if (stampDir) fs.writeFileSync(path.join(stampDir, 'verified'), `${state.hash}\n`);
+  else if (stampDir) fs.writeFileSync(path.join(stampDir, 'verified'), `${state.code} ${steps}\n`);
   else if (state) console.log('verify: отметку о проверке записать некуда (всё закрыто на запись). Если хук завершения спросит ещё раз, покажи этот результат.');
   console.log(`verify: ПРОЙДЕН (${total} из ${total})${atRoot ? '' : ' — частичная проверка пакета, финальный verify запускается из корня репозитория'}`);
   return 0;

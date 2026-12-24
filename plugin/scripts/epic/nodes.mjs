@@ -112,7 +112,7 @@ function install(dir, node, entry, run) {
   const wt = worktreeOf(dir, node.id);
   if (entry.deps === wanted(wt) || manifests(wt).some((name) => hasMarkers(wt, name))) return '';
   keep(dir, node, entry, { installing: untracked(wt, entry.installed) });
-  const done = script(run, wt, ['--install']);
+  const done = script(run, wt, ['--install', '--wait']);
   sweep(dir, node, entry);
   const ok = [0, 2].includes(done.status); // 2: nothing to install here
   keep(dir, node, entry, { deps: ok ? wanted(wt) : '' });
@@ -222,7 +222,8 @@ function settle(dir, plan, node, entry) {
   if (gone) return { status: 'stuck', note: gone };
   const failed = entry.deps == null ? '' : install(dir, node, entry, entry.run);
   if (dirty(wt, entry.installed).length || mergeHead(wt)) return { status: 'stuck', note: 'в worktree незакоммиченные правки' };
-  const verify = script(entry.run, wt);
+  // Its own run every time: a stamp the session left is the session's word, not the script's check.
+  const verify = script(entry.run, wt, ['--force', '--wait']);
   if (verify.status !== 0) {
     const lines = (verify.stdout || '').split('\n').map((line) => line.trim());
     const tail = [...lines.filter((line) => /НЕ ПРОЙДЕН/.test(line)), ...lines.filter((line) => /полный вывод/.test(line))];

@@ -28,6 +28,16 @@ for (const name of ['HARNESS_ALLOW', ...agentMarkers]) delete baseEnv[name];
 // The usage journal must not read the real sessions of whoever runs the tests.
 for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'HARNESS_HOME']) delete baseEnv[name];
 baseEnv.HARNESS_JOURNAL = 'off';
+// The tests start hundreds of short commands: each one waiting for the machine to be idle would
+// make the result depend on what else runs here. The queue has its own tests.
+baseEnv.HARNESS_QUEUE = 'off';
+delete baseEnv.HARNESS_QUEUE_WAIT;
+// verify runs these tests as a queued command, on a share of the cores. What the tests start must
+// not depend on that: it gets the machine as it is.
+delete baseEnv.HARNESS_CORES;
+baseEnv.NODE_OPTIONS = (baseEnv.NODE_OPTIONS || '').replace(/\s*--require "[^"]*cores\.cjs"/g, '').trim();
+// The cores of the machine; `os` inside the tests may show the share only.
+export const realCores = Number(spawnSync('node', ['-p', 'os.cpus().length'], { env: baseEnv, encoding: 'utf8' }).stdout);
 // The test repositories live in the temp directory, where the hooks would otherwise stand aside.
 baseEnv.HARNESS_HOOKS_IN_TEMP = '1';
 process.env.HARNESS_HOOKS_IN_TEMP = '1';

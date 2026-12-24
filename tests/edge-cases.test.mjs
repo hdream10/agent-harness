@@ -1,16 +1,17 @@
 // Edge cases of the hooks and scripts: empty or broken input, a folder without git, old git,
 // state that cannot be written. The main scenarios live in the other test files.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { baseEnv, cleanup, git, home, newDir, newRemotePair, newRepo, remove, write } from './helpers.mjs';
+import { baseEnv, cleanup, git, home, newDir, newRemotePair, newRepo, realCores, remove, write } from './helpers.mjs';
 import { copyTree, install as codexInstall, parseFrontmatter, projectTarget, userTarget } from '../adapters/codex/build.mjs';
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
 import { claudeSettingsPath, gitHooksStatus, harnessHome, hooksVersion, installGitHooks, pluginVersion, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
 import { advice, fromMeminfo, fromVmStat } from '../plugin/scripts/resources.mjs';
-import { changedSince, depHasReason, depsFile, harnessDir, repoInfo, repoState, stateDirs } from '../plugin/scripts/lib.mjs';
+import { changedSince, depHasReason, depsFile, harnessDir, readState, repoInfo, repoState, stamped, stateDirs } from '../plugin/scripts/lib.mjs';
+import { budget, fullShare } from '../plugin/scripts/queue.mjs';
 
 after(cleanup);
 
@@ -57,6 +58,7 @@ describe('lib', () => {
     fs.chmodSync(path.join(repo, 'secret.txt'), 0o000);
     try {
       assert.match(repoState(repo).hash, /^[0-9a-f]{64}$/);
+      assert.match(repoState(repo).code, /^[0-9a-f]{64}$/);
     } finally {
       fs.chmodSync(path.join(repo, 'secret.txt'), 0o600);
     }
@@ -232,6 +234,8 @@ describe('installer on old git', () => {
 
 describe('verify edge cases', () => {
   const verify = (cwd, args = [], env) => node('scripts/verify.mjs', args, { cwd, env });
+  // A process started through a shell that is gone at once; gives its id.
+  const orphan = (command) => Number(spawnSync('sh', ['-c', `${command} >/dev/null 2>&1 & echo $!`], { encoding: 'utf8' }).stdout);
   const pkg = (dir, scripts, extra = {}) => write(dir, 'package.json', JSON.stringify({ name: 'x', scripts, ...extra }));
 
   test('outside git: commands come from package.json, nothing is stamped or logged', () => {
@@ -278,7 +282,8 @@ describe('verify edge cases', () => {
     assert.match(partial.stdout, /частичная проверка пакета/);
 
     write(repo, 'packages/app/package.json', '{ broken');
-    assert.equal(verify(repo, ['--cwd', 'packages/app']).status, 2);
+    const broken = verify(repo, ['--cwd', 'packages/app']);
+    assert.equal(broken.status, 2, `${broken.stdout}${broken.stderr}`);
     assert.equal(verify(path.join(repo, 'packages/app'), ['--cwd']).status, 2);
   });
 
@@ -298,62 +303,228 @@ describe('verify edge cases', () => {
     }
   });
 
-  test('jest and vitest get half of the cores, unless the command sets that itself', () => {
+  test('a step runs at a low priority on its share of the cores; the next time it holds only what it used', () => {
     const repo = newRepo();
-    pkg(repo, { lint: 'eslint .', typecheck: 'vitest typecheck --maxWorkers=2', test: 'cross-env CI=1 jest --ci' });
-    const listed = () => verify(repo, ['--list']).stdout;
-    assert.match(listed(), /lint: npm run lint\n/);
-    assert.match(listed(), /types: npm run typecheck\n/);
-    assert.match(listed(), /test: npm run test -- --maxWorkers=50%\n/);
-    write(repo, 'yarn.lock', '');
-    assert.match(listed(), /test: yarn run test --maxWorkers=50%\n/);
+    const queueHome = newDir('queue-home');
+    // The line is kept, the load of the machine is not looked at: these tests run on a busy one.
+    const queue = { HARNESS_HOME: queueHome, HARNESS_QUEUE: 'calm' };
+    const seen = () => fs.readFileSync(path.join(repo, 'seen'), 'utf8').trim().split(/\s+/).map(Number);
+    const held = () => JSON.parse(fs.readFileSync(path.join(repo, 'held'), 'utf8')).cores;
+    const shares = () => JSON.parse(fs.readFileSync(path.join(queueHome, 'queue', 'shares.json'), 'utf8'));
+    write(repo, '.gitignore', 'seen\nheld\n');
+    pkg(repo, { test: `node -e "fs.writeFileSync('seen', os.availableParallelism() + ' ')" && ps -o nice= -p $$ >> seen && cat "$HARNESS_HOME"/queue/[0-9]*.json > held` });
+    assert.match(verify(repo, ['--list']).stdout, /test: npm run test\n/);
 
-    const file = path.join(repo, '.git', 'harness', 'verify');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const lines = ['a: npx vitest run', 'b: jest -w 2', 'c: jest && echo done', 'd: yarn run test', 'e: yarn run missing', 'f: make test'];
-    fs.writeFileSync(file, `${lines.join('\n')}\n`);
-    const out = listed();
-    for (const said of ['a: npx vitest run --maxWorkers=50%', 'b: jest -w 2\n', 'c: jest && echo done\n', 'd: yarn run test --maxWorkers=50%', 'e: yarn run missing\n', 'f: make test\n']) assert.ok(out.includes(said), `${said} в:\n${out}`);
+    const full = fullShare(realCores);
+    assert.equal(verify(repo, [], queue).status, 0);
+    // The tests may run inside a queued command themselves: the priority counts from theirs.
+    const own = Number(spawnSync('ps', ['-o', 'nice=', '-p', String(process.pid)], { encoding: 'utf8' }).stdout);
+    assert.deepEqual([seen()[0], held()], [full, full], 'первый раз: полная доля ядер, и вся она занята в очереди');
+    assert.ok(seen()[1] > own || seen()[1] >= 19, `приоритет понижен: был ${own}, стал ${seen()[1]}`);
+    // The step is one short process: the next time it sees the same share and holds a core or two.
+    const [used] = Object.values(shares());
+    assert.ok(used <= Math.min(full, 2), `запомнил ${used} из ${full}`);
+    assert.equal(verify(repo, ['--force'], queue).status, 0);
+    assert.deepEqual([seen()[0], held()], [full, used]);
+
+    // A step that failed teaches nothing: it may have stopped before it did any work.
+    const failing = newRepo();
+    pkg(failing, { test: 'node -e "process.exit(1)"' });
+    assert.equal(verify(failing, [], queue).status, 1);
+    assert.equal(Object.keys(shares()).length, 1);
   });
 
-  test('in a worktree of an epic one verify runs at a time, the next one waits its turn', () => {
-    const epic = newDir('verify-epic');
-    write(epic, 'plan.json', '{}');
-    const wt = path.join(epic, 'worktrees', 'b');
-    fs.mkdirSync(wt, { recursive: true });
-    git(wt, ['init', '-q']);
-    pkg(wt, { test: 'node -e "process.exit(0)"' });
-    const lock = path.join(epic, 'verify.lock');
-
-    // A live verify of another worktree holds the turn for a while.
-    // Not a child of this process: an ended child stays a zombie while spawnSync blocks, and looks alive.
-    const holder = Number(spawnSync('sh', ['-c', 'sleep 2.5 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout);
-    fs.writeFileSync(lock, JSON.stringify({ pid: holder, worktree: 'a' }));
-    const started = Date.now();
-    const waited = verify(wt);
-    assert.equal(waited.status, 0, waited.stdout);
-    assert.ok(Date.now() - started >= 1000, 'ждал своей очереди');
-    assert.match(waited.stdout, /^verify: жду — в worktrees\/a этого эпика уже идёт verify \(pid \d+\), два сразу не запускаю\nverify: очередь дошла, запускаю\n/);
-    assert.ok(!fs.existsSync(lock), 'замок отдан');
-
-    // A broken lock is nobody's; a folder closed for writing runs without a turn.
-    fs.writeFileSync(lock, '{ half');
-    assert.doesNotMatch(verify(wt).stdout, /жду/);
-    assert.ok(!fs.existsSync(lock));
-    fs.chmodSync(epic, 0o555);
-    try {
-      const closed = verify(wt, ['--install'], { npm_config_offline: 'true' });
-      assert.doesNotMatch(closed.stdout, /жду/);
-      assert.match(verify(wt).stdout, /ПРОЙДЕН/);
-    } finally {
-      fs.chmodSync(epic, 0o755);
-    }
-    assert.match(verify(path.join(epic, 'worktrees')).stdout, /ПРОЙДЕН|не нашёл команд/);
-  });
-
-  test('no folder for the stamp: verify says so and still passes', () => {
+  test('verify waits for its turn in the queue of the machine, and stops when the room does not come', () => {
     const repo = newRepo();
     pkg(repo, { test: 'node -e "process.exit(0)"' });
+    const queueHome = newDir('queue-home');
+    const env = { HARNESS_HOME: queueHome, HARNESS_QUEUE: 'calm', HARNESS_QUEUE_WAIT: '1' };
+    // Another run holds every core of the machine; this process stands in for it.
+    const holds = (pid) => write(queueHome, `queue/${pid}.json`, JSON.stringify({ pid, label: 'other', want: 4, e2e: false, cores: 999, since: Date.now() }));
+    holds(process.pid);
+
+    const busy = verify(repo, [], env);
+    assert.equal(busy.status, 75, busy.stdout);
+    assert.match(busy.stdout, /очередь: verify test — НЕ ЗАПУЩЕНО: .+ Ничего не выполнялось/);
+    assert.match(busy.stdout, /verify: НЕ ДОШЁЛ ДО КОНЦА/);
+    assert.deepEqual(readState(repoState(repo), 'verified'), [], 'отметки нет');
+    assert.deepEqual(fs.readdirSync(stateDirs(repoState(repo))[0]).filter((name) => name.startsWith('verify.running')), [], 'метка идущего прогона убрана');
+    assert.equal(verify(repo, ['--install'], { ...env, npm_config_offline: 'true' }).status, 75);
+
+    // With --wait it waits as long as it takes: the other run ends, this one goes.
+    fs.rmSync(path.join(queueHome, 'queue', `${process.pid}.json`));
+    // Not a child of this process: one that ended would stay on as a zombie, and a zombie still answers a signal.
+    holds(orphan('sleep 1.5'));
+    const patient = verify(repo, ['--wait'], env);
+    assert.equal(patient.status, 0, patient.stdout);
+    assert.match(patient.stdout, /очередь: verify test — жду: ядра заняты другими прогонами/);
+    assert.match(patient.stdout, /ПРОЙДЕН \(1 из 1\)/);
+  });
+
+  // Seen in review: a green run, then a forced one that failed, and the next plain verify said
+  // "passed before" about the state that had just failed.
+  test('a run that fails takes the stamp of its state away', () => {
+    const repo = newRepo();
+    pkg(repo, { test: 'node -e "process.exit(process.env.FAIL ? 1 : 0)"' });
+    assert.match(verify(repo, []).stdout, /ПРОЙДЕН \(1 из 1\)/);
+    assert.match(verify(repo, []).stdout, /ПРОЙДЕН ранее/);
+    assert.equal(verify(repo, ['--force'], { FAIL: '1' }).status, 1);
+    assert.deepEqual(readState(repoState(repo), 'verified'), []);
+    const again = verify(repo, []);
+    assert.doesNotMatch(again.stdout, /ПРОЙДЕН ранее/);
+    assert.match(again.stdout, /✓ test/);
+  });
+
+  test('the stamp counts for the commands it was put for: other commands run on the same code', () => {
+    const repo = newRepo();
+    pkg(repo, { test: 'node -e "process.exit(0)"' });
+    assert.match(verify(repo, []).stdout, /ПРОЙДЕН \(1 из 1\)/);
+    write(repo, '.git/harness/verify', 'test: node -e "process.exit(1)"\n');
+    const changed = verify(repo, []);
+    assert.equal(changed.status, 1, changed.stdout);
+    write(repo, '.git/harness/verify', 'test: node -e "process.exit(0)"\n');
+    assert.match(verify(repo, []).stdout, /ПРОЙДЕН \(1 из 1\)/);
+    assert.match(verify(repo, []).stdout, /ПРОЙДЕН ранее/);
+  });
+
+  test('a state that passed while this verify stood in the line is not run again', async () => {
+    const repo = newRepo();
+    write(repo, '.gitignore', 'runs\n');
+    pkg(repo, { test: 'echo run >> runs' });
+    const queueHome = newDir('queue-home');
+    const other = orphan('sleep 30');
+    write(queueHome, `queue/${other}.json`, JSON.stringify({ pid: other, label: 'other', want: 4, e2e: false, cores: 999, since: Date.now() }));
+    const waiting = spawn('node', [path.join(plugin, 'scripts/verify.mjs'), '--wait'], { cwd: repo, env: { ...baseEnv, HARNESS_HOME: queueHome, HARNESS_QUEUE: 'calm', HARNESS_QUEUE_WAIT: '50' } });
+    let said = '';
+    waiting.stdout.on('data', (chunk) => (said += chunk));
+    const ended = new Promise((resolve) => waiting.on('close', resolve));
+    try {
+      const end = Date.now() + 20000;
+      while (!/жду:/.test(said)) {
+        assert.ok(Date.now() < end, `verify не встал в очередь: ${said}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      // The same state passes in another session meanwhile.
+      assert.match(verify(repo, []).stdout, /ПРОЙДЕН \(1 из 1\)/);
+      process.kill(other);
+      assert.equal(await ended, 0, said);
+      assert.match(said, /ПРОЙДЕН ранее/);
+      assert.equal(fs.readFileSync(path.join(repo, 'runs'), 'utf8'), 'run\n', 'шаг шёл один раз');
+    } finally {
+      spawnSync('kill', [String(other)], { stdio: 'ignore' });
+      waiting.kill();
+    }
+  });
+
+  // A command recorded for the project runs in the shell of verify itself: nothing stands between
+  // what it leaves behind and the descriptors of verify.
+  test('what a step leaves running does not hold verify', () => {
+    const repo = newRepo();
+    write(repo, '.git/harness/verify', 'test: sleep 12 >/dev/null 2>&1 </dev/null &\n');
+    const started = Date.now();
+    assert.equal(verify(repo, []).status, 0);
+    assert.ok(Date.now() - started < 8000, 'verify не ждёт того, что шаг оставил в фоне');
+  });
+
+  // A repository whose lint fails when FAIL is set, and then fills the queue of the machine: the
+  // next step has to wait. With ELSEWHERE it first passes the same state as another session would.
+  function failsThenWaits() {
+    const repo = newRepo();
+    write(
+      repo,
+      'step.js',
+      [
+        "const fs = require('fs');",
+        "const { spawn, spawnSync } = require('child_process');",
+        'if (!process.env.FAIL) process.exit(0);',
+        "const other = { ...process.env, FAIL: '', HARNESS_QUEUE: 'off', HARNESS_CORES: '', NODE_OPTIONS: '' };",
+        "if (process.env.ELSEWHERE) spawnSync('node', [process.env.VERIFY], { env: other, stdio: 'ignore' });",
+        'let holder = Number(process.env.HOLDER);',
+        "if (!holder) { const sleeper = spawn('sleep', ['2'], { detached: true, stdio: 'ignore' }); sleeper.unref(); holder = sleeper.pid; }",
+        "fs.writeFileSync(process.env.HARNESS_HOME + '/queue/' + holder + '.json', JSON.stringify({ pid: holder, label: 'other', want: 4, e2e: false, cores: 999, since: Date.now() }));",
+        'process.exit(1);',
+        '',
+      ].join('\n'),
+    );
+    pkg(repo, { lint: 'node step.js', test: 'node -e "process.exit(0)"' });
+    return { repo, env: { HARNESS_HOME: newDir('queue-home'), HARNESS_QUEUE: 'calm', FAIL: '1' } };
+  }
+
+  // Seen in review: "the checks did not fail", code 75 and the old stamp kept, right under a failed step.
+  test('a step failed and the next one did not get its turn: the run failed, it was not just cut short', () => {
+    const { repo, env } = failsThenWaits();
+    assert.match(verify(repo, []).stdout, /ПРОЙДЕН \(2 из 2\)/);
+    const cut = verify(repo, ['--force'], { ...env, HARNESS_QUEUE_WAIT: '1', HOLDER: String(process.pid) });
+    assert.equal(cut.status, 1, cut.stdout);
+    assert.match(cut.stdout, /✗ lint/);
+    assert.match(cut.stdout, /НЕ ПРОЙДЕН \(0 из 2\) — остальные шаги не запускались/);
+    assert.doesNotMatch(cut.stdout, /Проверки не падали/);
+    assert.equal(stamped(repoState(repo)), false);
+    assert.doesNotMatch(verify(repo, []).stdout, /ПРОЙДЕН ранее/);
+  });
+
+  test('a step failed, and another session passed the same state meanwhile: the failure of this run stands', () => {
+    const { repo, env } = failsThenWaits();
+    const run = verify(repo, ['--wait'], { ...env, HARNESS_QUEUE_WAIT: '50', ELSEWHERE: '1', VERIFY: path.join(plugin, 'scripts/verify.mjs') });
+    assert.equal(run.status, 1, run.stdout);
+    assert.match(run.stdout, /✗ lint[^]*жду: ядра заняты другими прогонами[^]*✓ test/);
+    assert.doesNotMatch(run.stdout, /ПРОЙДЕН ранее/);
+    assert.match(run.stdout, /НЕ ПРОЙДЕН \(1 из 2\)\n/);
+    assert.equal(stamped(repoState(repo)), false);
+  });
+
+  test('a clean install that did not get its turn deletes nothing', () => {
+    const dir = newDir('no-git-clean');
+    pkg(dir, {});
+    fs.mkdirSync(path.join(dir, 'node_modules', 'old'), { recursive: true });
+    const queueHome = newDir('queue-home');
+    write(queueHome, `queue/${process.pid}.json`, JSON.stringify({ pid: process.pid, label: 'other', want: 4, e2e: false, cores: 999, since: Date.now() }));
+    const res = verify(dir, ['--install', '--clean'], { HARNESS_HOME: queueHome, HARNESS_QUEUE: 'calm', HARNESS_QUEUE_WAIT: '1', npm_config_offline: 'true' });
+    assert.equal(res.status, 75, res.stdout);
+    assert.doesNotMatch(res.stdout, /удаляю/);
+    assert.ok(fs.existsSync(path.join(dir, 'node_modules', 'old')));
+  });
+
+  test('verify inside a queued command runs on the whole outer share and remembers nothing about it', () => {
+    const repo = newRepo();
+    write(repo, '.gitignore', 'seen\n');
+    pkg(repo, { test: `node -e "fs.writeFileSync('seen', String(os.availableParallelism()))"` });
+    const queueHome = newDir('queue-home');
+    const run = node('scripts/queue.mjs', ['--cores', '2', '--', 'node', path.join(plugin, 'scripts/verify.mjs')], { cwd: repo, env: { HARNESS_HOME: queueHome, HARNESS_QUEUE: 'calm' } });
+    assert.equal(run.status, 0, `${run.stdout}${run.stderr}`);
+    // The cores verify sees there are the outer share already: a fifth and a half are not taken off them again.
+    assert.equal(fs.readFileSync(path.join(repo, 'seen'), 'utf8'), String(Math.min(budget(realCores), 2)));
+    assert.ok(!fs.existsSync(path.join(queueHome, 'queue', 'shares.json')), 'доля шага по чужой доле не запоминается');
+  });
+
+  // A sandbox keeps .git closed for writing: the stamp put from outside it cannot be removed there.
+  test('a failed run that cannot remove the stamp still takes it back', () => {
+    const repo = newRepo();
+    pkg(repo, { test: 'node -e "process.exit(process.env.FAIL ? 1 : 0)"' });
+    assert.match(verify(repo, []).stdout, /ПРОЙДЕН \(1 из 1\)/);
+    const closed = stateDirs(repoState(repo))[0];
+    fs.chmodSync(closed, 0o555);
+    try {
+      assert.equal(verify(repo, ['--force'], { FAIL: '1' }).status, 1);
+      assert.equal(readState(repoState(repo), 'verified').length, 1, 'отметку убрать не удалось');
+      assert.equal(stamped(repoState(repo)), false, 'и всё же состояние не считается пройденным');
+      // Another state fails after it; the first one is come back to: its failure is still remembered.
+      write(repo, 'src/other.js', '');
+      assert.equal(verify(repo, [], { FAIL: '1' }).status, 1);
+      remove(repo, 'src/other.js');
+      assert.equal(stamped(repoState(repo)), false, 'метка «упало» есть у каждого состояния, а не у последнего');
+      const again = verify(repo, []);
+      assert.doesNotMatch(again.stdout, /ПРОЙДЕН ранее/);
+      assert.match(again.stdout, /ПРОЙДЕН \(1 из 1\)/);
+      assert.match(verify(repo, []).stdout, /ПРОЙДЕН ранее/);
+    } finally {
+      fs.chmodSync(closed, 0o755);
+    }
+  });
+
+  test('no folder for the stamp: verify says so and still passes; a run that fails there just fails', () => {
+    const repo = newRepo();
+    pkg(repo, { test: 'node -e "process.exit(process.env.FAIL ? 1 : 0)"' });
     const dirs = stateDirs(repoState(repo));
     for (const dir of dirs) {
       fs.mkdirSync(path.dirname(dir), { recursive: true });
@@ -364,6 +535,9 @@ describe('verify edge cases', () => {
       const res = verify(repo);
       assert.equal(res.status, 0);
       assert.match(res.stdout, /отметку о проверке записать некуда/);
+      const failed = verify(repo, [], { FAIL: '1' });
+      assert.equal(failed.status, 1, failed.stderr);
+      assert.match(failed.stdout, /НЕ ПРОЙДЕН \(0 из 1\)/);
     } finally {
       for (const dir of dirs) fs.rmSync(dir, { force: true });
     }
