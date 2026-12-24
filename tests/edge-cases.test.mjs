@@ -497,6 +497,33 @@ describe('verify edge cases', () => {
     assert.ok(!fs.existsSync(path.join(queueHome, 'queue', 'shares.json')), 'доля шага по чужой доле не запоминается');
   });
 
+  test('the task that has the priority: its verify asks for the whole budget of the machine', () => {
+    const repo = newRepo();
+    write(repo, '.gitignore', 'seen\nheld\n');
+    pkg(repo, { test: `node -e "fs.writeFileSync('seen', String(os.availableParallelism()))" && cat "$HARNESS_HOME"/queue/[0-9]*.json > held` });
+    const queue = { HARNESS_HOME: newDir('queue-home'), HARNESS_QUEUE: 'calm' };
+    const seen = () => Number(fs.readFileSync(path.join(repo, 'seen'), 'utf8'));
+    // The task is the folder verify is told to check, not the one it is started from.
+    const elsewhere = newDir('elsewhere');
+    const from = (args) => node('scripts/verify.mjs', ['--cwd', repo, ...args], { cwd: elsewhere, env: queue });
+    assert.equal(from([]).status, 0);
+    assert.equal(seen(), fullShare(realCores));
+    const [learnt] = Object.values(JSON.parse(fs.readFileSync(path.join(queue.HARNESS_HOME, 'queue', 'shares.json'), 'utf8')));
+    // On a machine of one or two cores the half and the whole budget are the same one core.
+    if (budget(realCores) > fullShare(realCores)) assert.ok(learnt < budget(realCores), 'шаг выучил долю меньше всего бюджета');
+
+    assert.match(from(['--priority', 'on']).stdout, new RegExp(`^очередь: приоритет у ${fs.realpathSync(repo)}\\.`));
+    assert.equal(from(['--force']).status, 0);
+    assert.equal(seen(), budget(realCores));
+    const held = JSON.parse(fs.readFileSync(path.join(repo, 'held'), 'utf8'));
+    assert.equal(held.dir, fs.realpathSync(repo), 'прогон записан за своей задачей');
+    assert.equal(held.cores, budget(realCores), 'доля, выученная на половине, не занижает то, что шаг держит на всём бюджете');
+
+    assert.match(verify(repo, ['--priority', 'off'], queue).stdout, /приоритет снят/);
+    assert.equal(verify(repo, ['--force'], queue).status, 0);
+    assert.equal(seen(), fullShare(realCores));
+  });
+
   // A sandbox keeps .git closed for writing: the stamp put from outside it cannot be removed there.
   test('a failed run that cannot remove the stamp still takes it back', () => {
     const repo = newRepo();

@@ -6,6 +6,7 @@
 //   node queue.mjs --e2e -- <command>       an E2E run: two cores, one such run at a time
 //   node queue.mjs --cores 2 -- <command>   ask for a share of the cores yourself
 //   node queue.mjs                          who runs and who waits
+//   node queue.mjs --priority on            the task of this folder goes first (off: no task does)
 //
 // Every number comes from the machine the script runs on. A fifth of the cores stays with the
 // person at the keyboard; the rest is the budget the runs divide. A run gets its share when the
@@ -19,6 +20,12 @@
 // verify.mjs takes its turn here for every step, and remembers how many cores a step really
 // used: the next time the step holds that many in the budget, and still sees its full share.
 //
+// One task at a time may have the priority (the person asks for it): its runs stand first in the
+// line and ask for the whole budget, and while one of them waits or runs, and for ten seconds
+// after it (the next step of the same check is on its way), no other run starts.
+// Runs that are going already are left to finish. The priority ends by itself after two hours
+// without a run of that task.
+//
 // The line is kept in the temp dir, which sandboxed sessions can write too: one line for all.
 
 import { spawnSync } from 'node:child_process';
@@ -26,7 +33,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { alive, bootTime, sharedTmp } from './lib.mjs';
+import { alive, bootTime, repoInfo, sharedTmp } from './lib.mjs';
 import { fromVmStat } from './resources.mjs';
 
 const PRELOAD = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cores.cjs');
@@ -34,6 +41,8 @@ const E2E_CORES = 2;
 // How often a waiting run looks again, how long a busy machine is waited out, and when the run gives up.
 export const WAITS = Object.freeze({ poll: 5000, soft: 5 * 60 * 1000, hard: 20 * 60 * 1000 });
 const STALE_LOCK = 30 * 1000;
+const PRIORITY_IDLE = 2 * 60 * 60 * 1000;
+const PRIORITY_GAP = 10 * 1000;
 export const BUSY = 75;
 
 const sum = (numbers) => numbers.reduce((total, number) => total + number, 0);
@@ -48,8 +57,13 @@ export const budget = (cores) => Math.max(1, cores - Math.max(1, Math.round(core
 export const fullShare = (cores) => Math.max(1, Math.ceil(budget(cores) / 2));
 
 // The full share where this process runs: inside a queued command it is the whole outer share
-// (the cores shown there are that share already, not the machine).
-export const fullHere = (env = process.env) => (Number(env.HARNESS_CORES) > 0 ? Number(env.HARNESS_CORES) : fullShare(os.cpus().length));
+// (the cores shown there are that share already, not the machine); for the task that has the
+// priority it is the whole budget.
+export function fullHere(env = process.env, cwd = process.cwd()) {
+  if (Number(env.HARNESS_CORES) > 0) return Number(env.HARNESS_CORES);
+  const first = env.HARNESS_QUEUE === 'off' ? null : priorityOf(queueDir(env));
+  return first && first.dir === taskDir(cwd) ? budget(os.cpus().length) : fullShare(os.cpus().length);
+}
 
 // What to do with a run that asks for `want` cores.
 //   now.budget   cores the runs may take together
@@ -57,10 +71,13 @@ export const fullHere = (env = process.env) => (Number(env.HARNESS_CORES) > 0 ? 
 //   now.memory   'ok', 'tight' (the system warns) or 'out' (critical)
 //   now.running  runs that hold a share: [{ cores, e2e }]
 //   now.ahead    an earlier run is still waiting for its turn
+//   now.yield    the task that has the priority, when a run of it waits, runs or has just ended
+//                and this run is not of it
 // Gives { cores } to start, or { wait, soft }: soft is the share a long wait may end with.
 // The idle cores are measured, never a whole number: a quarter of a core short still counts.
 export function decide(ask, now) {
   const least = Math.min(ask.want, 2);
+  if (now.yield) return { wait: `идёт задача с приоритетом (${now.yield})` };
   if (now.ahead) return { wait: 'раньше в очереди стоит другой прогон' };
   if (now.memory === 'out') return { wait: 'память на исходе' };
   if (ask.e2e && now.running.some((run) => run.e2e)) return { wait: 'уже идёт E2E-прогон' };
@@ -167,6 +184,33 @@ export function entries(dir) {
   return found.sort((a, b) => place(a).localeCompare(place(b)));
 }
 
+// The task a run belongs to: its working copy, or the folder itself outside git.
+// A folder that is not there is its own name: the caller says what is wrong with it.
+export function taskDir(cwd = process.cwd()) {
+  const top = repoInfo(cwd)?.top || cwd;
+  return fs.existsSync(top) ? fs.realpathSync(top) : path.resolve(top);
+}
+
+// The task that has the priority: { dir, since, seen }, or null. A mark that cannot be read is
+// nobody's; one whose task has had no run for two hours, and has none now, is over. Only reads:
+// a mark that is over is removed by the one who holds the lock.
+const markFile = (dir) => path.join(dir, 'priority.json');
+export function priorityOf(dir, now = Date.now()) {
+  let mark = null;
+  try {
+    mark = JSON.parse(fs.readFileSync(markFile(dir), 'utf8'));
+  } catch {
+    // no mark, or not one
+  }
+  return mark?.dir && (now - mark.seen < PRIORITY_IDLE || entries(dir).some((entry) => entry.dir === mark.dir)) ? mark : null;
+}
+
+// Written whole or not at all, and under the lock: a reader never sees half a mark.
+function writeMark(dir, mark) {
+  fs.writeFileSync(`${markFile(dir)}.tmp`, JSON.stringify({ ...mark, seen: Date.now() }));
+  fs.renameSync(`${markFile(dir)}.tmp`, markFile(dir));
+}
+
 // One decision at a time: a folder is made by one process only. A lock nobody released is taken
 // over. A queue folder that went away is made again; any other trouble is the caller's to hear.
 function locked(dir, work) {
@@ -201,7 +245,7 @@ function locked(dir, work) {
 // cannot be kept the run says so and gets what it asks; so it does, silently, with
 // HARNESS_QUEUE=off. That switch, HARNESS_QUEUE=calm (the line is kept, the load of the machine is
 // not looked at) and HARNESS_QUEUE_WAIT (how long to wait, ms) are for the tests of the harness itself.
-export function take({ label, want, hold = want, e2e = false, patient = false, env = process.env, probe = machine, say = console.error, ...timing }) {
+export function take({ label, want, hold = want, e2e = false, patient = false, task, env = process.env, probe = machine, say = console.error, ...timing }) {
   const free = (cores) => ({ cores, held: 0, waited: false, release() {} });
   if (env.HARNESS_QUEUE === 'off') return free(want);
   if (Number(env.HARNESS_CORES) > 0) return free(Math.min(want, Number(env.HARNESS_CORES)));
@@ -210,7 +254,7 @@ export function take({ label, want, hold = want, e2e = false, patient = false, e
   const dir = queueDir(env);
   const mine = path.join(dir, `${process.pid}.json`);
   const mark = path.join(dir, `${process.pid}.run`);
-  const record = { pid: process.pid, label, want, e2e, cores: 0, since: Date.now() };
+  const record = { pid: process.pid, label, want, e2e, cores: 0, since: Date.now(), dir: task || taskDir() };
   // Written whole or not at all: a reader never sees half a record.
   const write = () => {
     fs.writeFileSync(`${mine}.tmp`, JSON.stringify(record));
@@ -218,6 +262,19 @@ export function take({ label, want, hold = want, e2e = false, patient = false, e
   };
   const release = () => {
     for (const file of [mine, mark]) fs.rmSync(file, { force: true });
+  };
+  // The end of a run of the task that has the priority (it may have got it while the run went) is
+  // the time its two hours count from. A mark that cannot be written stays as it was.
+  const done = () => {
+    try {
+      locked(dir, () => {
+        const first = priorityOf(dir);
+        if (first?.dir === record.dir) writeMark(dir, first);
+      });
+    } catch {
+      // the turn is given back all the same
+    }
+    release();
   };
   const calm = () => ({ cores: os.cpus().length, budget: budget(os.cpus().length), spare: budget(os.cpus().length), memory: 'ok' });
   let told = '';
@@ -230,11 +287,19 @@ export function take({ label, want, hold = want, e2e = false, patient = false, e
         const others = entries(dir).filter((entry) => entry.pid !== process.pid);
         const running = others.filter((entry) => entry.cores > 0);
         const stuck = (entry) => entry.e2e && running.some((run) => run.e2e);
-        const ahead = others.some((entry) => !entry.cores && place(entry) < place(record) && !stuck(entry));
-        const found = decide({ want, e2e }, { ...now, running, ahead });
+        // The runs of the task that has the priority go before the others, whoever came first.
+        const first = priorityOf(dir);
+        if (!first) fs.rmSync(markFile(dir), { force: true });
+        const prior = (entry) => Boolean(first) && entry.dir === first.dir;
+        // Between two steps of its check the task has no run for a moment: the others wait that out.
+        // A clock that was set back makes no mark a fresh one.
+        const going = Boolean(first) && (others.some(prior) || Math.abs(Date.now() - first.seen) < PRIORITY_GAP);
+        const ahead = others.some((entry) => !entry.cores && !stuck(entry) && (prior(entry) === prior(record) ? place(entry) < place(record) : prior(entry)));
+        const found = decide({ want, e2e }, { ...now, running, ahead, yield: !prior(record) && going && first.dir });
         const cores = found.cores || (found.soft && waited >= soft ? found.soft : 0);
         record.cores = Math.min(cores, hold);
         write();
+        if (cores && prior(record)) writeMark(dir, first);
         return { ...found, cores };
       });
     } catch (error) {
@@ -243,7 +308,7 @@ export function take({ label, want, hold = want, e2e = false, patient = false, e
     }
     if (verdict.cores) {
       if (told) say(`очередь: ${label} — запускаю на ${verdict.cores} из ${now.cores} ядер`);
-      return { cores: verdict.cores, held: record.cores, waited: Boolean(told), mark, release };
+      return { cores: verdict.cores, held: record.cores, waited: Boolean(told), mark, release: done };
     }
     if (!patient && waited >= hard) {
       release();
@@ -301,10 +366,46 @@ export function lowPriority(command, mark) {
   return { file: 'nice', args: ['-n', '10', 'sh', '-c', mark ? `{ echo $$ > ${quoted(mark)}; } 2>/dev/null\n${command}` : command] };
 }
 
+// Gives the priority to the task of this folder, or takes it from whoever has it.
+export function setPriority(state, env = process.env, cwd = process.cwd(), say = console.log) {
+  if (!['on', 'off'].includes(state)) {
+    say('очередь: приоритет включается словом on и снимается словом off: --priority on | --priority off');
+    return 2;
+  }
+  const dir = queueDir(env);
+  const mine = taskDir(cwd);
+  if (state === 'on' && !fs.existsSync(mine)) {
+    say(`очередь: приоритет не дан: папки ${mine} нет`);
+    return 1;
+  }
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return locked(dir, () => {
+      const first = priorityOf(dir);
+      if (state === 'off') {
+        fs.rmSync(markFile(dir), { force: true });
+        say(first ? `очередь: приоритет снят (был у ${first.dir})` : 'очередь: приоритета ни у кого нет');
+        return 0;
+      }
+      if (first && first.dir !== mine) {
+        say(`очередь: приоритет уже у ${first.dir}. Двум задачам сразу он не даётся: скажи об этом пользователю.`);
+        return 1;
+      }
+      writeMark(dir, { dir: mine, since: first?.since || Date.now() });
+      say(`очередь: приоритет у ${mine}. Прогоны этой задачи идут первыми и на всех ядрах, отведённых прогонам. Снимется сам через два часа без её прогонов.`);
+      return 0;
+    });
+  } catch (error) {
+    say(`очередь: приоритет не записан (${dir}: ${error.code})`);
+    return 1;
+  }
+}
+
 function status(dir, cores) {
+  const first = priorityOf(dir);
   const all = entries(dir);
   const line = (entry) => `  ${entry.label} (pid ${entry.pid})${entry.e2e ? ', E2E' : ''}: ${entry.cores ? `идёт, держит ядер ${entry.cores}` : `ждёт, просит ${entry.want}`}`;
-  return [`Очередь тяжёлых прогонов: ядер ${cores}, прогонам — ${budget(cores)}, занято ${sum(all.map((entry) => entry.cores))}.`, ...(all.length ? all.map(line) : ['  пусто'])].join('\n');
+  return [`Очередь тяжёлых прогонов: ядер ${cores}, прогонам — ${budget(cores)}, занято ${sum(all.map((entry) => entry.cores))}.`, ...(first ? [`  приоритет: ${first.dir}`] : []), ...(all.length ? all.map(line) : ['  пусто'])].join('\n');
 }
 
 // One word after `--` is a line for the shell. Several are the words of one command, as they
@@ -314,6 +415,12 @@ const asTyped = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoted(word));
 export function main(argv, env = process.env, probe = machine, timing = {}) {
   const cores = os.cpus().length;
   const split = argv.indexOf('--');
+  const priority = argv.indexOf('--priority');
+  if (priority !== -1 && split === -1) return setPriority(argv[priority + 1], env);
+  if (priority !== -1 && priority < split) {
+    console.error('очередь: приоритет включается отдельной командой, без «--» и команды: node queue.mjs --priority on. Ничего не запущено.');
+    return 2;
+  }
   if (split === -1 && argv.length) {
     console.error('очередь: команду пиши после «--»: node queue.mjs [--e2e] [--cores N] -- <команда>. Ничего не запущено.');
     return 2;

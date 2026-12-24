@@ -8,6 +8,7 @@
 //   node verify.mjs --cwd DIR  run for a package directory (partial check, no stamp)
 //   node verify.mjs --install  put the dependencies in place exactly as the lockfile says
 //   node verify.mjs --install --clean  delete what is installed first, then install
+//   node verify.mjs --priority on      the heavy runs of this task go first in the queue (off: of no task)
 //
 // Commands come from <git-common-dir>/harness/verify when that file exists
 // (one per line, optional "label: " prefix, "#" comments), otherwise from the
@@ -31,7 +32,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir, markFailed, repoInfo, repoState, stamped, stateDirs, verifyCommand } from './lib.mjs';
-import { BUSY, cpuSeconds, fullHere, lowPriority, noteShare, shareEnv, shareOf, take } from './queue.mjs';
+import { BUSY, cpuSeconds, fullHere, lowPriority, noteShare, setPriority, shareEnv, shareOf, take, taskDir } from './queue.mjs';
 
 // By priority: a named check, then the project's own lint:ts, the bare compiler last.
 const TYPE_SCRIPTS = ['typecheck', 'type-check', 'types', 'check-types', 'check:types', 'lint:ts', 'tsc'];
@@ -162,6 +163,12 @@ function tail(text, lines) {
 function main(argv) {
   const cwdFlag = argv.indexOf('--cwd');
   const cwd = path.resolve(cwdFlag !== -1 && argv[cwdFlag + 1] ? argv[cwdFlag + 1] : process.cwd());
+  const priority = argv.indexOf('--priority');
+  if (priority !== -1) {
+    const code = setPriority(argv[priority + 1], process.env, cwd);
+    console.log('verify: проверки не запускались — это команда приоритета.');
+    return code;
+  }
   const info = repoInfo(cwd);
   const atRoot = !info || path.resolve(info.top) === cwd;
   const recorded = atRoot ? recordedCommands(info) : null;
@@ -174,7 +181,7 @@ function main(argv) {
   // itself decides the result, nothing is piped or cut on the way. The shell then says how much
   // processor the step took (`times`, on a descriptor of its own, closed for the step itself:
   // what the step leaves running must not hold verify): the next run holds that many in the queue.
-  const most = fullHere();
+  const most = fullHere(process.env, cwd);
   // The stamp of a state counts while the commands of the check are the ones it was put for.
   const steps = crypto.createHash('sha256').update(JSON.stringify((plan?.steps || []).map((step) => [step.label, step.command]))).digest('hex').slice(0, 16);
   const passed = (known) => {
@@ -188,8 +195,9 @@ function main(argv) {
   };
   // `ready` is what must wait for the turn: nothing is touched while the run only stands in the line.
   const run = (step, check = false, ready = () => {}) => {
-    const key = `${cwd}:${step.label}`;
-    const turn = take({ label: `verify ${step.label}`, want: most, hold: shareOf(key, most), patient: argv.includes('--wait'), say: console.log });
+    // What the step used on one full share says nothing about another: the share is in the key.
+    const key = `${cwd}:${step.label}@${most}`;
+    const turn = take({ label: `verify ${step.label}`, task: taskDir(cwd), want: most, hold: shareOf(key, most), patient: argv.includes('--wait'), say: console.log });
     if (!turn) return { ok: false, busy: true, output: '' };
     // Another verify may have passed this very state while this one stood in the line.
     if (check && turn.waited && passed()) {

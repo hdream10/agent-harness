@@ -8,7 +8,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, newDir, realCores } from './helpers.mjs';
 import { bootTime, sharedTmp } from '../plugin/scripts/lib.mjs';
-import { BUSY, WAITS, budget, cpuSeconds, decide, entries, fullHere, fullShare, idleCores, learned, lowPriority, machine, main, memoryFromLevel, memoryFromPart, noteShare, queueDir, shareEnv, shareOf, take } from '../plugin/scripts/queue.mjs';
+import { BUSY, WAITS, budget, cpuSeconds, decide, entries, fullHere, fullShare, idleCores, learned, lowPriority, machine, main, memoryFromLevel, memoryFromPart, noteShare, priorityOf, queueDir, setPriority, shareEnv, shareOf, take, taskDir } from '../plugin/scripts/queue.mjs';
 
 after(cleanup);
 
@@ -357,7 +357,7 @@ describe('queue: the line', () => {
     assert.equal(fs.readFileSync(out, 'utf8'), `${outer} ${outer}`);
     assert.deepEqual(entries(dirOf(env)), []);
     assert.equal(fullHere({ HARNESS_CORES: '4' }), 4);
-    assert.equal(fullHere({}), fullShare(os.cpus().length));
+    assert.equal(fullHere(queueEnv()), fullShare(os.cpus().length));
   });
 
   test('the tests of the harness may shorten the wait, and take the machine as free', () => {
@@ -368,6 +368,220 @@ describe('queue: the line', () => {
     const calm = take({ label: 'tests', want: 1, env: { ...queueEnv(), HARNESS_QUEUE: 'calm' }, probe: () => assert.fail('машину не спрашивают') });
     assert.deepEqual([calm.cores, calm.held], [1, 1]);
     calm.release();
+  });
+});
+
+// The person may give one task the priority: to finish it sooner, the others wait.
+describe('queue: the priority of one task', () => {
+  const HOUR = 60 * 60 * 1000;
+  const first = (env, dir, over = {}) => {
+    fs.mkdirSync(dirOf(env), { recursive: true });
+    fs.writeFileSync(path.join(dirOf(env), 'priority.json'), JSON.stringify({ dir, since: Date.now(), seen: Date.now(), ...over }));
+  };
+
+  test('it is given to the task of the folder, to one task at a time, and taken away by a word', () => {
+    const env = queueEnv();
+    const [one, two] = [newDir('task-one'), newDir('task-two')];
+    const { lines, say } = heard();
+    assert.equal(setPriority('on', env, one, say), 0);
+    assert.match(lines.at(-1), /^очередь: приоритет у .+task-one.*\. Прогоны этой задачи идут первыми/);
+    assert.equal(priorityOf(dirOf(env)).dir, taskDir(one));
+    // inside the task: any folder of its working copy is the task
+    assert.equal(taskDir(import.meta.dirname), path.resolve(import.meta.dirname, '..'));
+
+    assert.equal(setPriority('on', env, two, say), 1);
+    assert.match(lines.at(-1), /приоритет уже у .+task-one.*Двум задачам сразу он не даётся/);
+    assert.equal(priorityOf(dirOf(env)).dir, taskDir(one));
+    const since = priorityOf(dirOf(env)).since;
+    assert.equal(setPriority('on', env, one, say), 0, 'той же задаче — ещё раз можно');
+    assert.equal(priorityOf(dirOf(env)).since, since);
+
+    assert.equal(setPriority('off', env, two, say), 0, 'снять может любая сессия: это слово пользователя');
+    assert.match(lines.at(-1), /приоритет снят \(был у .+task-one/);
+    assert.equal(priorityOf(dirOf(env)), null);
+    assert.equal(setPriority('off', env, two, say), 0);
+    assert.match(lines.at(-1), /приоритета ни у кого нет/);
+    assert.equal(setPriority('maybe', env, one, say), 2);
+    assert.match(lines.at(-1), /--priority on \| --priority off/);
+    // a folder that is not there: said so, and nobody gets the priority
+    const gone = path.join(one, 'gone');
+    assert.equal(taskDir(gone), gone);
+    assert.equal(setPriority('on', env, gone, say), 1);
+    assert.match(lines.at(-1), /приоритет не дан: папки .+gone нет/);
+    assert.equal(priorityOf(dirOf(env)), null);
+
+    const blocked = path.join(newDir('queue-file'), 'file');
+    fs.writeFileSync(blocked, '');
+    assert.equal(setPriority('on', { ...baseEnv, HARNESS_QUEUE: '', HARNESS_HOME: blocked }, one, say), 1);
+    assert.match(lines.at(-1), /приоритет не записан \(.+: ENOTDIR\)/);
+  });
+
+  test('its runs stand first in the line, whoever came earlier, and the others do not start meanwhile', () => {
+    const env = queueEnv();
+    first(env, '/task');
+    // An ordinary run came earlier and waits: the run of the task does not stand behind it.
+    plant(env, { pid: OTHER, cores: 0, dir: '/other' });
+    const turn = take({ label: 'tests', want: 4, task: '/task', env, probe: () => free, ...quick });
+    assert.equal(turn.cores, 4);
+    // While it runs, an ordinary run does not start, though there is room for it.
+    const { lines, say } = heard();
+    fs.rmSync(path.join(dirOf(env), `${OTHER}.json`));
+    plant(env, { pid: OTHER, cores: 2, dir: '/task' });
+    turn.release();
+    assert.equal(take({ label: 'lint', want: 2, task: '/other', env, probe: () => free, say, ...quick }), null);
+    assert.match(lines[0], /жду: идёт задача с приоритетом \(\/task\)/);
+    // And while a run of the task only waits for its turn: a later one of it, too.
+    plant(env, { pid: OTHER, cores: 0, dir: '/task', since: Date.now() + HOUR });
+    assert.equal(take({ label: 'lint', want: 2, task: '/other', env, probe: () => free, say: () => {}, ...quick }), null);
+    // Even one that waits behind another task's E2E run: the others do not go round it.
+    first(env, '/task', { seen: Date.now() - HOUR });
+    plant(env, { pid: OTHER, cores: 0, e2e: true, dir: '/task' });
+    plant(env, { pid: process.ppid, cores: 2, e2e: true, dir: '/elsewhere' });
+    assert.equal(take({ label: 'lint', want: 2, task: '/other', env, probe: () => free, say, ...quick }), null);
+    assert.match(lines.at(-1), /идёт задача с приоритетом/);
+    fs.rmSync(path.join(dirOf(env), `${process.ppid}.json`));
+    first(env, '/task');
+    // Two runs of the task itself go in the order they came.
+    plant(env, { pid: OTHER, cores: 0, dir: '/task' });
+    assert.equal(take({ label: 'tests', want: 2, task: '/task', env, probe: () => free, say, ...quick }), null);
+    assert.match(lines.at(-1), /раньше в очереди стоит другой прогон/);
+  });
+
+  test('between two steps of its check the others still wait: for ten seconds after its run', () => {
+    const env = queueEnv();
+    first(env, '/task', { seen: Date.now() - HOUR });
+    take({ label: 'verify lint', want: 4, task: '/task', env, probe: () => free }).release();
+    assert.deepEqual(entries(dirOf(env)), [], 'прогон задачи кончился, очередь пуста');
+    const { lines, say } = heard();
+    assert.equal(take({ label: 'tests', want: 2, task: '/other', env, probe: () => free, say, ...quick }), null);
+    assert.match(lines[0], /жду: идёт задача с приоритетом \(\/task\)/);
+    // the next step of the task itself goes at once
+    take({ label: 'verify test', want: 4, task: '/task', env, probe: () => free }).release();
+    // ten seconds later the others go
+    first(env, '/task', { seen: Date.now() - 11 * 1000 });
+    assert.ok(take({ label: 'tests', want: 2, task: '/other', env, probe: () => free, say: () => {}, ...quick }), 'через десять секунд обычный прогон идёт');
+    for (const entry of entries(dirOf(env))) fs.rmSync(path.join(dirOf(env), `${entry.pid}.json`));
+    // a clock that was set back: the mark from the future holds nobody
+    first(env, '/task', { seen: Date.now() + HOUR });
+    assert.ok(take({ label: 'tests', want: 2, task: '/other', env, probe: () => free, say: () => {}, ...quick }), 'метка из будущего никого не держит');
+    for (const entry of entries(dirOf(env))) fs.rmSync(path.join(dirOf(env), `${entry.pid}.json`));
+    // The priority given while a step of the task runs: the end of that step counts, too.
+    fs.rmSync(path.join(dirOf(env), 'priority.json'));
+    const step = take({ label: 'verify lint', want: 4, task: '/task', env, probe: () => free });
+    first(env, '/task', { seen: Date.now() - HOUR });
+    step.release();
+    assert.ok(Date.now() - priorityOf(dirOf(env)).seen < 5000);
+    assert.equal(take({ label: 'tests', want: 2, task: '/other', env, probe: () => free, say: () => {}, ...quick }), null);
+    // A mark that cannot be written: the turn is given back all the same.
+    const stuck = take({ label: 'verify test', want: 4, task: '/task', env, probe: () => free });
+    fs.mkdirSync(path.join(dirOf(env), 'priority.json.tmp'));
+    stuck.release();
+    assert.deepEqual(entries(dirOf(env)), []);
+  });
+
+  test('runs that are going already are left to finish: the run of the task waits for the room', () => {
+    const env = queueEnv();
+    first(env, '/task');
+    plant(env, { pid: OTHER, cores: 7, dir: '/other' });
+    const { lines, say } = heard();
+    assert.equal(take({ label: 'tests', want: 8, task: '/task', env, probe: () => free, say, ...quick }), null);
+    assert.match(lines[0], /жду: ядра заняты другими прогонами/);
+    assert.deepEqual(entries(dirOf(env)).map((entry) => entry.pid), [OTHER], 'чужой прогон на месте');
+  });
+
+  test('without the priority nothing changes; a run of the task asks for the whole budget', () => {
+    const env = queueEnv();
+    const here = taskDir(process.cwd());
+    const cores = os.cpus().length;
+    assert.equal(fullHere(env), fullShare(cores));
+    first(env, '/elsewhere');
+    assert.equal(fullHere(env), fullShare(cores), 'приоритет у другой задачи');
+    first(env, here);
+    assert.equal(fullHere(env), budget(cores));
+    assert.equal(fullHere({ ...env, HARNESS_CORES: '3' }), 3, 'внутри команды из очереди — доля внешней');
+    assert.equal(fullHere({ ...env, HARNESS_QUEUE: 'off' }), fullShare(cores));
+
+    const out = path.join(newDir('queue-out'), 'seen');
+    const show = `node -e "fs.writeFileSync('${out}', process.env.HARNESS_CORES)"`;
+    assert.equal(main(['--', show], env, () => ({ ...free, budget: 64, spare: 64 })), 0);
+    assert.equal(fs.readFileSync(out, 'utf8'), String(budget(cores)));
+  });
+
+  test('it ends by itself after two hours without a run of the task, and a run of the task keeps it', () => {
+    const env = queueEnv();
+    const mark = path.join(dirOf(env), 'priority.json');
+    first(env, '/task', { seen: Date.now() - 3 * HOUR });
+    assert.equal(priorityOf(dirOf(env)), null);
+    // Reading removes nothing (a sandbox may not write there): a closed folder is no trouble.
+    fs.chmodSync(dirOf(env), 0o555);
+    try {
+      assert.equal(priorityOf(dirOf(env)), null);
+      assert.equal(fullHere(env), fullShare(os.cpus().length));
+    } finally {
+      fs.chmodSync(dirOf(env), 0o755);
+    }
+    assert.ok(fs.existsSync(mark));
+    // The next run removes the mark that is over, and a run of that task does not bring it back.
+    take({ label: 'tests', want: 1, task: '/task', env, probe: () => free }).release();
+    assert.ok(!fs.existsSync(mark), 'метка убрана');
+    assert.equal(priorityOf(dirOf(env)), null);
+    // a run of the task is going: however long, the priority stays
+    first(env, '/task', { seen: Date.now() - 3 * HOUR });
+    plant(env, { pid: OTHER, cores: 4, dir: '/task' });
+    assert.equal(priorityOf(dirOf(env)).dir, '/task');
+    fs.rmSync(path.join(dirOf(env), `${OTHER}.json`));
+    // every turn of the task moves the two hours on, when it starts and when it ends
+    first(env, '/task', { seen: Date.now() - HOUR });
+    const turn = take({ label: 'tests', want: 1, task: '/task', env, probe: () => free });
+    assert.ok(Date.now() - priorityOf(dirOf(env)).seen < 5000);
+    first(env, '/task', { seen: Date.now() - HOUR });
+    turn.release();
+    assert.ok(Date.now() - priorityOf(dirOf(env)).seen < 5000, 'два часа считаются от конца прогона');
+    assert.deepEqual(fs.readdirSync(dirOf(env)).filter((name) => name.endsWith('.tmp')), [], 'метка пишется целиком');
+    // the end of a run does not give the priority back to a task it was taken from
+    const late = take({ label: 'tests', want: 1, task: '/task', env, probe: () => free });
+    first(env, '/elsewhere');
+    late.release();
+    assert.equal(priorityOf(dirOf(env)).dir, '/elsewhere');
+    fs.rmSync(mark);
+    const last = take({ label: 'tests', want: 1, task: '/task', env, probe: () => free });
+    last.release();
+    assert.ok(!fs.existsSync(mark));
+    // a turn of another task does not
+    first(env, '/task', { seen: Date.now() - HOUR });
+    take({ label: 'tests', want: 1, task: '/other', env, probe: () => free }).release();
+    assert.ok(Date.now() - priorityOf(dirOf(env)).seen > HOUR - 5000);
+    // a mark that is not one, and a record without a folder, give nobody the priority
+    fs.writeFileSync(path.join(dirOf(env), 'priority.json'), '{ "seen": 1 }');
+    plant(env, { pid: OTHER, cores: 1 });
+    assert.equal(priorityOf(dirOf(env)), null);
+    fs.writeFileSync(path.join(dirOf(env), 'priority.json'), 'not json');
+    assert.equal(priorityOf(dirOf(env)), null);
+  });
+
+  test('the script and verify set it, and the script shows who has it', () => {
+    const env = queueEnv();
+    const dir = newDir('task-one');
+    const verify = path.resolve(import.meta.dirname, '../plugin/scripts/verify.mjs');
+    const on = spawnSync('node', [verify, '--priority', 'on'], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(on.status, 0, on.stderr);
+    assert.match(on.stdout, /^очередь: приоритет у .+task-one.*\nverify: проверки не запускались — это команда приоритета\.\n$/);
+    assert.match(spawnSync('node', [script], { env, encoding: 'utf8' }).stdout, /занято 0\.\n {2}приоритет: .+task-one.*\n {2}пусто\n$/);
+    const off = spawnSync('node', [script, '--priority', 'off'], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(off.status, 0, off.stderr);
+    assert.match(off.stdout, /приоритет снят/);
+    assert.equal(priorityOf(dirOf(env)), null);
+    // with a command it is a mistake: nothing runs and nobody gets the priority
+    const ran = path.join(newDir('queue-out'), 'ran');
+    const both = spawnSync('node', [script, '--priority', 'on', '--', 'touch', ran], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(both.status, 2);
+    assert.match(both.stderr, /приоритет включается отдельной командой.*Ничего не запущено\./);
+    assert.ok(!fs.existsSync(ran));
+    assert.equal(priorityOf(dirOf(env)), null);
+    // after `--` the words are the command's own
+    const out = path.join(newDir('queue-out'), 'words');
+    assert.equal(main(['--', 'sh', '-c', `echo "$1" > '${out}'`, 'sh', '--priority'], { ...env, HARNESS_QUEUE: 'calm' }), 0);
+    assert.equal(fs.readFileSync(out, 'utf8'), '--priority\n');
   });
 });
 
