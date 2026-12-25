@@ -20,6 +20,8 @@ export const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.u
 
 // Hooks that carry a harness check.
 export const CHECKS = ['pre-commit', 'commit-msg', 'pre-push', 'post-rewrite'];
+// The pre-push check runs its own installed copy, independent of the checkout and the plugin cache.
+const PUSH_SCRIPTS = ['scripts/push.mjs', 'scripts/lib.mjs', 'scripts/kinds.mjs', 'scripts/verify-plan.mjs'];
 
 // Every client-side hook a repository may define: with a global core.hooksPath git stops
 // looking into .git/hooks, so the dispatcher has to stand in for all of them.
@@ -51,6 +53,7 @@ export function hooksVersion() {
     }
   };
   walk(src);
+  for (const file of PUSH_SCRIPTS) hash.update(`${file}\0`).update(fs.readFileSync(path.join(PLUGIN_ROOT, file)));
   return `${pluginVersion()}+${hash.digest('hex').slice(0, 8)}`;
 }
 
@@ -60,6 +63,8 @@ export function copyGitHooks(dest) {
   fs.mkdirSync(dest, { recursive: true });
   fs.cpSync(path.join(src, 'checks'), path.join(dest, 'checks'), { recursive: true });
   fs.cpSync(path.join(src, 'patterns'), path.join(dest, 'patterns'), { recursive: true });
+  fs.mkdirSync(path.join(dest, 'scripts'));
+  for (const file of PUSH_SCRIPTS) fs.copyFileSync(path.join(PLUGIN_ROOT, file), path.join(dest, file));
   for (const name of HOOK_NAMES) {
     fs.copyFileSync(path.join(src, 'dispatch'), path.join(dest, name));
     fs.chmodSync(path.join(dest, name), 0o755);
@@ -160,7 +165,7 @@ export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) 
     return status;
   }
   // VERSION alone cannot tell if a file was removed or replaced after installation.
-  const matches = (file, source = file) => fs.readFileSync(path.join(dir, file)).equals(fs.readFileSync(path.join(PLUGIN_ROOT, 'git-hooks', source)));
+  const matches = (file, source = file) => fs.readFileSync(path.join(dir, file)).equals(fs.readFileSync(path.join(PLUGIN_ROOT, PUSH_SCRIPTS.includes(source) ? '' : 'git-hooks', source)));
   // Check pre-push first. A missing commit hook must be reported without disabling
   // the independent check that protects a push.
   for (const name of ['pre-push', ...CHECKS.filter((item) => item !== 'pre-push')]) {
@@ -184,7 +189,7 @@ export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) 
       const files = [`checks/${name}`];
       if (name === 'pre-push') {
         fs.accessSync(path.join(dir, 'checks/pre-push'), fs.constants.X_OK);
-        files.push('checks/lib.sh', 'patterns/protected-paths.txt', 'patterns/ai-signature.txt');
+        files.push('checks/lib.sh', 'patterns/protected-paths.txt', 'patterns/ai-signature.txt', ...PUSH_SCRIPTS);
       }
       if (!files.every((file) => matches(file))) {
         status.reason = `файлы ${name} отличаются от плагина`;

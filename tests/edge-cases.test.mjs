@@ -10,7 +10,7 @@ import { copyTree, install as codexInstall, parseFrontmatter, projectTarget, use
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
 import { claudeSettingsPath, copyGitHooks, describeGitHooks, gitHooksStatus, harnessHome, hooksVersion, installGitHooks, pluginVersion, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
 import { advice, fromMeminfo, fromVmStat } from '../plugin/scripts/resources.mjs';
-import { changedSince, depHasReason, depsFile, harnessDir, readState, repoInfo, repoState, sessionEdits, stamped, stateDirs } from '../plugin/scripts/lib.mjs';
+import { depHasReason, depsFile, harnessDir, readState, repoInfo, repoState, sessionEdits, stamped, stateDirs } from '../plugin/scripts/lib.mjs';
 import { budget, fullShare } from '../plugin/scripts/queue.mjs';
 
 after(cleanup);
@@ -64,12 +64,20 @@ describe('lib', () => {
     }
   });
 
-  test('changes since nothing are the untracked files; an unknown commit lists only them too', () => {
+  test('a first push compares the commit with an empty tree; a missing base fails explicitly', () => {
     const repo = newRepo();
+    const empty = git(repo, ['hash-object', '-t', 'tree', '--stdin', '-w']);
+    assert.equal(empty.status, 0, empty.out);
     write(repo, 'new.js', 'x');
-    const state = repoState(repo);
-    assert.deepEqual(changedSince(state, 'none', repo), ['new.js']);
-    assert.deepEqual(changedSince(state, 'f'.repeat(40), repo), ['new.js']);
+    assert.equal(git(repo, ['add', 'new.js']).status, 0);
+    assert.equal(git(repo, ['commit', '-qm', 'feat: new']).status, 0);
+    const check = (base) => node('scripts/push.mjs', [base, 'HEAD'], { cwd: repo });
+    const first = check(empty.stdout.trim());
+    assert.equal(first.status, 0, first.stderr);
+    assert.match(first.stdout, /^verify /);
+    const missing = check('f'.repeat(40));
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /bad object|bad revision|unknown revision/);
   });
 
   test('no writable state folder: null', () => {
@@ -86,7 +94,7 @@ describe('lib', () => {
   });
 });
 
-describe('stop hook edge cases', () => {
+describe('legacy Stop hook edge cases', () => {
   const stop = (cwd, input) => node('hooks/stop-verify.mjs', [], { cwd, input });
 
   test('empty or broken input, no repository, no commits: the session may stop', () => {
@@ -689,7 +697,7 @@ describe('guard edge cases', () => {
     });
   }
 
-  test('Codex Move to: Stop sees both paths of an allowed move and neither path of a denied one', () => {
+  test('Codex Move to: the guard records both paths of an allowed move and neither path of a denied one', () => {
     const cwd = newDir();
     fs.mkdirSync(path.join(cwd, '.git'));
     const env = { HARNESS_HOME: newDir() };

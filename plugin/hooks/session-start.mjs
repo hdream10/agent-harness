@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SessionStart hook: injects the always-on rules (Claude Code), remembers the state of
-// the working tree for the Stop hook, warns when the git hooks are not protecting this
+// the working tree for the session, warns when the git hooks are not protecting this
 // repository and refreshes the usage journal in the background. In Codex the rules live
 // in AGENTS.md, so `--host codex` skips them.
 

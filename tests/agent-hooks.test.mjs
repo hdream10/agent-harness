@@ -1,11 +1,11 @@
-// Agent-side layer: the PreToolUse guard, the session/stop pair, verify and the installer.
+// Agent-side layer: the PreToolUse guard, the push checks, verify and the installer.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { after, beforeEach, describe, test } from 'node:test';
-import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, rebaseFeature, remove, useGuardHooks, write } from './helpers.mjs';
+import { pathToFileURL } from 'node:url';
+import { baseEnv, cleanup, commitOk, git, home, hooksDir, tmpRoot, newDir, newRemotePair, newRepo, rebaseFeature, remove, useGuardHooks, write } from './helpers.mjs';
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
 import { claudeSettingsPath, gitHooksStatus, installGitHooks, setClaudeAttribution, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
 import { protectedMatcher, repoState, sessionEdits, stateDirs } from '../plugin/scripts/lib.mjs';
@@ -265,6 +265,17 @@ describe('guard: push', () => {
     test(`allowed: ${command}`, () => assert.equal(verdict(repo, command), null));
   }
 
+  test('a push outside any repository does not create review state', () => {
+    const cwd = newDir('plain');
+    const config = newDir('config');
+    write(config, 'gitconfig', '[core]\n\thooksPath = "' + hooksDir + '"\n');
+    const env = { HARNESS_HOME: tmpRoot, GIT_CONFIG_GLOBAL: path.join(config, 'gitconfig') };
+    const input = { ...bash(cwd, 'git push origin feature/x'), session_id: 'unbound' };
+    const result = runScript('hooks/guard.mjs', [], { cwd, env, input });
+    assert.deepEqual(result, { status: 0, stdout: '', stderr: '' });
+    assert.deepEqual(fs.readdirSync(cwd), []);
+  });
+
   test('plain push from the default branch is denied', () => {
     const pair = newRemotePair('next');
     assert.match(verdict(pair.repo, 'git push').reason, /\[push-main\]/);
@@ -467,6 +478,15 @@ describe('guard: protected files', () => {
     }
   });
 
+  test('the guard returns no decision for empty or malformed input', () => {
+    for (const input of ['', '{"tool_name":']) {
+      const result = spawnSync('node', [path.join(plugin, 'hooks/guard.mjs')], { cwd: repo, env: baseEnv, input, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, '');
+    }
+  });
+
   test('the script speaks the hook protocol', () => {
     const res = runScript('hooks/guard.mjs', [], { cwd: repo, input: bash(repo, 'git commit --no-verify -m x') });
     assert.equal(res.status, 0);
@@ -479,16 +499,48 @@ describe('guard: protected files', () => {
   });
 });
 
-describe('session start, verify and the stop hook', () => {
+describe('session start, verify and external pushes', () => {
   function project() {
     const repo = newRepo();
     write(repo, 'package.json', JSON.stringify({ name: 'x', scripts: { lint: 'node -e "process.exit(0)"', test: 'node check.js' } }));
     write(repo, 'check.js', 'process.exit(require("fs").existsSync("broken") ? 1 : 0);\n');
     commitOk(repo, 'chore: project', { HARNESS_ALLOW: 'deps' });
+    assert.equal(git(repo, ['tag', 'base']).status, 0);
     return repo;
   }
   const start = (repo, session) => runScript('hooks/session-start.mjs', [], { cwd: repo, input: { session_id: session, cwd: repo, source: 'startup' } });
   const stop = (repo, session, extra = {}) => JSON.parse(runScript('hooks/stop-verify.mjs', [], { cwd: repo, input: { session_id: session, cwd: repo, ...extra } }).stdout);
+
+  // Exercise the same check Git runs for a proposed ref. Build a commit from the
+  // fixture's files without staging them in its index or changing the branch.
+  function push(repo, { base = 'base', home = tmpRoot, cwd = repo, transcript, host = 'claude', session = 's1', thread, claudeSession, guardThread } = {}) {
+    const index = { GIT_INDEX_FILE: path.join(newDir('candidate'), 'index') };
+    const prepare = (...args) => {
+      const result = git(repo, args, index);
+      assert.equal(result.status, 0, result.out);
+      return result.stdout.trim();
+    };
+    prepare('add', '-A');
+    const tip = prepare('commit-tree', prepare('write-tree'), '-p', 'HEAD', '-m', 'feat: proposed');
+    const env = { HARNESS_HOME: home };
+    if (guardThread) env.CODEX_THREAD_ID = guardThread;
+    if (home !== tmpRoot || transcript) {
+      const dir = path.join(home, 'git-hooks');
+      if (!fs.existsSync(dir)) fs.symlinkSync(hooksDir, dir);
+      assert.equal(git(repo, ['config', 'core.hooksPath', dir]).status, 0);
+      const command = "git -C '" + repo + "' push origin HEAD:feature";
+      const input = { ...bash(cwd, command), session_id: session, transcript_path: transcript };
+      const guard = runScript('hooks/guard.mjs', ['--host', host], { cwd, input, env });
+      assert.equal(guard.status, 0, guard.stderr);
+      assert.equal(guard.stdout, '');
+      assert.equal(guard.stderr, '');
+    }
+    if (thread) env.CODEX_THREAD_ID = thread;
+    if (claudeSession) env.CLAUDE_CODE_SESSION_ID = claudeSession;
+    const result = runScript('scripts/push.mjs', [prepare('rev-parse', base), tip], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
 
   test('session start injects the rules and says when git hooks are missing', () => {
     const repo = project();
@@ -505,37 +557,53 @@ describe('session start, verify and the stop hook', () => {
     assert.doesNotMatch(out, /harness:flow/);
   });
 
+  test('Claude Code does not register a Stop check on replies or pauses', () => {
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(plugin, 'hooks/hooks.json'), 'utf8'));
+    assert.equal('Stop' in hooks, false);
+  });
+
+  for (const host of hosts) {
+    test(`${host}: an old Stop command lets the first reply through even with unchecked code and a plan`, () => {
+      const repo = project();
+      start(repo, 's1');
+      for (const file of ['a.js', 'b.js', 'c.js', 'openspec/changes/feature/design.md']) write(repo, file, 'fresh\n');
+      const input = { session_id: 's1', cwd: repo, transcript_path: record(talk('Что уточнить?')) };
+      const reply = runScript('hooks/stop-verify.mjs', host === 'codex' ? ['--host', host] : [], { cwd: repo, input });
+      assert.equal(reply.status, 0, reply.stderr);
+      assert.deepEqual(JSON.parse(reply.stdout), {});
+    });
+  }
+
   test('nothing changed: the session may stop', () => {
     const repo = project();
     start(repo, 's1');
     assert.deepEqual(stop(repo, 's1'), {});
   });
 
-  test('code changed without verify: one block, then free to stop', () => {
+  test('code changed without verify: every push is blocked, replies stay free', () => {
     const repo = project();
     start(repo, 's1');
     write(repo, 'src/a.js', 'module.exports = 1;\n');
-    const blocked = stop(repo, 's1');
-    assert.equal(blocked.decision, 'block');
-    assert.match(blocked.reason, /verify\.mjs/);
-    assert.match(blocked.reason, /на окружении, а не на коде — это не блокер/);
-    assert.match(blocked.reason, /verify\.mjs" --install/);
+    const blocked = push(repo);
+    assert.match(blocked, /^verify .*verify\.mjs/);
+    assert.match(blocked, /окружения.*verify\.mjs --install/);
     assert.deepEqual(stop(repo, 's1', { stop_hook_active: true }), {});
+    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo), blocked);
   });
 
-  // Seen in a stage session: the owner asked three questions, the agent answered in words,
-  // and after every answer it was told to run verify on the code it had not touched.
-  test('the same state of the code is reminded of once, new code again', () => {
+  test('a new session cannot push a previous session’s unverified code', () => {
     const repo = project();
     start(repo, 's1');
     write(repo, 'src/a.js', 'module.exports = 1;\n');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
     assert.deepEqual(stop(repo, 's1'), {});
-    // another session in the same folder was told nothing yet
+    commitOk(repo);
     start(repo, 's2');
+    assert.match(push(repo), /^verify /);
     write(repo, 'src/b.js', 'module.exports = 1;\n');
-    assert.equal(stop(repo, 's2').decision, 'block');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
+    assert.deepEqual(stop(repo, 's2'), {});
     assert.deepEqual(stop(repo, 's1'), {});
   });
 
@@ -546,9 +614,9 @@ describe('session start, verify and the stop hook', () => {
     const run = runScript('scripts/verify.mjs', [], { cwd: repo });
     assert.equal(run.status, 0, run.stdout);
     assert.match(run.stdout, /verify: ПРОЙДЕН \(2 из 2\)/);
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo), '');
     write(repo, 'src/a.js', 'module.exports = 2;\n');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
   });
 
   // Seen over a month of sessions: a third of the verify time went into runs on a state that
@@ -574,50 +642,44 @@ describe('session start, verify and the stop hook', () => {
     write(repo, 'src/a.js', 'module.exports = 1;\n');
     assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
     write(repo, 'docs/notes.md', '# notes\n');
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo), '');
     assert.match(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /^verify: ПРОЙДЕН ранее/);
 
     // a list the build reads is not a document
     write(repo, 'requirements.txt', 'left-pad\n');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
     assert.match(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /✓ lint[^]*verify: ПРОЙДЕН \(2 из 2\)/);
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo), '');
     write(repo, 'src/a.js', 'module.exports = 2;\n');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
   });
 
-  test('told about verify once, an edit of a document does not repeat it', () => {
+  test('edits of a document cannot erase an outstanding verify requirement', () => {
     const repo = project();
     start(repo, 's1');
     write(repo, 'src/a.js', 'module.exports = 1;\n');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
     write(repo, 'docs/notes.md', '# notes\n');
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.match(push(repo), /^verify /);
     write(repo, 'src/a.js', 'module.exports = 2;\n');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
   });
 
-  // Seen in the same month: the hook asked for verify 129 times while the verify of that very
-  // session was still running in the background.
-  test('a verify that is running is not asked for again; a mark left by a process that is gone, or from before the machine was started, says nothing', () => {
+  test('a running verify is no proof of success, nor is a stale or broken process mark', () => {
     const repo = project();
     start(repo, 's1');
     write(repo, 'src/a.js', 'module.exports = 1;\n');
-    const mark = (pid) => path.join(stateDirs(repoState(repo))[0], `verify.running.${pid}`);
+    const mark = (pid) => path.join(stateDirs(repoState(repo))[0], 'verify.running.' + pid);
     fs.writeFileSync(mark(process.pid), '');
-    // the mark of another verify, one that is gone, changes nothing
     fs.writeFileSync(mark(spawnSync('node', ['-e', '']).pid), '');
-    assert.deepEqual(stop(repo, 's1'), {});
-    // nothing was remembered as told: once that verify is gone, the reminder comes. After a
-    // restart of the machine its process id may be somebody else's: the mark is older than that.
-    const old = new Date(Date.now() - (os.uptime() + 3600) * 1000);
+    assert.match(push(repo), /^verify /);
+    const old = new Date(0);
     fs.utimesSync(mark(process.pid), old, old);
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
     fs.rmSync(mark(process.pid));
     for (const broken of ['', 'not-a-pid', '0']) {
       fs.writeFileSync(mark(broken), '');
-      write(repo, 'src/b.js', `module.exports = '${broken}';\n`);
-      assert.equal(stop(repo, 's1').decision, 'block', `метка «${broken}»`);
+      assert.match(push(repo), /^verify /, 'метка «' + broken + '»');
     }
   });
 
@@ -652,10 +714,10 @@ describe('session start, verify and the stop hook', () => {
     const first = runScript('scripts/verify.mjs', [], { cwd: repo });
     assert.equal(first.status, 0, first.stdout);
     assert.match(first.stdout, /за время проверки файлы изменились.*отметка не поставлена/);
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo, { base: 'HEAD' }), /^verify /);
     // nothing moves on the next run: this state is the one that was checked
     assert.doesNotMatch(runScript('scripts/verify.mjs', [], { cwd: repo }).stdout, /отметка не поставлена/);
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo, { base: 'HEAD' }), '');
   });
 
   test('committing or staging the verified state does not ask for verify again', () => {
@@ -664,11 +726,11 @@ describe('session start, verify and the stop hook', () => {
     write(repo, 'src/a.js', 'module.exports = 1;\n');
     assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
     git(repo, ['add', '-A']);
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo), '');
     commitOk(repo, 'feat: a');
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo), '');
     write(repo, 'src/a.js', 'module.exports = 3;\n');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
   });
 
   test('verify works when .git is read-only, as in the Codex sandbox', () => {
@@ -683,7 +745,7 @@ describe('session start, verify and the stop hook', () => {
       assert.equal(run.status, 0, run.stdout + run.stderr);
       assert.match(run.stdout, /verify: ПРОЙДЕН \(2 из 2\)/);
       assert.ok(!fs.existsSync(path.join(stateDir, 'verified')));
-      assert.deepEqual(stop(repo, 's1'), {});
+      assert.equal(push(repo), '');
       write(repo, 'broken', '');
       const failed = runScript('scripts/verify.mjs', [], { cwd: repo });
       assert.equal(failed.status, 1);
@@ -691,6 +753,113 @@ describe('session start, verify and the stop hook', () => {
     } finally {
       fs.chmodSync(stateDir, 0o755);
       for (const dir of fallbacks) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a verified executable that lost its execute bit must be checked again', () => {
+    const repo = project();
+    const command = path.join(repo, 'build.sh');
+    write(repo, 'build.sh', '#!/bin/sh\nexit 0\n');
+    fs.chmodSync(command, 0o755);
+    write(repo, '.git/harness/verify', 'check: test -x build.sh\n');
+    const verify = () => runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(verify().status, 0);
+    assert.equal(push(repo), '');
+    fs.chmodSync(command, 0o644);
+    assert.match(push(repo), /^verify /);
+    const changed = verify();
+    assert.equal(changed.status, 1, changed.stdout);
+    assert.match(changed.stdout, /✗ check/);
+  });
+
+  test('an index-only mode change cannot use the stamp of the executable on disk', () => {
+    const repo = project();
+    write(repo, 'build.sh', '#!/bin/sh\nexit 0\n');
+    fs.chmodSync(path.join(repo, 'build.sh'), 0o755);
+    commitOk(repo, 'build: executable');
+    write(repo, '.git/harness/verify', 'check: test -x build.sh\n');
+    assert.equal(git(repo, ['update-index', '--chmod=-x', 'build.sh']).status, 0);
+    assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+    assert.equal(git(repo, ['commit', '-qm', 'build: remove executable bit']).status, 0);
+    const result = runScript('scripts/push.mjs', ['base', 'HEAD'], { cwd: repo });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^verify /);
+    assert.equal(push(repo), '');
+  });
+
+  test('replacing a verified symlink with a regular file of the same Git blob needs verify', () => {
+    const repo = project();
+    const linked = path.join(repo, 'shortcut');
+    fs.symlinkSync('check.js', linked);
+    write(repo, '.git/harness/verify', 'check: test -L shortcut\n');
+    const verify = () => runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(verify().status, 0);
+    assert.equal(push(repo), '');
+    remove(repo, 'shortcut');
+    write(repo, 'shortcut', 'check.js');
+    assert.match(push(repo), /^verify /);
+    assert.equal(verify().status, 1);
+  });
+
+  test('a verified package.json symlink is resolved within the outgoing Git tree', () => {
+    const repo = project();
+    fs.renameSync(path.join(repo, 'package.json'), path.join(repo, 'manifest.json'));
+    fs.symlinkSync('manifest.json', path.join(repo, 'package.json'));
+    commitOk(repo, 'build: link package manifest');
+    const result = runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /✓ test — npm run test/);
+    assert.equal(push(repo), '');
+    write(repo, 'manifest.json', '{}');
+    const before = runScript('scripts/push.mjs', ['base', 'HEAD'], { cwd: repo });
+    assert.equal(before.status, 0, before.stderr);
+    assert.equal(before.stdout, '');
+    assert.match(push(repo), /^verify /);
+  });
+
+  test('a missing or cyclic package manifest link cannot certify the outgoing code', () => {
+    const repo = project();
+    remove(repo, 'package.json');
+    for (const target of ['missing.json', 'package.json']) {
+      fs.symlinkSync(target, path.join(repo, 'package.json'));
+      assert.match(push(repo), /^verify /, target);
+      remove(repo, 'package.json');
+    }
+  });
+
+  test('the push checks the current verify plan without running it', () => {
+    const repo = project();
+    write(repo, 'package-lock.json', '{}');
+    const verify = () => runScript('scripts/verify.mjs', [], { cwd: repo });
+    assert.equal(verify().status, 0);
+    assert.equal(push(repo), '');
+    const changed = 'check: touch .git/should-not-run\n';
+    write(repo, '.git/harness/verify', changed);
+    const reason = push(repo);
+    assert.equal(fs.existsSync(path.join(repo, '.git/should-not-run')), false);
+    assert.match(reason, /^verify /);
+    write(repo, '.git/harness/verify', 'check: true\n');
+    assert.equal(verify().status, 0);
+    assert.equal(push(repo), '');
+    write(repo, '.git/harness/verify', 'check: false\n');
+    assert.match(push(repo), /^verify /);
+    remove(repo, '.git/harness/verify');
+    assert.match(push(repo), /^verify /);
+    assert.equal(verify().status, 0);
+    assert.equal(push(repo), '');
+  });
+
+  test('removing recorded checks cannot publish code without a matching project script', () => {
+    for (const manifest of [null, '{}', '{broken', 'null', JSON.stringify({ scripts: { test: 'true' } })]) {
+      const repo = newRepo();
+      if (manifest) write(repo, 'package.json', manifest);
+      write(repo, 'yarn.lock', '');
+      write(repo, 'src/code.js', 'module.exports = 1;\n');
+      write(repo, '.git/harness/verify', 'test: true\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      assert.equal(push(repo, { base: 'HEAD' }), '');
+      remove(repo, '.git/harness/verify');
+      assert.match(push(repo, { base: 'HEAD' }), /^verify /, manifest || 'no manifest');
     }
   });
 
@@ -703,17 +872,17 @@ describe('session start, verify and the stop hook', () => {
     assert.match(run.stdout, /✓ lint/);
     assert.match(run.stdout, /✗ test/);
     assert.match(run.stdout, /НЕ ПРОЙДЕН \(1 из 2\)/);
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
   });
 
   test('committed code still counts, docs-only changes do not', () => {
     const repo = project();
     start(repo, 's1');
     write(repo, 'docs/notes.md', '# notes\n');
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo), '');
     write(repo, 'src/a.js', 'module.exports = 1;\n');
     commitOk(repo, 'feat: a');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
   });
 
   // Seen on the first real task: the install was started through "| tail" in the background,
@@ -760,7 +929,7 @@ describe('session start, verify and the stop hook', () => {
       assert.match(ok.stdout, /✓ install/);
       assert.match(ok.stdout, /зависимости установлены/);
       // installing proves nothing about the code
-      assert.equal(stop(repo, 's1').decision, 'block');
+      assert.match(push(repo), /^verify /);
 
       record(repo, 'install: sh -c "echo postinstall crashed; exit 3"\nunit: node -e "process.exit(0)"\n');
       const failed = install(repo);
@@ -891,7 +1060,7 @@ describe('session start, verify and the stop hook', () => {
     const repo = project();
     start(repo, 's1');
     write(repo, 'src/a.js', 'module.exports = 1;\n');
-    // every stop meets new code: the same state is not reminded of twice
+    // Neither active workers nor their completion should change reply behavior.
     let edit = 1;
     const tasks = (...list) => {
       write(repo, 'src/a.js', `module.exports = ${(edit += 1)};\n`);
@@ -899,10 +1068,10 @@ describe('session start, verify and the stop hook', () => {
     };
     assert.deepEqual(tasks({ id: 't1', type: 'subagent', status: 'running', agent_type: 'harness:developer' }), {});
     assert.deepEqual(tasks({ id: 't1', type: 'shell', status: 'running', command: 'yarn dev' }, { id: 't2', type: 'workflow', status: 'running' }), {});
-    // nothing that would wake the session: this stop is a hand-in
-    assert.equal(tasks().decision, 'block');
-    assert.equal(tasks({ id: 't1', type: 'shell', status: 'running', command: 'yarn dev' }).decision, 'block');
-    assert.equal(tasks({ id: 't1', type: 'subagent', status: 'completed' }).decision, 'block');
+    // No workers left or just a background shell: the reply still goes through.
+    assert.deepEqual(tasks(), {});
+    assert.deepEqual(tasks({ id: 't1', type: 'shell', status: 'running', command: 'yarn dev' }), {});
+    assert.deepEqual(tasks({ id: 't1', type: 'subagent', status: 'completed' }), {});
   });
 
   test('a branch update is not the session\'s change, its own work after it is', () => {
@@ -914,15 +1083,15 @@ describe('session start, verify and the stop hook', () => {
     git(repo, ['checkout', '-q', '-']);
     start(repo, 's1');
     git(repo, ['merge', '-q', '--ff-only', 'fresh']);
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo, { base: 'fresh' }), '');
 
     write(repo, 'src/own.js', 'module.exports = 1;\n');
-    const blocked = stop(repo, 's1');
-    assert.equal(blocked.decision, 'block');
-    assert.match(blocked.reason, /файлов: 1\)/);
+    const blocked = push(repo, { base: 'fresh' });
+    assert.match(blocked, /^verify /);
+    assert.doesNotMatch(blocked, /^review /m);
     write(repo, 'src/own.js', 'module.exports = 2;\n');
     commitOk(repo, 'feat: own');
-    assert.match(stop(repo, 's1').reason, /файлов: 1\)/);
+    assert.equal(push(repo, { base: 'fresh' }), blocked);
   });
 
   // The record of a session, as the hook reads it.
@@ -932,9 +1101,10 @@ describe('session start, verify and the stop hook', () => {
     return file;
   };
   const agentCall = (role, prompt = 'Работай по карточке.') => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: role, prompt } }] } });
-  const spawnCall = (role, message) => JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', namespace: 'collaboration', arguments: JSON.stringify({ task_name: 'r', agent_type: role, message }) } });
+  const spawnCall = (role, message) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', namespace: 'collaboration', arguments: JSON.stringify({ task_name: 'r', agent_type: role, message }) } });
   const talk = (text) => JSON.stringify({ type: 'user', message: { content: text } });
-  const stopCodex = (repo, extra) => JSON.parse(runScript('hooks/stop-verify.mjs', ['--host', 'codex'], { cwd: repo, input: { session_id: 's1', cwd: repo, ...extra } }).stdout);
+  const AFTER = /^review После последнего ревью менялся код \(файлов: 3\).*роли harness:reviewer .*разбери находки\./;
+  const codexPush = (repo, transcript, extra) => push(repo, { host: 'codex', transcript, ...extra });
 
   // Seen on five stages of one feature: a session wrote the code and the tests, checked itself
   // and handed in with a green verify. No reviewer of the harness ever saw the change.
@@ -947,50 +1117,71 @@ describe('session start, verify and the stop hook', () => {
       return repo;
     }
 
-    test('verify is green, the reviewer never ran: sent back for the review, once per state of the code', () => {
+    test('green verify and no reviewer: every push asks for review, but replies stay free', () => {
       const repo = wide();
       const transcript = record(agentCall('harness:developer'), talk('роль "subagent_type":"harness:reviewer" только упомянута в тексте'));
-      const blocked = stop(repo, 's1', { transcript_path: transcript });
-      assert.equal(blocked.decision, 'block');
-      assert.match(blocked.reason, /файлов: 3\)/);
-      assert.match(blocked.reason, /Ревью обязательно: отдай дифф и требования роли harness:reviewer/);
-      assert.doesNotMatch(blocked.reason, /verify\.mjs/);
-      // the same code, another stop: the agent answers a question and is left alone
+      const blocked = push(repo, { transcript });
+      assert.match(blocked, /^review Ревью обязательно.*harness:reviewer/);
+      assert.doesNotMatch(blocked, /verify\.mjs/);
       assert.deepEqual(stop(repo, 's1', { transcript_path: transcript }), {});
-      // the code moved on: the reminder is back
+      assert.equal(push(repo, { transcript }), blocked);
       write(repo, 'src/a.js', 'module.exports = 2;\n');
       assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
-      assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /harness:reviewer/);
+      assert.match(push(repo, { transcript }), /harness:reviewer/);
     });
 
-    test('neither verify nor the review: one message asks for both', () => {
+    test('neither verify nor the review: the push asks for both', () => {
       const repo = wide();
       write(repo, 'src/d.js', 'module.exports = 1;\n');
-      const blocked = stop(repo, 's1', { transcript_path: record(talk('готово')) });
-      assert.match(blocked.reason, /verify\.mjs" --install.*Ревью обязательно/);
-      assert.match(blocked.reason, /скажи это прямо и остановись\.$/);
+      const blocked = push(repo, { transcript: record(talk('готово')) });
+      assert.match(blocked, /^verify .*verify\.mjs.*--install.*\nreview Ревью обязательно/);
+      assert.doesNotMatch(blocked, /скажи это прямо и остановись/);
     });
 
-    test('the reviewer ran in the session: nothing to remind of', () => {
-      const repo = wide();
-      assert.deepEqual(stop(repo, 's1', { transcript_path: record(agentCall('harness:developer'), agentCall('harness:reviewer')) }), {});
+    test('the reviewer saw this change in the session: the push goes through', () => {
+      const s = sitting();
+      assert.equal(s.review().status, 0);
+      assert.equal(s.push(), '');
+    });
+
+    test('the most recent review snapshot is used across state directories', () => {
+      const s = sitting();
+      s.review();
+      assert.equal(s.push(), '');
+      const [primary, fallback] = stateDirs(repoState(s.repo));
+      fs.mkdirSync(fallback, { recursive: true });
+      try {
+        const local = path.join(primary, 'session-s1.push-review.json');
+        const alternate = path.join(fallback, 'session-s1.push-review.json');
+        fs.copyFileSync(local, alternate);
+        s.fix(all);
+        assert.match(s.push(), AFTER);
+        const stale = fs.readFileSync(local);
+        s.review();
+        assert.equal(s.push(), '');
+        fs.copyFileSync(local, alternate);
+        fs.writeFileSync(local, stale);
+        assert.equal(push(s.repo, { claudeSession: 's1' }), '');
+      } finally {
+        fs.rmSync(fallback, { recursive: true, force: true });
+      }
     });
 
     test('Codex: the role is started by spawn_agent and is named with a hyphen', () => {
       const repo = wide();
-      assert.deepEqual(stopCodex(repo, { transcript_path: record(spawnCall('harness-tester'), spawnCall('harness-reviewer')) }), {});
-      assert.match(stopCodex(repo, { transcript_path: record(spawnCall('harness-tester'), talk('agent_type harness-reviewer')) }).reason, /роли harness-reviewer /);
+      assert.match(codexPush(repo, record(spawnCall('harness-tester'), talk('agent_type harness-reviewer'))), /harness-reviewer/);
+      assert.equal(codexPush(repo, record(spawnCall('harness-tester'), spawnCall('harness-reviewer'))), '');
     });
 
     test('a small change, tests and docs around it do not count', () => {
       const repo = wide(['src/a.js', 'src/b.js', 'tests/a.test.js', 'tests/b.test.js', 'docs/a.md', 'src/__fixtures__/a.js']);
-      assert.deepEqual(stop(repo, 's1', { transcript_path: record(talk('готово')) }), {});
+      assert.equal(push(repo, { transcript: record(talk('готово')) }), '');
     });
 
-    test('no record of the session to read: the hook does not guess', () => {
+    test('a missing transcript cannot approve a wide change', () => {
       const repo = wide();
-      assert.deepEqual(stop(repo, 's1'), {});
-      assert.deepEqual(stop(repo, 's1', { transcript_path: path.join(newDir(), 'gone.jsonl') }), {});
+      assert.match(push(repo), /^review /);
+      assert.match(push(repo, { transcript: path.join(newDir(), 'gone.jsonl') }), /^review /);
     });
 
     // Seen on a branch of ninety files: the reviewers ran, the code was fixed after their remarks,
@@ -1016,28 +1207,26 @@ describe('session start, verify and the stop hook', () => {
           }
           check();
         },
-        stop: () => JSON.parse(runScript('hooks/stop-verify.mjs', [], { cwd: repo, input: { session_id: 's1', cwd: repo, transcript_path: reviewed }, env }).stdout),
+        push: (base) => push(repo, { base, home: env.HARNESS_HOME, transcript: reviewed }),
       };
     }
-    const AFTER = /После последнего ревью менялся код \(файлов: 3\), и ревьюер этих правок не видел: отдай дифф правок роли harness:reviewer — круг по правкам — и разбери находки\./;
 
-    test('the code was fixed after the review: a round on the diff of the fixes, once per state', () => {
+    test('the code was fixed after the review: a round on the diff of the fixes before any push', () => {
       const s = sitting();
       assert.deepEqual([s.review().status, s.review().stdout], [0, '']);
-      assert.deepEqual(s.stop(), {});
+      assert.equal(s.push(), '');
       s.fix(all);
-      const blocked = s.stop();
-      assert.equal(blocked.decision, 'block');
-      assert.match(blocked.reason, AFTER);
-      assert.doesNotMatch(blocked.reason, /Ревью обязательно|verify\.mjs/);
-      assert.deepEqual(s.stop(), {});
+      const blocked = s.push();
+      assert.match(blocked, AFTER);
+      assert.doesNotMatch(blocked, /Ревью обязательно|verify\.mjs/);
+      assert.equal(s.push(), blocked);
       // the reviewer is started again on the fixes: nothing is left to remind of
       s.fix(all, 3);
       s.review('Task');
-      assert.deepEqual(s.stop(), {});
+      assert.equal(s.push(), '');
     });
 
-    test('the code was rewritten by a shell command after the review: a round on the fixes, once per state', () => {
+    test('the code was rewritten by a shell command after the review: a round on the fixes before any push', () => {
       const s = sitting();
       const shell = (value) => {
         const command = `for f in ${all.join(' ')}; do echo 'module.exports = ${value};' > $f; done`;
@@ -1046,15 +1235,14 @@ describe('session start, verify and the stop hook', () => {
         s.check();
       };
       s.review();
-      assert.deepEqual(s.stop(), {});
+      assert.equal(s.push(), '');
       shell(2);
-      const blocked = s.stop();
-      assert.equal(blocked.decision, 'block', 'the fixes made by a command went unnoticed');
-      assert.match(blocked.reason, AFTER);
-      assert.deepEqual(s.stop(), {});
+      const blocked = s.push();
+      assert.match(blocked, AFTER);
+      assert.equal(s.push(), blocked);
       shell(3);
       s.review();
-      assert.deepEqual(s.stop(), {});
+      assert.equal(s.push(), '');
     });
 
     // A session of Codex: the only trace of a reviewer there is the record of the session.
@@ -1064,6 +1252,7 @@ describe('session start, verify and the stop hook', () => {
       const hook = (script, input) => runScript(script, ['--host', 'codex'], { cwd: repo, input: { session_id: 's1', cwd: repo, ...input }, env }).stdout;
       return {
         repo,
+        home: env.HARNESS_HOME,
         patch: (value) => {
           for (const file of all) {
             const command = `*** Begin Patch\n*** Update File: ${file}\n@@\n-module.exports = ${value - 1};\n+module.exports = ${value};\n*** End Patch\n`;
@@ -1072,57 +1261,323 @@ describe('session start, verify and the stop hook', () => {
           }
         },
         check: () => assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0),
-        stop: (transcript) => JSON.parse(hook('hooks/stop-verify.mjs', { transcript_path: transcript })),
+        push: (transcript) => codexPush(repo, transcript, { home: env.HARNESS_HOME }),
       };
     }
 
     test('Codex: the code was patched after the review: a round on the fixes, a new start of the reviewer covers them', () => {
       const s = codexSitting();
       const transcript = record(talk('начали'));
-      const review = () => fs.appendFileSync(transcript, `${JSON.stringify({ timestamp: new Date().toISOString(), ...JSON.parse(spawnCall('harness-reviewer')) })}\n`);
+      const review = () => fs.appendFileSync(transcript, spawnCall('harness-reviewer') + '\n');
       review();
       s.patch(2);
       s.check();
-      const blocked = s.stop(transcript);
-      assert.equal(blocked.decision, 'block', 'the patches made after the review went unnoticed');
-      assert.match(blocked.reason, /После последнего ревью менялся код \(файлов: 3\).*роли harness-reviewer /);
-      assert.deepEqual(s.stop(transcript), {});
+      const blocked = s.push(transcript);
+      assert.match(blocked, /После последнего ревью менялся код \(файлов: 3\).*harness-reviewer/);
+      assert.equal(s.push(transcript), blocked);
       s.patch(3);
       s.check();
       review();
-      assert.deepEqual(s.stop(transcript), {});
+      assert.equal(s.push(transcript), '');
     });
 
-    test('Codex: the record does not say when the reviewer started, or there is no record: no round is asked for, the checks still are', () => {
+    test('Codex: replaying the same review after a shell edit cannot approve the changed code', () => {
       const s = codexSitting();
-      const records = [record(spawnCall('harness-reviewer')), path.join(newDir(), 'gone.jsonl'), undefined];
+      const transcript = record(spawnCall('harness-reviewer'));
+      assert.equal(s.push(transcript), '');
+      for (const file of all) write(s.repo, file, 'module.exports = 3;\n');
+      s.check();
+      assert.match(s.push(transcript), AFTER);
+      fs.appendFileSync(transcript, spawnCall('harness-reviewer') + '\n');
+      assert.equal(s.push(transcript), '');
+    });
+
+    test('Codex: the first shell command after review cannot rewrite code before the first push', () => {
+      const s = codexSitting();
+      const first = JSON.parse(spawnCall('harness-reviewer'));
+      first.payload.call_id = 'first-call';
+      const transcript = record(JSON.stringify(first));
+      const input = { session_id: 's1', tool_name: 'Bash', tool_input: { command: 'node reformat.js' }, transcript_path: transcript };
+      const guard = runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: s.repo, input, env: { HARNESS_HOME: s.home } });
+      assert.deepEqual(guard, { status: 0, stdout: '', stderr: '' });
+      for (const file of all) write(s.repo, file, 'module.exports = 3;\n');
+      s.check();
+      assert.match(s.push(transcript), AFTER);
+      first.payload.call_id = 'second-call';
+      fs.appendFileSync(transcript, JSON.stringify(first) + '\n');
+      assert.equal(s.push(transcript), '');
+    });
+
+    test('Codex: a long log after reviewer launch does not hide the first shell rewrite', () => {
+      const s = codexSitting();
+      const transcript = record(spawnCall('harness-reviewer'), talk('x'.repeat(140 * 1024)));
+      const command = "for file in src/*.js; do echo 'module.exports = 3;' > \"$file\"; done";
+      const input = { ...bash(s.repo, command), session_id: 's1', transcript_path: transcript };
+      const guard = runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: s.repo, input, env: { HARNESS_HOME: s.home } });
+      assert.deepEqual(guard, { status: 0, stdout: '', stderr: '' });
+      assert.equal(spawnSync('sh', ['-c', command], { cwd: s.repo, env: baseEnv }).status, 0);
+      s.check();
+      assert.match(s.push(transcript), AFTER);
+      fs.appendFileSync(transcript, spawnCall('harness-reviewer') + '\n');
+      assert.equal(s.push(transcript), '');
+    });
+
+    test('Codex: the same transcript may grow and then be truncated before the next shell edit', () => {
+      const s = codexSitting();
+      const transcript = record(talk('x'.repeat(140 * 1024)));
+      const command = "for file in src/*.js; do echo 'module.exports = 2;' > \"$file\"; done";
+      const input = { ...bash(s.repo, command), session_id: 's1', transcript_path: transcript };
+      const guard = () => runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: s.repo, input, env: { HARNESS_HOME: s.home } });
+      const ok = { status: 0, stdout: '', stderr: '' };
+      assert.deepEqual(guard(), ok);
+      fs.appendFileSync(transcript, spawnCall('harness-reviewer') + '\n');
+      assert.deepEqual(guard(), ok);
+      assert.equal(spawnSync('sh', ['-c', command], { cwd: s.repo, env: baseEnv }).status, 0);
+      s.check();
+      assert.match(s.push(transcript), AFTER);
+      const before = fs.statSync(transcript).ino;
+      fs.writeFileSync(transcript, spawnCall('harness-reviewer') + '\n');
+      assert.equal(fs.statSync(transcript).ino, before);
+      input.tool_input.command = command.replace('= 2', '= 3');
+      assert.deepEqual(guard(), ok);
+      assert.equal(spawnSync('sh', ['-c', input.tool_input.command], { cwd: s.repo, env: baseEnv }).status, 0);
+      s.check();
+      assert.match(s.push(transcript), AFTER);
+    });
+
+    test('Codex: a longer replacement transcript on the same inode reveals a review before the first rewrite', () => {
+      const s = codexSitting();
+      const transcript = record(talk('x'.repeat(4096)));
+      const before = fs.statSync(transcript);
+      const guard = (command) => {
+        const input = { ...bash(s.repo, command), session_id: 's1', transcript_path: transcript };
+        assert.deepEqual(runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: s.repo, input, env: { HARNESS_HOME: s.home } }), { status: 0, stdout: '', stderr: '' });
+      };
+      guard('ls');
+      fs.writeFileSync(transcript, [spawnCall('harness-reviewer'), talk('y'.repeat(6144)), ''].join('\n'));
+      const after = fs.statSync(transcript);
+      assert.equal(after.ino, before.ino);
+      assert.ok(after.size > before.size);
+      const command = "for file in src/*.js; do echo 'module.exports = 2;' > \"$file\"; done";
+      guard(command);
+      assert.equal(spawnSync('sh', ['-c', command], { cwd: s.repo, env: baseEnv }).status, 0);
+      s.check();
+      assert.match(s.push(transcript), AFTER);
+      fs.appendFileSync(transcript, spawnCall('harness-reviewer') + '\n');
+      assert.equal(s.push(transcript), '');
+    });
+
+    test('Codex: a shell command in another worktree keeps the review there even in a long transcript', () => {
+      const root = project();
+      const repo = path.join(newDir('side'), 'topic');
+      assert.equal(git(root, ['worktree', 'add', '-q', '-b', 'topic', repo]).status, 0);
+      for (const file of all) write(repo, file, 'module.exports = 1;\n');
+      const transcript = record(talk('x'.repeat(140 * 1024)), spawnCall('harness-reviewer', fs.realpathSync(repo)));
+      const home = newDir('tools');
+      const input = { ...bash(root, 'node reformat.js'), session_id: 's1', transcript_path: transcript };
+      input.tool_input.workdir = repo;
+      const guard = runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: root, input, env: { HARNESS_HOME: home } });
+      assert.deepEqual(guard, { status: 0, stdout: '', stderr: '' });
+      for (const file of all) write(repo, file, 'module.exports = 2;\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      assert.match(codexPush(repo, transcript, { cwd: root, home }), AFTER);
+    });
+
+    function claudePushFixture() {
+      const { repo, remote } = newRemotePair();
+      for (const file of all) write(repo, file, 'module.exports = 1;\n');
+      commitOk(repo);
+      write(repo, '.git/harness/verify', 'check: git diff --check\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      const env = { HARNESS_HOME: tmpRoot, CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: '' };
+      const guard = (session, event) => {
+        const input = { session_id: session, cwd: repo, ...event };
+        assert.deepEqual(runScript('hooks/guard.mjs', [], { cwd: repo, input, env }), { status: 0, stdout: '', stderr: '' });
+      };
+      const review = () => guard('s1', { tool_name: 'Agent', tool_input: { subagent_type: 'harness:reviewer' } });
+      const check = () => {
+        const ref = (name) => git(repo, ['rev-parse', name]).stdout.trim();
+        const result = runScript('scripts/push.mjs', [ref('origin/main'), ref('HEAD')], { cwd: repo, env });
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout;
+      };
+      const expire = () => {
+        const dir = stateDirs(repoState(repo))[0];
+        const pending = fs.readdirSync(dir).filter((file) => file.startsWith('push-pending.'));
+        assert.equal(pending.length, 1);
+        fs.utimesSync(path.join(dir, pending[0]), 1, 1);
+      };
+      return { repo, remote, env, guard, review, check, expire };
+    }
+
+    test('Claude: a delayed push without a session id cannot take the reviewed retry of another session', () => {
+      const { repo, remote, env, guard, review, check } = claudePushFixture();
+      const args = ['push', 'origin', 'HEAD:refs/heads/topic'];
+      const request = bash(repo, 'git ' + args.join(' '));
+      guard('s2', request);
+      review();
+      guard('s1', request);
+      assert.match(check(), /^review /); // s1 reaches pre-push first
+      guard('s1', request);
+      const result = git(repo, args, env); // the original s2 arrives after the retry
+      assert.notEqual(result.status, 0, result.out);
+      assert.match(result.stderr, /\[review\]/);
+      assert.equal(git(remote, ['show-ref', '--verify', '--quiet', 'refs/heads/topic']).status, 1);
+    });
+
+    test('Claude: an expired push cannot lend a review to a later unidentified push', () => {
+      const { repo, guard, review, check, expire } = claudePushFixture();
+      review();
+      guard('s1', bash(repo, 'git push origin HEAD:topic'));
+      expire();
+      assert.match(check(), /^review /);
+    });
+
+    test('Claude: an abandoned push expires before another session sends a reviewed change', () => {
+      const { repo, remote, env, guard, review, expire } = claudePushFixture();
+      const request = bash(repo, 'git push origin HEAD:topic');
+      guard('s2', request);
+      expire();
+      review();
+      guard('s1', request);
+      const result = git(repo, ['push', 'origin', 'HEAD:topic'], env);
+      assert.equal(result.status, 0, result.out);
+      assert.equal(git(remote, ['rev-parse', 'topic']).stdout, git(repo, ['rev-parse', 'HEAD']).stdout);
+    });
+
+    test('Claude: after a delayed push expires, a fresh review without a session id covers only the exact code', () => {
+      const { repo, remote, env, guard, review, check, expire } = claudePushFixture();
+      const request = bash(repo, 'git push origin HEAD:topic');
+      guard('s2', request);
+      expire();
+      write(repo, all[0], 'module.exports = 2;\n');
+      commitOk(repo, 'fix: reviewed revision');
+      review();
+      guard('s1', request);
+      // The delayed s2 sends its own version, one file away from the review in s1.
+      assert.equal(git(repo, ['checkout', '-q', '--detach', 'HEAD~1']).status, 0);
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      assert.match(check(), /^review После последнего ревью менялся код \(файлов: 1\)/);
+      assert.equal(git(repo, ['checkout', '-q', 'main']).status, 0);
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      guard('s1', request);
+      const result = git(repo, ['push', 'origin', 'HEAD:topic'], env);
+      assert.equal(result.status, 0, result.out);
+      assert.equal(git(remote, ['rev-parse', 'topic']).stdout, git(repo, ['rev-parse', 'HEAD']).stdout);
+    });
+
+    test('Claude: two pushes in one shell command without a session id both use the same review', () => {
+      const { repo, remote, env, guard, review } = claudePushFixture();
+      // The second server must not already know the tip from the first push.
+      const other = newDir('other');
+      assert.equal(git(repo, ['clone', '-q', '--bare', remote, other]).status, 0);
+      assert.equal(git(repo, ['remote', 'add', 'other', pathToFileURL(other).href]).status, 0);
+      review();
+      const command = 'git push origin HEAD:topic && git push other HEAD:topic2';
+      guard('s1', bash(repo, command));
+      const result = spawnSync('sh', ['-c', command], { cwd: repo, env: { ...baseEnv, ...env }, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      const tip = git(repo, ['rev-parse', 'HEAD']).stdout;
+      assert.equal(git(remote, ['rev-parse', 'topic']).stdout, tip);
+      assert.equal(git(other, ['rev-parse', 'topic2']).stdout, tip);
+    });
+
+    for (const identified of [false, true]) {
+      test('Claude: concurrent pushes cannot borrow a review ' + (identified ? 'with a session id' : 'without a session id'), () => {
+        const { repo, remote, env, guard, review } = claudePushFixture();
+        const args = ['push', 'origin', 'HEAD:refs/heads/topic'];
+        const request = bash(repo, 'git ' + args.join(' '));
+        guard('s2', request);
+        review();
+        guard('s1', request);
+        const sessionEnv = (session) => identified ? { ...env, CLAUDE_CODE_SESSION_ID: session } : env;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const blocked = git(repo, args, sessionEnv('s2'));
+          assert.notEqual(blocked.status, 0, blocked.out);
+          assert.match(blocked.stderr, /\[review\]/);
+          assert.equal(git(remote, ['show-ref', '--verify', '--quiet', 'refs/heads/topic']).status, 1);
+        }
+        const both = [...args, 'HEAD:refs/heads/another'];
+        guard('s1', bash(repo, 'git ' + both.join(' ')));
+        const published = git(repo, both, sessionEnv('s1'));
+        assert.equal(published.status, 0, published.out);
+        const tip = git(repo, ['rev-parse', 'HEAD']).stdout;
+        for (const name of ['topic', 'another']) assert.equal(git(remote, ['rev-parse', name]).stdout, tip);
+      });
+    }
+
+    test('Codex: a different thread cannot use the review of another session in the same worktree', () => {
+      const repo = wide();
+      const transcript = record(spawnCall('harness-reviewer'));
+      const cwd = path.join(repo, 'src');
+      assert.match(codexPush(repo, transcript, { cwd, thread: 'unrelated' }), /^review /);
+      assert.equal(codexPush(repo, transcript, { cwd, thread: 's1' }), '');
+      assert.equal(codexPush(repo, transcript, { cwd, thread: 'host-id', guardThread: 'host-id' }), '');
+    });
+
+    test('Codex: a patch from outside Git cannot rewrite reviewed files in the named repository', () => {
+      const repo = wide();
+      const home = newDir('tools');
+      const cwd = newDir('plain');
+      const transcript = record(spawnCall('harness-reviewer', fs.realpathSync(repo)));
+      const files = all.map((file) => path.join(repo, file));
+      const input = { session_id: 's1', cwd, tool_name: 'apply_patch', tool_input: { command: patchOf(...files) }, transcript_path: transcript };
+      const guard = runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd, input, env: { HARNESS_HOME: home } });
+      assert.deepEqual(guard, { status: 0, stdout: '', stderr: '' });
+      for (const file of all) write(repo, file, 'module.exports = 2;\n');
+      assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
+      assert.match(codexPush(repo, transcript, { home, cwd }), AFTER);
+    });
+
+    test('Codex: an unavailable review log does not stop local work', () => {
+      const repo = newRepo();
+      const dirs = stateDirs(repoState(repo));
+      const transcript = record(spawnCall('harness-reviewer'));
+      const input = { ...bash(repo, 'ls'), session_id: 's1', transcript_path: transcript };
+      try {
+        for (const dir of dirs) {
+          fs.mkdirSync(path.dirname(dir), { recursive: true });
+          fs.writeFileSync(dir, 'not a directory');
+        }
+        const guard = runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: repo, input });
+        assert.deepEqual(guard, { status: 0, stdout: '', stderr: '' });
+      } finally {
+        for (const dir of dirs) fs.rmSync(dir, { force: true });
+      }
+    });
+
+    test('Codex: absent evidence cannot replace the reviewer or the checks', () => {
+      const s = codexSitting();
+      const records = [record(JSON.stringify({ ...JSON.parse(spawnCall('harness-reviewer')), timestamp: undefined })), path.join(newDir(), 'gone.jsonl'), undefined];
       records.forEach((transcript, index) => {
         s.patch(index + 2);
-        const { reason } = s.stop(transcript);
-        assert.match(reason, /Проверки на текущем состоянии не проходили/);
-        assert.doesNotMatch(reason, /harness-reviewer/);
+        const reason = s.push(transcript);
+        assert.match(reason, /^verify /);
+        assert.match(reason, /^review .*harness-reviewer/m);
       });
     });
 
-    test('two files fixed after the review are a small change; another role started is not a review', () => {
+    test('with a session id two files fixed after the review are a small change and another role is not a review', () => {
       const s = sitting();
+      const propose = () => push(s.repo, { home: s.env.HARNESS_HOME, transcript: reviewed, claudeSession: 's1' });
       s.review();
       s.fix(['src/a.js', 'src/b.js']);
       s.tool('Agent', { subagent_type: 'harness:developer' });
-      assert.deepEqual(s.stop(), {});
+      assert.equal(propose(), '');
       s.fix(['src/c.js', 'docs/note.md']);
-      assert.match(s.stop().reason, AFTER);
+      assert.match(propose(), AFTER);
     });
 
-    test('what git does to the branch is not an edit: a commit, a rebase, a merge that brought the code of others', () => {
+    test('with a session id a commit, rebase or merge that brought the code of others is not an edit', () => {
       const repo = project();
       git(repo, ['checkout', '-q', '-b', 'feature']);
       start(repo, 's1');
       const s = sitting(repo);
+      const propose = (base) => push(repo, { base, home: s.env.HARNESS_HOME, transcript: reviewed, claudeSession: 's1' });
       s.fix(all, 1);
       s.review();
       commitOk(repo, 'feat: wide');
-      assert.deepEqual(s.stop(), {});
+      assert.equal(propose(), '');
       const others = (value) => {
         git(repo, ['checkout', '-q', 'main']);
         for (const file of ['src/x.js', 'src/y.js', 'src/z.js']) write(repo, file, `module.exports = ${value};\n`);
@@ -1132,11 +1587,13 @@ describe('session start, verify and the stop hook', () => {
       others(1);
       assert.equal(git(repo, ['rebase', '-q', 'main']).status, 0);
       s.check();
-      assert.deepEqual(s.stop(), {});
+      assert.match(s.push('main'), AFTER);
+      assert.equal(propose('main'), '');
       others(2);
       assert.equal(git(repo, ['merge', '-q', '--no-edit', 'main']).status, 0);
       s.check();
-      assert.deepEqual(s.stop(), {});
+      assert.match(s.push('main'), AFTER);
+      assert.equal(propose('main'), '');
     });
 
     test('a fast-forward after the review brought fresh commits of others: nothing to review again', () => {
@@ -1150,7 +1607,7 @@ describe('session start, verify and the stop hook', () => {
       commitOk(theirs, 'feat: others');
       assert.equal(git(repo, ['merge', '-q', '--ff-only', 'theirs']).status, 0);
       s.check();
-      assert.deepEqual(s.stop(), {});
+      assert.equal(s.push('theirs'), '');
     });
 
     test('a rebase onto a commit of its own brings nothing: the fixes in that commit are still not reviewed', () => {
@@ -1165,7 +1622,7 @@ describe('session start, verify and the stop hook', () => {
       assert.equal(git(s.repo, ['rebase', '-q', '--force-rebase', 'HEAD~1']).status, 0);
       assert.match(git(s.repo, ['reflog', '--format=%gs']).stdout, /^rebase \(start\): checkout HEAD~1$/m);
       s.check();
-      assert.match(s.stop().reason, AFTER);
+      assert.match(s.push(), AFTER);
     });
 
     test('a fix is an edit whatever git does with it next: folded into the old commit', () => {
@@ -1175,7 +1632,7 @@ describe('session start, verify and the stop hook', () => {
       s.fix(all);
       git(s.repo, ['add', '-A']);
       assert.equal(git(s.repo, ['commit', '-q', '--amend', '--no-edit']).status, 0);
-      assert.match(s.stop().reason, AFTER);
+      assert.match(s.push(), AFTER);
     });
 
     test('the fixes go to the same reviewer by a message: by its name, by the id of its start', () => {
@@ -1199,25 +1656,25 @@ describe('session start, verify and the stop hook', () => {
       for (const to of ['dev', 'a00', 'a11', '', undefined]) send(to);
       send('branch-review', {});
       send('branch-review', { transcript_path: path.join(newDir(), 'gone.jsonl') });
-      assert.match(s.stop().reason, AFTER);
+      assert.match(s.push(), AFTER);
       send('branch-review [3fa9c1]');
-      assert.deepEqual(s.stop(), {});
+      assert.equal(s.push(), '');
       s.fix(all, 3);
       send('a22');
-      assert.deepEqual(s.stop(), {});
+      assert.equal(s.push(), '');
     });
 
-    test('the guard saw no reviewer start, or has nowhere to keep the list: one start covers the session, as before', () => {
+    test('a lost Claude review snapshot or unwritable edit log cannot authorize unchecked changes', () => {
       // a session that goes on after a restart of the machine
       const s = sitting();
       s.fix(all);
-      assert.deepEqual(s.stop(), {});
+      assert.match(s.push(), /^review /);
       // the place of the list is taken: the edits and the reviewer go through all the same
       const taken = sitting();
       fs.mkdirSync(path.join(taken.env.HARNESS_HOME, 'trees', 'session-s1.edited'), { recursive: true });
       assert.deepEqual([taken.review().status, taken.review().stdout], [0, '']);
       taken.fix(all);
-      assert.deepEqual(taken.stop(), {});
+      assert.match(taken.push(), /^review /);
       const nowhere = sitting();
       fs.writeFileSync(path.join(nowhere.env.HARNESS_HOME, 'trees'), '');
       assert.deepEqual([nowhere.review().status, nowhere.review().stdout], [0, '']);
@@ -1229,14 +1686,13 @@ describe('session start, verify and the stop hook', () => {
   });
 
   // Seen on a feature of two merge requests: the lead session sat in one worktree, the code was
-  // written in another, and the stop hook, looking at its own folder only, had nothing to say.
+  // written in another. Only the repository being pushed should decide the result.
   describe('the session edits another repository', () => {
     const noted = (cwd, input, home, args = []) => runScript('hooks/guard.mjs', args, { cwd, input: { session_id: 's1', cwd, ...input }, env: { HARNESS_HOME: home } });
     const edit = (cwd, file, home) => noted(cwd, { tool_name: 'Edit', tool_input: { file_path: file } }, home);
-    const stopAt = (cwd, home, extra = {}) => JSON.parse(runScript('hooks/stop-verify.mjs', [], { cwd, input: { session_id: 's1', cwd, ...extra }, env: { HARNESS_HOME: home } }).stdout);
+    const pushAt = (cwd, repo, home, transcript) => push(repo, { cwd, home, transcript });
     const list = (home) => (fs.existsSync(path.join(home, 'trees', 'session-s1')) ? fs.readFileSync(path.join(home, 'trees', 'session-s1'), 'utf8').split('\n').filter(Boolean) : []);
     const real = (dir) => fs.realpathSync(dir);
-    const quote = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const code = (repo, ...files) => files.forEach((file) => write(repo, file, 'module.exports = 1;\n'));
     const WIDE = ['src/a.js', 'src/b.js', 'src/c.js'];
     const green = (repo) => assert.equal(runScript('scripts/verify.mjs', [], { cwd: repo }).status, 0);
@@ -1253,7 +1709,7 @@ describe('session start, verify and the stop hook', () => {
       return record(agentCall('harness:reviewer', prompt));
     };
 
-    test('another repository is noted before the edit and checked at the stop', () => {
+    test('another repository is noted before the edit and checked on its own push', () => {
       const [here, there, home] = [project(), project(), newDir()];
       start(here, 's1');
       assert.equal(edit(here, path.join(there, 'src/a.js'), home).stdout, '');
@@ -1266,23 +1722,19 @@ describe('session start, verify and the stop hook', () => {
       assert.deepEqual(list(home), [real(there)]);
 
       const transcript = record(talk('готово'));
-      const blocked = stopAt(here, home, { transcript_path: transcript });
-      assert.equal(blocked.decision, 'block');
-      assert.match(
-        blocked.reason,
-        new RegExp(`^harness: В папке ${quote(real(there))} эта сессия тоже работала: менялся код \\(файлов: 3\\)\\. Проверки на текущем состоянии не проходили: запусти node ".*verify\\.mjs" из этой папки и покажи результат\\..*Ревью обязательно.*скажи это прямо и остановись\\.$`),
-      );
-      // told once per state of that repository
-      assert.deepEqual(stopAt(here, home, { transcript_path: transcript }), {});
+      const blocked = pushAt(here, there, home, transcript);
+      assert.match(blocked, /^verify .*verify\.mjs.*\nreview Ревью обязательно/);
+      assert.equal(pushAt(here, there, home, transcript), blocked);
+      assert.equal(pushAt(here, here, home, transcript), '');
       edit(here, path.join(there, 'src/a.js'), home);
       write(there, 'src/a.js', 'module.exports = 2;\n');
       assert.equal(runScript('scripts/verify.mjs', [], { cwd: there }).status, 0);
-      assert.match(stopAt(here, home, { transcript_path: transcript }).reason, /тоже работала: менялся код \(файлов: 3\)\. Изменение шире двух файлов кода/);
+      assert.match(pushAt(here, there, home, transcript), /^review Ревью обязательно/);
       // a reviewer sent to that repository covers it
       edit(here, path.join(there, 'src/a.js'), home);
       write(there, 'src/a.js', 'module.exports = 3;\n');
       green(there);
-      assert.deepEqual(stopAt(here, home, { transcript_path: review(here, home, `Пакет: ${real(there)}`) }), {});
+      assert.equal(pushAt(here, there, home, review(here, home, `Пакет: ${real(there)}`)), '');
     });
 
     test('the reviewer was sent to the home repository only: the other one still needs a review, until a card names it', () => {
@@ -1290,13 +1742,12 @@ describe('session start, verify and the stop hook', () => {
       start(here, 's1');
       wrote(here, there, home, WIDE);
       green(there);
-      const blocked = stopAt(here, home, { transcript_path: review(here, home, `Пакет: ${real(here)}`) });
-      assert.equal(blocked.decision, 'block', 'a review of the home repository covered the other one');
-      assert.match(blocked.reason, new RegExp(`^harness: В папке ${quote(real(there))} .*роли harness:reviewer`));
+      const blocked = pushAt(here, there, home, review(here, home, 'Пакет: ' + real(here)));
+      assert.match(blocked, /^review .*harness:reviewer/);
 
       wrote(here, there, home, WIDE, 2);
       green(there);
-      assert.deepEqual(stopAt(here, home, { transcript_path: review(here, home, `Пакет: ${real(there)}`) }), {});
+      assert.equal(pushAt(here, there, home, review(here, home, `Пакет: ${real(there)}`)), '');
     });
 
     test('Codex: a reviewer covers only the worktrees named in its card, otherwise just the home tree', () => {
@@ -1304,7 +1755,7 @@ describe('session start, verify and the stop hook', () => {
       const there = `${here}-second`;
       assert.equal(git(here, ['worktree', 'add', '-q', '-b', 'second', there]).status, 0);
       start(here, 's1');
-      const stopAfter = (value, message) => {
+      const pushAfter = (value, message) => {
         for (const repo of [here, there]) {
           const files = WIDE.map((file) => path.join(repo, file));
           const result = noted(here, { tool_name: 'apply_patch', tool_input: { command: patchOf(...files) } }, home, ['--host', 'codex']);
@@ -1313,20 +1764,16 @@ describe('session start, verify and the stop hook', () => {
           for (const file of WIDE) write(repo, file, `module.exports = ${value};\n`);
           green(repo);
         }
-        const transcript = record(spawnCall('harness-reviewer', message), '{"name":"spawn_agent",');
-        const input = { session_id: 's1', cwd: here, transcript_path: transcript };
-        return JSON.parse(runScript('hooks/stop-verify.mjs', ['--host', 'codex'], { cwd: here, input, env: { HARNESS_HOME: home } }).stdout);
+        const transcript = record(spawnCall('harness-reviewer', message), '{"name":"spawn_agent","arguments":"reviewer"');
+        return [here, there].map((repo) => codexPush(repo, transcript, { home, cwd: here }));
       };
-      const unnamed = stopAfter(1, 'Проверь дифф.');
-      assert.equal(unnamed.decision, 'block');
-      assert.ok(unnamed.reason.includes(real(there)), unnamed.reason);
-      assert.match(unnamed.reason, /роли harness-reviewer/);
-      assert.doesNotMatch(unnamed.reason, /в этой сессии менялся код/);
-      const named = stopAfter(2, `Пакет: ${real(there)}`);
-      assert.equal(named.decision, 'block');
-      assert.match(named.reason, /роли harness-reviewer/);
-      assert.ok(!named.reason.includes(real(there)), named.reason);
-      assert.deepEqual(stopAfter(3, `Пакеты: ${real(here)}, ${real(there)}`), {});
+      const unnamed = pushAfter(1, 'Проверь дифф.');
+      assert.equal(unnamed[0], '');
+      assert.match(unnamed[1], /^review .*harness-reviewer/);
+      const named = pushAfter(2, 'Пакет: ' + real(there));
+      assert.match(named[0], /^review .*harness-reviewer/);
+      assert.equal(named[1], '');
+      assert.deepEqual(pushAfter(3, 'Пакеты: ' + real(here) + ', ' + real(there)), ['', '']);
     });
 
     test('the card names one of two other repositories: the one whose path only begins the same is not covered', () => {
@@ -1338,10 +1785,9 @@ describe('session start, verify and the stop hook', () => {
         wrote(here, repo, home, WIDE);
         green(repo);
       }
-      const blocked = stopAt(here, home, { transcript_path: review(here, home, `Пакет: ${real(second)}`) });
-      assert.equal(blocked.decision, 'block', 'a review of one repository covered the other one');
-      assert.match(blocked.reason, new RegExp(`^harness: В папке ${quote(real(there))} .*роли harness:reviewer`));
-      assert.ok(!blocked.reason.includes(real(second)));
+      const transcript = review(here, home, 'Пакет: ' + real(second));
+      assert.match(pushAt(here, there, home, transcript), /^review .*harness:reviewer/);
+      assert.equal(pushAt(here, second, home, transcript), '');
     });
 
     test('the card names no repository of the session: the review counts for the home one only', () => {
@@ -1351,24 +1797,24 @@ describe('session start, verify and the stop hook', () => {
         wrote(here, repo, home, WIDE);
         green(repo);
       }
-      const blocked = stopAt(here, home, { transcript_path: review(here, home, 'Проверь дифф ветки.') });
-      assert.equal(blocked.decision, 'block', 'a review that names no repository covered the other one');
-      assert.match(blocked.reason, new RegExp(`^harness: В папке ${quote(real(there))} .*роли harness:reviewer`));
-      assert.doesNotMatch(blocked.reason, /в этой сессии менялся код/);
+      const transcript = review(here, home, 'Проверь дифф ветки.');
+      assert.match(pushAt(here, there, home, transcript), /^review .*harness:reviewer/);
+      assert.equal(pushAt(here, here, home, transcript), '');
     });
 
     test('the card names a worktree inside the home repository: the home one is not covered', () => {
       const [here, home] = [project(), newDir()];
       const inner = path.join(here, '.claude/worktrees/task');
+      write(here, '.git/info/exclude', '.claude/worktrees/\n');
       assert.equal(git(here, ['worktree', 'add', '-q', '-b', 'task', inner]).status, 0);
       start(here, 's1');
       for (const repo of [here, inner]) {
         wrote(here, repo, home, WIDE);
         green(repo);
       }
-      const { reason } = stopAt(here, home, { transcript_path: review(here, home, `Пакет: ${real(inner)}`) });
-      assert.match(reason, /^harness: в этой сессии менялся код .*роли harness:reviewer/);
-      assert.doesNotMatch(reason, /В папке/);
+      const transcript = review(here, home, 'Пакет: ' + real(inner));
+      assert.match(pushAt(here, here, home, transcript), /^review .*harness:reviewer/);
+      assert.equal(pushAt(here, inner, home, transcript), '');
     });
 
     test('a message to the same reviewer counts for the tree of its card, a message with a path for the named tree', () => {
@@ -1388,15 +1834,13 @@ describe('session start, verify and the stop hook', () => {
 
       both(2);
       send('Круг 2.');
-      const plain = stopAt(here, home, { transcript_path: transcript }).reason;
-      assert.match(plain, /^harness: в этой сессии менялся код .*роли harness:reviewer/);
-      assert.doesNotMatch(plain, /В папке/);
+      assert.match(pushAt(here, here, home, transcript), /^review .*harness:reviewer/);
+      assert.equal(pushAt(here, there, home, transcript), '');
 
       both(3);
       send(`Посмотри ещё ${real(here)}`);
-      const named = stopAt(here, home, { transcript_path: transcript }).reason;
-      assert.match(named, new RegExp(`^harness: В папке ${quote(real(there))} .*После последнего ревью менялся код \\(файлов: 3\\)`));
-      assert.doesNotMatch(named, /в этой сессии менялся код/);
+      assert.match(pushAt(here, there, home, transcript), AFTER);
+      assert.equal(pushAt(here, here, home, transcript), '');
     });
 
     test('a noted repository without the list of edits: every changed file of it counts', () => {
@@ -1405,7 +1849,7 @@ describe('session start, verify and the stop hook', () => {
       wrote(here, there, home, ['src/a.js']);
       code(there, 'src/b.js', 'src/c.js');
       fs.rmSync(path.join(home, 'trees', 'session-s1.edited'));
-      assert.match(stopAt(here, home).reason, /эта сессия тоже работала: менялся код \(файлов: 3\)/);
+      assert.match(pushAt(here, there, home), /^verify .*\nreview /);
     });
 
     test('a worktree deleted and made again at the same path is checked as any other', () => {
@@ -1418,39 +1862,38 @@ describe('session start, verify and the stop hook', () => {
       assert.equal(git(here, ['worktree', 'remove', '--force', side]).status, 0);
       add('two');
       wrote(here, side, home, WIDE);
-      const blocked = stopAt(here, home, { transcript_path: record(talk('готово')) });
-      assert.equal(blocked.decision, 'block', 'the worktree made again is not looked at');
-      assert.match(blocked.reason, new RegExp(`^harness: В папке ${quote(real(side))} эта сессия тоже работала: менялся код \\(файлов: 3\\)\\. Проверки .*Ревью обязательно`));
+      assert.match(pushAt(here, side, home, record(talk('готово'))), /^verify .*\nreview Ревью обязательно/);
     });
 
     // The session made a small checked change in a repository where somebody else works as well.
     function shared() {
       const [here, there, home] = [project(), project(), newDir()];
-      const stopped = () => stopAt(here, home, { transcript_path: record(talk('готово')) });
+      const propose = () => pushAt(here, there, home, record(talk('готово')));
       start(here, 's1');
       wrote(here, there, home, ['src/own.js']);
       green(there);
-      assert.deepEqual(stopped(), {});
-      // another session or a person: nothing of it goes through the tools of this session
+      assert.equal(propose(), '');
+      // Another session or a person: none of these edits went through this session's tools.
       code(there, 'src/a.js', 'src/b.js', 'src/c.js', 'src/d.js', 'src/e.js');
-      return { here, there, home, stopped };
+      return { here, there, home, propose };
     }
 
-    test('what somebody else changed in the other repository is not asked of this session', () => {
-      assert.deepEqual(shared().stopped(), {});
+    test('files written by someone else still count if included in the proposed push', () => {
+      const { here, home, propose } = shared();
+      assert.equal(pushAt(here, here, home), '');
+      assert.match(propose(), /^verify .*\nreview /);
     });
 
-    test('next to the changes of somebody else the session answers for its own edits', () => {
-      const { here, there, home, stopped } = shared();
+    test('a change in another repository counts only against that repository', () => {
+      const { here, there, home, propose } = shared();
       wrote(here, there, home, ['src/own.js'], 2);
-      const { reason } = stopped();
-      assert.match(reason, new RegExp(`^harness: В папке ${quote(real(there))} .*Проверки на текущем состоянии не проходили`));
-      assert.doesNotMatch(reason, /harness:reviewer/, 'one file of its own is not a wide change');
+      assert.match(propose(), /^verify .*\nreview /);
+      assert.equal(pushAt(here, here, home), '');
       wrote(here, there, home, ['src/own2.js', 'src/own3.js']);
-      assert.match(stopped().reason, /Ревью обязательно/);
+      assert.match(propose(), /Ревью обязательно/);
     });
 
-    test('a worktree of the same repository is a tree of its own, and both are asked about in one message', () => {
+    test('each worktree of the same repository needs its own verification', () => {
       const [here, home] = [project(), newDir()];
       const side = path.join(newDir(), 'side');
       assert.equal(git(here, ['worktree', 'add', '-q', '-b', 'side', side]).status, 0);
@@ -1460,9 +1903,11 @@ describe('session start, verify and the stop hook', () => {
       assert.deepEqual(list(home), [real(here), real(side)]);
       code(here, 'src/a.js');
       code(side, 'src/a.js', 'src/b.js');
-      const reason = stopAt(here, home).reason;
-      assert.match(reason, new RegExp(`^harness: в этой сессии менялся код \\(файлов: 1\\)\\. Проверки .*verify\\.mjs" и покажи результат\\..* В папке ${quote(real(side))} эта сессия тоже работала: менялся код \\(файлов: 2\\)\\. Проверки .* из этой папки`));
-      assert.equal(reason.match(/скажи это прямо и остановись/g).length, 1);
+      assert.match(pushAt(here, here, home), /^verify /);
+      assert.match(pushAt(here, side, home), /^verify /);
+      green(here);
+      assert.equal(pushAt(here, here, home), '');
+      assert.match(pushAt(here, side, home), /^verify /);
     });
 
     test('the session moved to another folder: the repository it left is still checked', () => {
@@ -1471,24 +1916,23 @@ describe('session start, verify and the stop hook', () => {
       edit(here, path.join(here, 'src/a.js'), home);
       code(here, 'src/a.js');
       start(there, 's1');
-      const reason = stopAt(there, home).reason;
-      assert.match(reason, new RegExp(`^harness: В папке ${quote(real(here))} эта сессия тоже работала: менялся код \\(файлов: 1\\)`));
-      assert.doesNotMatch(reason, /в этой сессии/);
-      // a folder that is no repository at all is a place to stop in as well
+      assert.match(pushAt(there, here, home), /^verify /);
+      assert.equal(pushAt(there, there, home), '');
       wrote(there, here, home, ['src/b.js']);
-      assert.match(stopAt(newDir(), home).reason, /^harness: В папке .* менялся код \(файлов: 2\)/);
+      assert.match(pushAt(newDir(), here, home), /^verify /);
     });
 
     test('a worktree inside a repository that is already noted is noted as well', () => {
       const [here, home] = [project(), newDir()];
       const inner = path.join(here, '.claude/worktrees/task');
+      write(here, '.git/info/exclude', '.claude/worktrees/\n');
       start(here, 's1');
       edit(here, path.join(here, 'src/a.js'), home);
       assert.equal(git(here, ['worktree', 'add', '-q', '-b', 'task', inner]).status, 0);
       for (const file of WIDE) edit(here, path.join(inner, file), home);
       assert.deepEqual(list(home), [real(here), real(inner)]);
       code(inner, 'src/a.js', 'src/b.js', 'src/c.js');
-      assert.match(stopAt(here, home).reason, new RegExp(`В папке ${quote(real(inner))} эта сессия тоже работала: менялся код \\(файлов: 3\\)`));
+      assert.match(pushAt(here, inner, home), /^verify .*\nreview /);
     });
 
     test('a repository first edited after the review is counted whole', () => {
@@ -1499,7 +1943,7 @@ describe('session start, verify and the stop hook', () => {
       for (const file of ['src/a.js', 'src/b.js', 'src/c.js']) edit(here, path.join(there, file), home);
       code(there, 'src/a.js', 'src/b.js', 'src/c.js');
       assert.equal(runScript('scripts/verify.mjs', [], { cwd: there }).status, 0);
-      assert.match(stopAt(here, home, { transcript_path: transcript }).reason, /тоже работала: менялся код \(файлов: 3\)\. .*роли harness:reviewer/);
+      assert.match(pushAt(here, there, home, transcript), /^review .*harness:reviewer/);
     });
 
     test('a note of the hooks that cannot be read in one repository does not silence the others', () => {
@@ -1509,9 +1953,8 @@ describe('session start, verify and the stop hook', () => {
       code(here, 'src/a.js');
       code(there, 'src/a.js');
       fs.writeFileSync(path.join(stateDirs(repoState(there))[0], 'session-s1.json'), '{');
-      const reason = stopAt(here, home).reason;
-      assert.match(reason, /^harness: в этой сессии менялся код \(файлов: 1\)/);
-      assert.doesNotMatch(reason, /В папке/);
+      assert.match(pushAt(here, here, home), /^verify /);
+      assert.match(pushAt(here, there, home), /^verify /);
     });
 
     test('a scratch repository of the agent in the temp directory is not work to check', () => {
@@ -1545,7 +1988,7 @@ describe('session start, verify and the stop hook', () => {
       assert.deepEqual(list(home), [real(there)]);
     });
 
-    test('Codex: Stop asks for checks in the repository a file was moved into', () => {
+    test('Codex: a push requires checks in the repository a file was moved into', () => {
       const [here, there, home] = [project(), project(), newDir()];
       write(here, 'draft.md', 'draft\n');
       commitOk(here, 'docs: draft');
@@ -1557,10 +2000,8 @@ describe('session start, verify and the stop hook', () => {
       assert.equal(result.stdout, '');
       remove(here, 'draft.md');
       code(there, 'check-draft.js');
-      const stopped = stopAt(here, home);
-      assert.equal(stopped.decision, 'block');
-      assert.ok(stopped.reason.includes(real(there)), stopped.reason);
-      assert.match(stopped.reason, /verify\.mjs/);
+      assert.match(pushAt(here, there, home), /^verify .*verify\.mjs/);
+      assert.equal(pushAt(here, here, home), '');
     });
 
     test('what is not noted: a command, a file outside any repository, a call without a session', () => {
@@ -1578,7 +2019,7 @@ describe('session start, verify and the stop hook', () => {
       edit(here, path.join(gone, 'src/a.js'), home);
       code(gone, 'src/a.js');
       fs.rmSync(gone, { recursive: true });
-      assert.deepEqual(stopAt(here, home), {});
+      assert.equal(pushAt(here, here, home), '');
     });
 
     test('nowhere to keep the list: the edit goes through all the same, and old lists are cleared', () => {
@@ -1608,46 +2049,68 @@ describe('session start, verify and the stop hook', () => {
       return repo;
     }
 
-    test('only the plan changed: sent back for the plan review, not for verify, once per state', () => {
-      // a plan file that is not markdown is still the plan, not code to verify
+    test('only the plan changed: every push requires plan review, not verify', () => {
       const repo = planned(['openspec/changes/search/design.md', 'packages/app/openspec/changes/search/tasks.md', 'openspec/changes/search/.openspec.yaml']);
       const transcript = record(agentCall('harness:reviewer'), talk('роль "subagent_type":"harness:plan-reviewer" только упомянута'));
-      const blocked = stop(repo, 's1', { transcript_path: transcript });
-      assert.equal(blocked.decision, 'block');
-      assert.match(blocked.reason, /менялся план \(файлов: 3\)\. План менялся, а его ревью по коду .* роли harness:plan-reviewer /);
-      assert.doesNotMatch(blocked.reason, /verify\.mjs|Ревью обязательно/);
+      const blocked = push(repo, { transcript });
+      assert.match(blocked, /^plan План менялся.*роли harness:plan-reviewer /);
+      assert.doesNotMatch(blocked, /verify\.mjs|Ревью обязательно/);
+      assert.equal(push(repo, { transcript }), blocked);
       assert.deepEqual(stop(repo, 's1', { transcript_path: transcript }), {});
       write(repo, 'openspec/changes/search/design.md', 'v2\n');
-      assert.equal(stop(repo, 's1', { transcript_path: transcript }).decision, 'block');
+      assert.equal(push(repo, { transcript }), blocked);
     });
 
-    test('the plan reviewer ran: the session may stop', () => {
+    test('the plan reviewer ran: only the reviewed plan passes', () => {
       const repo = planned();
-      assert.deepEqual(stop(repo, 's1', { transcript_path: record(agentCall('harness:plan-reviewer')) }), {});
-      assert.deepEqual(stopCodex(repo, { transcript_path: record(spawnCall('harness-plan-reviewer')) }), {});
+      assert.equal(push(repo, { transcript: record(agentCall('harness:plan-reviewer')) }), '');
+      const transcript = record(spawnCall('harness-plan-reviewer'));
+      assert.equal(codexPush(repo, transcript), '');
       write(repo, 'openspec/changes/search/design.md', 'v2\n');
-      assert.match(stopCodex(repo, { transcript_path: record(spawnCall('harness-reviewer')) }).reason, /роли harness-plan-reviewer /);
+      assert.match(codexPush(repo, transcript), /^plan .*harness-plan-reviewer/);
+      assert.match(codexPush(repo, record(spawnCall('harness-reviewer'))), /^plan .*harness-plan-reviewer/);
+      fs.appendFileSync(transcript, spawnCall('harness-plan-reviewer') + '\n');
+      assert.equal(codexPush(repo, transcript), '');
+    });
+
+    test('Claude: a plan changed after review needs a new review even before the first push', () => {
+      const repo = planned();
+      const home = newDir('plan-review');
+      const input = { session_id: 's1', cwd: repo, tool_name: 'Agent', tool_input: { subagent_type: 'harness:plan-reviewer', prompt: 'Проверь план.' } };
+      const review = () => runScript('hooks/guard.mjs', [], { cwd: repo, input, env: { HARNESS_HOME: home } });
+      assert.deepEqual(review(), { status: 0, stdout: '', stderr: '' });
+      write(repo, 'openspec/changes/search/design.md', 'v2\n');
+      assert.match(push(repo, { home }), /^plan /);
+      assert.deepEqual(review(), { status: 0, stdout: '', stderr: '' });
+      assert.equal(push(repo, { home }), '');
     });
 
     test('other docs are not a plan, the paths a repository names are', () => {
       const repo = planned(['docs/plans/search.md', 'README.md']);
-      assert.deepEqual(stop(repo, 's1', { transcript_path: record(talk('готово')) }), {});
+      assert.equal(push(repo, { transcript: record(talk('готово')) }), '');
       git(repo, ['config', '--add', 'harness.plans', 'docs/plans/*']);
       git(repo, ['config', '--add', 'harness.plans', 'stages.yaml']);
-      assert.match(stop(repo, 's1', { transcript_path: record(talk('готово')) }).reason, /менялся план/);
+      assert.match(push(repo, { transcript: record(talk('готово')) }), /^plan План менялся/);
     });
 
     test('code and the plan together: verify, the review and the plan review in one message', () => {
       const repo = planned(['openspec/changes/search/stages.yaml', 'openspec/changes/search/more.yaml', 'src/a.js', 'src/b.js']);
-      const both = stop(repo, 's1', { transcript_path: record(talk('готово')) });
-      // a plan kept in yaml is not code for the reviewer of the diff
-      assert.match(both.reason, /менялся код \(файлов: 4\)\. Проверки .* План менялся/);
-      assert.doesNotMatch(both.reason, /Ревью обязательно/);
+      const both = push(repo, { transcript: record(talk('готово')) });
+      // A plan kept in yaml is not code for the reviewer of the diff.
+      assert.match(both, /^verify .*\nplan План менялся/);
+      assert.doesNotMatch(both, /Ревью обязательно/);
       write(repo, 'src/c.js', 'module.exports = 1;\n');
-      assert.match(stop(repo, 's1', { transcript_path: record(agentCall('harness:plan-reviewer')) }).reason, /verify\.mjs.*Ревью обязательно.*скажи это прямо/);
-      // the plan reviewer does not stand in for the reviewer of the diff, nor the other way round
+      const all = push(repo, { transcript: record(talk('готово')) });
+      assert.match(all, /^verify .*\nreview .*\nplan /);
+      const planOnly = push(repo, { transcript: record(agentCall('harness:plan-reviewer')) });
+      assert.match(planOnly, /^verify .*verify\.mjs.*\nreview Ревью обязательно/);
+      assert.doesNotMatch(planOnly, /^plan /m);
       write(repo, 'src/c.js', 'module.exports = 2;\n');
-      assert.match(stop(repo, 's1', { transcript_path: record(agentCall('harness:reviewer')) }).reason, /verify\.mjs.*План менялся/);
+      const codeOnly = codexPush(repo, record(spawnCall('harness-reviewer')));
+      assert.match(codeOnly, /^verify .*verify\.mjs.*\nplan План менялся/);
+      assert.doesNotMatch(codeOnly, /^review /m);
+      const reviewed = codexPush(repo, record(spawnCall('harness-reviewer'), spawnCall('harness-plan-reviewer')));
+      assert.match(reviewed, /^verify [^\n]+$/);
     });
   });
 
@@ -1672,16 +2135,18 @@ describe('session start, verify and the stop hook', () => {
     commitOk(others, 'feat: what the others did');
     git(others, ['push', '-q', 'origin', 'stage-1']);
     assert.equal(git(repo, ['rebase', '-q', 'origin/stage-1']).status, 0);
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo, { base: 'origin/stage-1' }), '');
     write(repo, 'docs/plan.md', 'v2\n');
     commitOk(repo, 'docs: plan again');
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo, { base: 'origin/stage-1' }), '');
 
-    // its own commit stays its own when pushed, and when a pushed branch is stacked on it
     write(repo, 'src/own.js', 'module.exports = 1;\n');
     commitOk(repo, 'feat: own');
-    git(repo, ['push', '-q', 'origin', 'stage-2', 'stage-2:stage-3']);
-    assert.match(stop(repo, 's1').reason, /файлов: 2\)/);
+    const reason = push(repo, { base: 'origin/stage-1' });
+    assert.match(reason, /^verify /);
+    assert.doesNotMatch(reason, /^review /m);
+    assert.equal(git(repo, ['push', '-q', 'origin', 'stage-2', 'stage-2:stage-3']).status, 0);
+    assert.equal(push(repo, { base: 'origin/stage-3' }), '');
   });
 
   test('its own commits stay its own: a fixup squashed into them, a subject that talks about a rebase', () => {
@@ -1692,12 +2157,12 @@ describe('session start, verify and the stop hook', () => {
       write(repo, `src/${name}.js`, 'module.exports = 0;\n');
       commitOk(repo, name === 'a' ? 'fix(rebase): checkout the right base' : `feat: ${name}`);
     }
-    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 4\).*Ревью обязательно/);
+    assert.match(push(repo, { transcript }), /^verify .*\nreview Ревью обязательно/);
     // the base of this rebase is a commit of the session itself
     write(repo, 'src/d.js', 'module.exports = 1;\n');
     commitOk(repo, 'fixup! feat: d');
     assert.equal(git(repo, ['rebase', '-q', '-i', '--autosquash', 'HEAD~2'], { GIT_SEQUENCE_EDITOR: 'true' }).status, 0);
-    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 4\).*Ревью обязательно/);
+    assert.match(push(repo, { transcript }), /^verify .*\nreview Ревью обязательно/);
   });
 
   test('its own commits stay its own after a pull that rebased them and after a merge it made', () => {
@@ -1720,7 +2185,7 @@ describe('session start, verify and the stop hook', () => {
     write(repo, 'src/d.js', 'module.exports = 1;\n');
     commitOk(repo, 'fixup! feat: d');
     assert.equal(git(repo, ['rebase', '-q', '-i', '--autosquash', 'HEAD~2'], { GIT_SEQUENCE_EDITOR: 'true' }).status, 0);
-    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 4\).*Ревью обязательно/);
+    assert.match(push(repo, { transcript, base: 'origin/main' }), /^verify .*\nreview Ревью обязательно/);
 
     // a merge the session made is its commit: a rebase that starts from it hides nothing
     write(others, 'lib/more.js', 'module.exports = 0;\n');
@@ -1734,12 +2199,10 @@ describe('session start, verify and the stop hook', () => {
     // change: the same message within the same second gives the same commit and no entry.
     assert.equal(git(repo, ['rebase', '-q', '-i', 'HEAD~1'], { GIT_SEQUENCE_EDITOR: "sed -i.bak -e 's/^pick/reword/'", GIT_EDITOR: "sed -i.bak -e '1s/$/, said anew/'" }).status, 0);
     assert.match(git(repo, ['reflog', '-4', '--format=%gs']).stdout, /\(reword\)/);
-    assert.match(stop(repo, 's1', { transcript_path: transcript }).reason, /файлов: 5\)/);
+    assert.match(push(repo, { transcript, base: 'origin/main' }), /^verify .*\nreview Ревью обязательно/);
   });
 
-  // A rebase gives the old commits of a branch a fresh date: they are to be checked on the
-  // new base, but they are not what the session wrote.
-  test('a branch the session only moved onto a fresh base is verified again, not reviewed as its work', () => {
+  test('a rebase cannot send old unreviewed changes to a new base', () => {
     const repo = project();
     const old = { GIT_AUTHOR_DATE: '2026-01-10T10:00:00Z', GIT_COMMITTER_DATE: '2026-01-10T10:00:00Z' };
     git(repo, ['checkout', '-q', '-b', 'feature']);
@@ -1752,12 +2215,11 @@ describe('session start, verify and the stop hook', () => {
     git(repo, ['checkout', '-q', 'feature']);
     start(repo, 's1');
     assert.equal(git(repo, ['rebase', '-q', '-']).status, 0);
-    const asked = stop(repo, 's1', { transcript_path: record(talk('готово')) });
-    assert.match(asked.reason, /менялся код \(файлов: 4\).*verify\.mjs/);
-    assert.doesNotMatch(asked.reason, /Ревью обязательно|План менялся/);
+    const asked = push(repo, { base: 'main', transcript: record(talk('готово')) });
+    assert.match(asked, /^verify .*verify\.mjs.*\nreview Ревью обязательно.*\nplan План менялся/);
   });
 
-  test('a merge of the fresh default branch into a branch with own commits is not the session\'s change', () => {
+  test('a merge of the fresh default branch excludes upstream work but still checks the outgoing code', () => {
     const repo = project();
     const old = { GIT_AUTHOR_DATE: '2026-01-10T10:00:00Z', GIT_COMMITTER_DATE: '2026-01-10T10:00:00Z' };
     git(repo, ['checkout', '-q', '-b', 'fresh']);
@@ -1768,10 +2230,11 @@ describe('session start, verify and the stop hook', () => {
     commitOk(repo, 'feat: prepared before the session', old);
     start(repo, 's1');
     git(repo, ['merge', '-q', '--no-edit', 'fresh']);
-    assert.deepEqual(stop(repo, 's1'), {});
+    assert.equal(push(repo, { base: 'HEAD' }), '');
+    assert.match(push(repo, { base: 'fresh' }), /^verify /);
   });
 
-  test('a session started before the hook kept its start time is judged the old way', () => {
+  test('a session snapshot without a start time does not exempt the push', () => {
     const repo = project();
     start(repo, 's1');
     const file = path.join(stateDirs(repoState(repo))[0], 'session-s1.json');
@@ -1780,7 +2243,7 @@ describe('session start, verify and the stop hook', () => {
     fs.writeFileSync(file, JSON.stringify(rest));
     write(repo, 'src/a.js', 'module.exports = 1;\n');
     commitOk(repo, 'feat: a');
-    assert.equal(stop(repo, 's1').decision, 'block');
+    assert.match(push(repo), /^verify /);
   });
 
   test('recorded commands win over detection, and no commands is an explicit error', () => {

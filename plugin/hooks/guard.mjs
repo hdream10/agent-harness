@@ -18,6 +18,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gitHooksStatus, harnessHome } from '../scripts/install.mjs';
 import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, markReviewed, nearestRepo, noteEdits, noteTrees, protectedMatcher, readStdinJson, realPath, repoInfo, reviewerCard } from '../scripts/lib.mjs';
+import { captureCodexReview, recordPush } from './push-review.mjs';
 
 // --- shell command parsing ------------------------------------------------------
 
@@ -246,7 +247,7 @@ function localTarget(remote, cwd) {
   }
 }
 
-function checkPush(call) {
+function checkPush(call, event, host) {
   const positional = [];
   let force = false;
   let remove = false;
@@ -299,10 +300,13 @@ function checkPush(call) {
   let reason;
   try {
     const status = gitHooksStatus({ cwd: call.cwd });
-    if (status.pushActive && !status.stale) return null;
+    if (status.pushActive && !status.stale) {
+      recordPush(call.cwd, event, host);
+      return null;
+    }
     reason = status.stale ? 'установленные хуки устарели' : status.reason;
   } catch {
-    reason = 'не удалось проверить установку хуков';
+    reason = 'не удалось проверить установку хуков или сохранить данные ревью';
   }
   return { rule: 'pre-push', reason: `Проверка pre-push недоступна — ${reason}. Оставь изменения локально и сообщи об этом в отчёте.` };
 }
@@ -464,7 +468,7 @@ export function decide(event, host = 'claude') {
     }
 
     for (const call of gitCalls.filter((item) => item.sub === 'push')) {
-      const hit = checkPush(call);
+      const hit = checkPush(call, event, host);
       if (hit) return deny(hit.rule, hit.reason);
     }
 
@@ -484,14 +488,19 @@ export function decide(event, host = 'claude') {
   return null;
 }
 
-// What the stop hook will need to know of this call: another repository the session edits, a
+// What pre-push will need to know of this call: another repository the session edits, a
 // file it edits, a reviewer started or asked to go on. Kept after the verdict
 // is out, and a denied call changes nothing and is not kept.
-function remember(event) {
+function remember(event, host) {
   const [tool, input, cwd] = [event.tool_name || '', event.tool_input || {}, event.cwd || process.cwd()];
-  noteTrees(event.session_id, cwd, editedFiles(tool, input));
-  noteEdits(event.session_id, cwd, editedFiles(tool, input));
-  if ((tool === 'Agent' || tool === 'Task') && input.subagent_type === 'harness:reviewer') markReviewed(event.session_id, cwd, [input.prompt]);
+  const files = editedFiles(tool, input);
+  noteTrees(event.session_id, cwd, files);
+  if (host === 'codex') captureCodexReview(event, path.resolve(cwd, input.workdir || '.'), files);
+  noteEdits(event.session_id, cwd, files);
+  if (tool === 'Agent' || tool === 'Task') {
+    if (input.subagent_type === 'harness:reviewer') markReviewed(event.session_id, cwd, [input.prompt]);
+    if (input.subagent_type === 'harness:plan-reviewer') markReviewed(event.session_id, cwd, [input.prompt], 'plan-reviewed');
+  }
   const card = tool === 'SendMessage' ? reviewerCard(input.to, event.transcript_path) : null;
   if (card !== null) markReviewed(event.session_id, cwd, [input.message, card]);
 }
@@ -513,7 +522,7 @@ function main() {
       }),
     );
   }
-  if (verdict?.decision !== 'deny') remember(event);
+  if (verdict?.decision !== 'deny') remember(event, host);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) main();

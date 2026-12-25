@@ -116,7 +116,7 @@ function gitList(args, cwd, input) {
 }
 
 // Fingerprint of the working tree content: every tracked and untracked (not ignored) file
-// with its blob id. It does not depend on what is staged or committed, so committing an
+// with its Git mode and blob id. It does not depend on what is staged or committed, so committing an
 // already verified state keeps the fingerprint.
 // `code` is the same fingerprint without the documents: the checks are stamped by it, so an
 // edit of a document alone does not ask for them again.
@@ -127,23 +127,28 @@ export function repoState(cwd) {
   const blobs = new Map();
   for (const record of gitList(['ls-files', '-s', '-z'], info.top)) {
     const tab = record.indexOf('\t');
-    blobs.set(record.slice(tab + 1), record.slice(0, tab).split(' ')[1]);
+    blobs.set(record.slice(tab + 1), record.slice(0, tab).split(' ', 2).join(' '));
   }
   const untracked = gitList(['ls-files', '--others', '--exclude-standard', '-z'], info.top);
   const onDisk = [];
-  for (const file of [...gitList(['diff', '--name-only', '-z'], info.top), ...untracked]) {
-    let isFile = false;
+  for (const file of [...gitList(['-c', 'core.filemode=true', 'diff', '--name-only', '-z'], info.top), ...untracked]) {
+    const full = path.join(info.top, file);
+    blobs.delete(file);
     try {
-      isFile = fs.statSync(path.join(info.top, file)).isFile();
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink()) {
+        const [id] = gitList(['hash-object', '--stdin'], info.top, fs.readlinkSync(full));
+        blobs.set(file, `120000 ${id}`);
+      } else if (stat.isFile() && !file.includes('\n')) {
+        onDisk.push({ file, mode: stat.mode & 0o100 ? '100755' : '100644' });
+      }
     } catch {
       // deleted in the working tree
     }
-    if (isFile && !file.includes('\n')) onDisk.push(file);
-    else blobs.delete(file);
   }
   if (onDisk.length) {
-    const ids = gitList(['hash-object', '--stdin-paths'], info.top, `${onDisk.join('\n')}\n`);
-    onDisk.forEach((file, index) => blobs.set(file, ids[index] || 'unreadable'));
+    const ids = gitList(['hash-object', '--stdin-paths'], info.top, `${onDisk.map(({ file }) => file).join('\n')}\n`);
+    onDisk.forEach(({ file, mode }, index) => blobs.set(file, `${mode} ${ids[index] || 'unreadable'}`));
   }
   return { ...info, head, ...fingerprint(blobs, [...blobs.keys()]), blobs, untracked };
 }
@@ -158,59 +163,6 @@ export function fingerprint(blobs, files) {
     if (!DOC_FILE.test(file)) code.update(entry);
   }
   return { hash: hash.digest('hex'), code: code.digest('hex') };
-}
-
-// HEAD's log: the entries that make a commit here (a pull that rebases picks them too, a
-// merge that is not a fast-forward makes one) and the entry a rebase starts with. The
-// address of a remote may stand in such an entry, colons and all.
-const MADE_HERE = /^(commit|cherry-pick|revert|am\b|(rebase|pull)\b[^(]*\((pick|reword|edit|squash|fixup|continue)\)|(merge|pull)\b.*: Merge made)/;
-const REBASE_BASE = /^(rebase|pull)\b[^(]*(\(start\))?: checkout /;
-// The log itself, newest first: [, hash, time in seconds, action].
-const headMoves = (cwd) => gitList(['reflog', 'show', '--date=unix', '--format=%H %gd %gs', 'HEAD'], cwd).map((entry) => /^(\S+) \S+@\{(\d+)\} (.*)$/.exec(entry)).filter(Boolean);
-
-// Files that differ between the commit `since` and the working tree, untracked included.
-// What the session itself changed: uncommitted work and the commits made after `from`
-// (ms). Commits that arrived with a branch update - a fast-forward, a merge of the fresh
-// default branch - are older than the session and are not its work. Nor is what a rebase
-// put the branch onto, however fresh: HEAD's own log names every such base. Guessing by
-// the remote branches would not do: a pushed branch stacked on this one holds its commits.
-// A base the session committed itself (a fixup squashed into its own commits) is its work.
-// Without `from` everything between `since` and the working tree counts.
-// `written`: only the commits written after `from`. A rebase gives every commit of the
-// branch a fresh date, and the author's date alone tells an old commit that was moved.
-export function changedSince(state, since, cwd, from, written = false) {
-  if (!since || since === 'none') return [...state.untracked];
-  if (!Number.isFinite(from)) return [...new Set([...gitList(['diff', '--name-only', '-z', since], cwd), ...state.untracked])];
-  const uncommitted = gitList(['diff', '--name-only', '-z', 'HEAD'], cwd);
-  const at = Math.floor(from / 1000);
-  const moves = headMoves(cwd);
-  const made = new Set(moves.filter(([, , time, action]) => Number(time) >= at && MADE_HERE.test(action)).map(([, hash]) => hash));
-  const bases = moves.filter(([, hash, , action]) => REBASE_BASE.test(action) && !made.has(hash)).map(([, hash]) => hash);
-  const commits = gitList(['log', '--no-merges', '--format=%H %at', `--since=@${at}`, `${since}..HEAD`, '--not', ...new Set(bases)], cwd)
-    .map((line) => line.split(' '))
-    .filter(([, authored]) => !written || Number(authored) >= at)
-    .map(([hash]) => hash);
-  const own = commits.length ? gitList(['log', '--no-walk', '--name-only', '--format=', '-z', ...commits], cwd) : [];
-  return [...new Set([...uncommitted, ...own, ...state.untracked])];
-}
-
-// Of these files, the ones a branch update after `from` (ms) did not bring: a file that is now
-// the same as in what was merged, or in what the branch was put onto, is not in its diff.
-// A rebase onto a commit the branch already had (a squash of a fixup) brings nothing.
-export function notBrought(state, files, from) {
-  const at = Math.floor(from / 1000);
-  const moves = headMoves(state.top);
-  const recent = moves.filter(([, , time]) => Number(time) >= at);
-  if (!recent.length) return files;
-  const had = (hash, index) => gitOut(['merge-base', '--is-ancestor', hash, String(moves[index + 1]?.[1])], state.top) !== null;
-  const tips = recent.filter(([, hash, , action], index) => /: Fast-forward$/.test(action) || (REBASE_BASE.test(action) && !had(hash, index))).map(([, hash]) => hash);
-  const merged = gitList(['log', '--no-walk', '--merges', '--format=%P', ...recent.map(([, hash]) => hash)], state.top).flatMap((parents) => parents.split(' ').slice(1));
-  let left = files;
-  for (const tip of new Set([...tips, ...merged])) {
-    const theirs = new Map(gitList(['ls-tree', '-r', '-z', tip], state.top).map((entry) => [entry.slice(entry.indexOf('\t') + 1), entry.split(/[ \t]/)[2]]));
-    left = left.filter((file) => theirs.get(file) !== state.blobs.get(file));
-  }
-  return left;
 }
 
 export function onlyDocs(files) {
@@ -301,7 +253,7 @@ export function readState(state, name) {
 // The name a session keeps its state under.
 export const sessionKey = (id) => `session-${String(id || '').replace(/[^A-Za-z0-9_-]/g, '_')}`;
 
-// What the tree was like when the session first met it: the stop hook counts from here.
+// What the tree was like when the session first met it.
 // Returns the folder of the state, or null when there is nowhere to keep it.
 export function markStart(state, session) {
   const dir = harnessDir(state);
@@ -313,9 +265,8 @@ export function markStart(state, session) {
 }
 
 // The repositories a session edits: the guard notes each on the first edit there, before the
-// edit is made, whatever folder the session or its subagent runs in. The stop hook then looks
-// at every one, not only at the folder it is called in: a lead sits in one worktree while the
-// code is written in another. The list lives where a sandboxed session can write as well.
+// edit is made, whatever folder the session or its subagent runs in. Review cards can name
+// several such trees. The list lives where a sandboxed session can write as well.
 const treesFile = (session, env) => path.join(env.HARNESS_HOME || sharedTmp(), 'trees', sessionKey(session));
 const MONTH = 30 * 24 * 3600 * 1000;
 
@@ -375,7 +326,7 @@ export function noteTrees(session, cwd, files, env = process.env) {
       known.push(info.top);
     }
   } catch {
-    // the list is a convenience of the stop hook: an edit never waits for it
+    // an edit never waits for the list
   }
 }
 
@@ -434,7 +385,7 @@ export function namedTrees(text, trees) {
 
 // Remembers what the reviewer was given: the content of every file of the tree at that moment.
 // The trees are the ones the first of the texts that names any speaks of, else the home one.
-export function markReviewed(session, cwd, texts, env = process.env) {
+export function markReviewed(session, cwd, texts, suffix = 'reviewed', env = process.env) {
   if (!session) return;
   try {
     const home = [repoInfo(cwd)?.top].filter(Boolean);
@@ -442,10 +393,10 @@ export function markReviewed(session, cwd, texts, env = process.env) {
     const named = texts.map((text) => namedTrees(text, trees)).find((list) => list.length) || home;
     noteLines(session, ['review'], env);
     for (const state of named.map(repoState).filter(Boolean)) {
-      fs.writeFileSync(path.join(harnessDir(state), `${sessionKey(session)}.reviewed`), JSON.stringify({ at: Date.now(), blobs: [...state.blobs] }));
+      fs.writeFileSync(path.join(harnessDir(state), `${sessionKey(session)}.${suffix}`), JSON.stringify({ at: Date.now(), blobs: [...state.blobs] }));
     }
   } catch {
-    // nowhere to keep the mark: one start of the reviewer covers the session, as before
+    // the edit may continue, but a missing review will need to be repeated before a push
   }
 }
 
@@ -486,25 +437,6 @@ export function alive(pid) {
   } catch (error) {
     return error.code === 'EPERM';
   }
-}
-
-// A verify that is running right now at the root of this repository: a mark of its own for
-// every run, `verify.running.<pid>`, in the state folders. A mark left by a process that is
-// gone, or made before the machine was started, says nothing.
-export function verifyRunning(state) {
-  const started = bootTime() - 1000;
-  return stateDirs(state).some((dir) => {
-    let names = [];
-    try {
-      names = fs.readdirSync(dir);
-    } catch {
-      // no such folder
-    }
-    return names.some((name) => {
-      const pid = /^verify\.running\.(\d+)$/.exec(name)?.[1];
-      return pid && alive(Number(pid)) && fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.mtimeMs >= started;
-    });
-  });
 }
 
 export function verifyCommand() {

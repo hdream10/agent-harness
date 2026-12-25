@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, describe, test } from 'node:test';
 import { decide } from '../plugin/hooks/guard.mjs';
-import { agentMarkers, baseEnv, cleanup, commit, commitOk, git, hooksDir, newDir, newRemotePair, newRepo, rebaseFeature, remove, write } from './helpers.mjs';
+import { agentMarkers, baseEnv, cleanup, commit, commitOk, git, hooksDir, newDir, newRemotePair, newRepo, rebaseFeature, remove, tmpRoot, write } from './helpers.mjs';
 
 after(cleanup);
 
@@ -23,6 +23,20 @@ function passed(res) {
 
 const push = (repo, env = agent, ...refs) => git(repo, ['push', '-q', 'origin', ...(refs.length ? refs : ['HEAD'])], env);
 const onServer = (repo) => git(repo, ['ls-remote', 'origin']).stdout;
+
+function runVerify(repo, ...args) {
+  return spawnSync(process.execPath, [fileURLToPath(new URL('../plugin/scripts/verify.mjs', import.meta.url)), ...args], {
+    cwd: repo, env: { ...baseEnv, ...agent }, encoding: 'utf8',
+  });
+}
+
+// Give the fixture a real check, including when it has no package manager.
+function verify(repo, command = 'git diff --check') {
+  write(repo, '.git/harness/verify', `check: ${command}\n`);
+  const res = runVerify(repo);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /verify: ПРОЙДЕН/);
+}
 
 // An agent session is stopped and nothing on the server has moved.
 function refused(repo, rule, { env = agent, refs = [] } = {}) {
@@ -129,6 +143,7 @@ describe('tests rule', () => {
     commitOk(repo, 'feat: a');
     refused(repo, 'tests', { refs: ['feature/clean', 'feature/x'] });
     refused(repo, 'tests', { refs: ['feature/x', 'feature/clean'] });
+    verify(repo);
     passed(push(repo, agent, 'feature/clean'));
   });
 
@@ -155,6 +170,7 @@ describe('tests rule', () => {
       write(repo, file, second + first);
       commitOk(repo, 'test: reorder groups', agent);
 
+      verify(repo);
       passed(push(repo));
     });
 
@@ -176,6 +192,7 @@ describe('tests rule', () => {
         write(repo, file, suite('new'));
         commitOk(repo, 'test: clarify skip reason', agent);
 
+        verify(repo);
         passed(push(repo));
       });
     }
@@ -214,6 +231,7 @@ describe('tests rule', () => {
         write(repo, file, suite('new', true));
         commitOk(repo, 'test: clarify skip reason', agent);
 
+        verify(repo);
         passed(push(repo));
       });
 
@@ -233,6 +251,7 @@ describe('tests rule', () => {
       write(repo, file, twoTests + pending);
       commitOk(repo, 'test: reorder cases', agent);
 
+      verify(repo);
       passed(push(repo));
     });
 
@@ -270,6 +289,7 @@ describe('tests rule', () => {
       const lines = twoTests.split('\n');
       write(repo, 'src/sub.test.ts', `${lines[0]}\n${lines[2]}\n`);
       passed(commit(repo, 'refactor: put it here', agent));
+      verify(repo);
       passed(push(repo));
     });
 
@@ -286,6 +306,7 @@ describe('tests rule', () => {
       const { repo } = workBranch({ 'src/math.test.ts': twoTests, 'src/own.test.ts': oneTest }, { pushed: true });
       write(repo, 'src/own.test.ts', twoTests);
       passed(commit(repo, 'test: own', agent));
+      verify(repo);
       passed(push(repo));
       write(repo, 'src/own.test.ts', oneTest);
       passed(commit(repo, 'test: no own', agent));
@@ -299,6 +320,7 @@ describe('tests rule', () => {
       noticed(push(repo, {}));
       write(repo, 'a.txt', 'a\n');
       passed(commit(repo, 'feat: a', agent));
+      verify(repo);
       passed(push(repo));
     });
 
@@ -308,6 +330,7 @@ describe('tests rule', () => {
       const ours = `${oneTest}// ours\n`;
       write(repo, file, ours);
       commitOk(repo, 'test: note');
+      verify(repo);
       passed(push(repo));
       mainMovesOn(repo, () => write(repo, file, twoTests));
       assert.equal(git(repo, ['merge', '-q', 'main'], agent).status, 1);
@@ -317,6 +340,7 @@ describe('tests rule', () => {
       assert.ok(refused(repo, 'tests').stderr.includes(file));
       write(repo, file, `${twoTests}// ours\n`);
       passed(commit(repo, 'test: restore coverage', agent));
+      verify(repo);
       passed(push(repo));
     });
 
@@ -336,6 +360,7 @@ describe('tests rule', () => {
         assert.doesNotMatch(stderr, /src\/math\.test\.ts/);
         // without its own removal the same merge leaves freely
         passed(git(repo, ['reset', '-q', '--hard', 'HEAD~1'], agent));
+        verify(repo);
         passed(push(repo));
       });
 
@@ -434,6 +459,7 @@ describe('tests rule', () => {
         const repo = conflict({ pushed });
         passed(commit(repo, 'merge: main', agent));
         assert.equal(git(repo, ['rev-list', '--count', '--merges', 'HEAD']).stdout.trim(), '1');
+        verify(repo);
         passed(push(repo));
         assert.deepEqual(fs.readdirSync(path.join(repo, '.git')).filter((file) => file.includes('harness-merge')), []);
       });
@@ -443,6 +469,7 @@ describe('tests rule', () => {
       const repo = conflict();
       write(repo, 'src/clash.test.ts', tests('one', 'two, both', 'three'));
       passed(commit(repo, 'merge: main', agent));
+      verify(repo);
       passed(push(repo));
     });
 
@@ -475,6 +502,7 @@ describe('tests rule', () => {
       refused(repo, 'protected');
       write(repo, '.github/workflows/ci.yml', 'on: workflow_dispatch\n');
       passed(commit(repo, 'ci: as it was', agent));
+      verify(repo);
       passed(push(repo));
     });
 
@@ -531,6 +559,7 @@ describe('tests rule', () => {
     const { repo } = workBranch();
     write(repo, 'src/math.test.ts', twoTests.replace('toBe(2)', 'toEqual(2)'));
     passed(commit(repo));
+    verify(repo);
     passed(push(repo));
   });
 
@@ -540,6 +569,7 @@ describe('tests rule', () => {
     write(repo, 'src/math.test.ts', `${lines[0]}\n${lines[1]}\n`);
     write(repo, 'src/sub.test.ts', `${lines[0]}\n${lines[2]}\n`);
     passed(commit(repo));
+    verify(repo);
     passed(push(repo));
   });
 
@@ -548,6 +578,7 @@ describe('tests rule', () => {
     const { repo } = workBranch({ 'e2e/open.spec.ts': spec });
     write(repo, 'e2e/open.spec.ts', spec.replace("test.use({ locale: 'ru' });\n", '').replace("  await test.step('go', async () => {});\n", ''));
     passed(commit(repo));
+    verify(repo);
     passed(push(repo));
   });
 
@@ -556,12 +587,14 @@ describe('tests rule', () => {
     remove(repo, 'src/math.test.ts');
     passed(commit(repo, 'test: drop obsolete', agent));
     refused(repo, 'tests');
+    verify(repo);
     passed(push(repo, { ...agent, HARNESS_ALLOW: 'tests' }));
 
     remove(repo, 'src/other.test.ts');
     passed(commit(repo, 'test: drop other', agent));
     refused(repo, 'tests');
     git(repo, ['config', '--add', 'harness.allow', 'tests']);
+    verify(repo);
     passed(push(repo));
   });
 });
@@ -610,6 +643,7 @@ describe('what is already on the server', () => {
     const repo = neverFetched();
     write(repo, 'a.txt', 'a\n');
     passed(commit(repo, 'feat: a', agent));
+    verify(repo);
     passed(push(repo));
     assert.match(onServer(repo), /refs\/heads\/feature\/x/);
   });
@@ -696,6 +730,7 @@ describe('what is already on the server', () => {
       passed(git(repo, ['checkout', '-q', '-b', side, 'main']));
       write(repo, `src/${side}.test.ts`, oneTest);
       commitOk(repo, `test: ${side}`);
+      verify(repo);
       passed(push(repo));
     }
     passed(git(repo, ['checkout', '-q', 'feature/x']));
@@ -756,6 +791,7 @@ exec "${realGit}" "$@"
     assert.equal(onServer(repo), before);
     // the advice helps
     passed(git(repo, ['fetch', '-q', 'origin'], agent));
+    verify(repo);
     passed(push(repo));
   });
 
@@ -767,6 +803,7 @@ exec "${realGit}" "$@"
     passed(git(repo, ['checkout', '-q', '-b', 'feature/x']));
     write(repo, 'src/math.test.ts', twoTests);
     commitOk(repo, 'test: math');
+    verify(repo);
     passed(push(repo));
   });
 
@@ -776,6 +813,7 @@ exec "${realGit}" "$@"
     passed(git(repo, ['rm', '-rf', '-q', '.']));
     write(repo, 'index.html', '<p>docs</p>\n');
     passed(commit(repo, 'docs: pages', agent));
+    verify(repo);
     passed(push(repo));
     passed(git(repo, ['checkout', '-q', '--orphan', 'drafts']));
     write(repo, 'src/new.test.ts', `${twoTests}${call('test', 'skip')}'later', () => {});\n`);
@@ -793,6 +831,150 @@ exec "${realGit}" "$@"
     refused(repo, 'tests', { refs: ['v2'] });
     passed(git(repo, ['tag', 'v3']));
     refused(repo, 'tests', { refs: ['v3'] });
+  });
+});
+
+describe('checks before publishing', () => {
+  function branch() {
+    const { repo } = newRemotePair();
+    passed(git(repo, ['checkout', '-q', '-b', 'feature/x']));
+    return repo;
+  }
+
+  function sent(repo) {
+    const head = git(repo, ['rev-parse', 'HEAD']);
+    passed(head);
+    assert.ok(onServer(repo).includes(`${head.stdout.trim()}\trefs/heads/feature/x\n`));
+  }
+
+  // Send the same events as an agent: a reviewer is called, then a push is requested.
+  function guard(repo, tool_name, tool_input, transcript_path) {
+    const input = JSON.stringify({ cwd: repo, session_id: 'publish', tool_name, tool_input, transcript_path });
+    const res = spawnSync(process.execPath, [fileURLToPath(new URL('../plugin/hooks/guard.mjs', import.meta.url))], {
+      cwd: repo, env: { ...baseEnv, ...agent, HARNESS_HOME: tmpRoot }, encoding: 'utf8', input,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stderr + res.stdout, '');
+  }
+
+  test('every attempt to publish code requires a successful verify of the outgoing tree', () => {
+    const repo = branch();
+    write(repo, 'src/a.js', 'export default 1;\n');
+    commitOk(repo, 'feat: a', agent);
+    assert.match(refused(repo, 'verify').stderr, /verify\.mjs/);
+    refused(repo, 'verify', { env: { CODEX_THREAD_ID: 'retry' } });
+    verify(repo);
+    passed(push(repo));
+    sent(repo);
+    write(repo, 'src/a.js', 'export default 2;\n');
+    commitOk(repo, 'feat: update', agent);
+    refused(repo, 'verify');
+  });
+
+  test('a failed rerun invalidates the earlier verify of the very same code', () => {
+    const repo = branch();
+    write(repo, 'a.js', '// first\n');
+    commitOk(repo, 'feat: first');
+    verify(repo, 'test ! -f .git/fail');
+    write(repo, '.git/fail', 'broken\n');
+    const failed = runVerify(repo, '--force');
+    assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+    assert.match(failed.stdout, /verify: НЕ ПРОЙДЕН/);
+    refused(repo, 'verify');
+  });
+
+  test('losing the executable bit after verify stops the push even with the same blob', () => {
+    const repo = branch();
+    const tool = path.join(repo, 'tool.sh');
+    write(repo, 'tool.sh', '#!/bin/sh\nexit 0\n');
+    fs.chmodSync(tool, 0o755);
+    commitOk(repo, 'feat: add tool');
+    verify(repo, 'test -x tool.sh');
+    fs.chmodSync(tool, 0o644);
+    commitOk(repo, 'chore: change mode');
+    const changed = git(repo, ['diff', '--raw', '--no-abbrev', 'HEAD~1', 'HEAD']);
+    passed(changed);
+    assert.match(changed.stdout, /^:100755 100644 ([a-f0-9]+) \1 M\ttool\.sh\n$/);
+    refused(repo, 'verify');
+  });
+
+  test('changing the verify command invalidates a pass even with the same commit', () => {
+    const repo = branch();
+    write(repo, 'a.js', 'export default 1;\n');
+    commitOk(repo, 'feat: first');
+    verify(repo);
+    write(repo, '.git/harness/verify', 'check: false\n');
+    refused(repo, 'verify');
+  });
+
+  test('a verified checkout cannot authorise different code, even in a batch or under a tag', () => {
+    const repo = branch();
+    write(repo, 'src/a.js', 'export default 1;\n');
+    commitOk(repo, 'feat: first');
+    passed(git(repo, ['tag', '-a', '-m', 'draft', 'draft']));
+    write(repo, 'src/a.js', 'export default 2;\n');
+    commitOk(repo, 'feat: second');
+    verify(repo);
+    const old = 'HEAD~1:refs/heads/other';
+    for (const refs of [[old], ['HEAD', old], [old, 'HEAD'], ['draft']]) refused(repo, 'verify', { refs });
+    passed(push(repo));
+    sent(repo);
+  });
+
+  test('verify before commit covers two source files and a test, with later edits left at home', () => {
+    const repo = branch();
+    for (const name of ['a.js', 'b.js', 'a.test.js']) write(repo, `src/${name}`, '// first\n');
+    verify(repo);
+    commitOk(repo, 'feat: two files', agent);
+    write(repo, 'src/b.js', '// next\n');
+    passed(push(repo, { CODEX_THREAD_ID: 'two' }));
+    sent(repo);
+  });
+
+  test('a wide change needs review even when the third file arrives in a separate commit', () => {
+    const repo = branch();
+    for (const file of ['a.js', 'b.js', 'c.js']) {
+      write(repo, file, '// new\n');
+      commitOk(repo, `feat: ${file}`, agent);
+    }
+    verify(repo);
+    refused(repo, 'review');
+    guard(repo, 'Agent', { subagent_type: 'harness:reviewer', prompt: 'Review the branch' });
+    guard(repo, 'Bash', { command: 'git push origin HEAD' });
+    passed(push(repo));
+    sent(repo);
+  });
+
+  test('a plan alone requires plan review and can then be published without verify', () => {
+    const repo = branch();
+    write(repo, 'openspec/changes/search/design.md', '# Search\n');
+    commitOk(repo, 'docs: search plan', agent);
+    refused(repo, 'plan');
+    const transcript = path.join(newDir(), 'review.jsonl');
+    const call = { type: 'tool_use', name: 'Agent', input: { subagent_type: 'harness:plan-reviewer' } };
+    fs.writeFileSync(transcript, JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { content: [call] } }) + '\n');
+    guard(repo, 'Bash', { command: 'git push origin HEAD' }, transcript);
+    passed(push(repo));
+    sent(repo);
+  });
+
+  test('ordinary documentation goes through without checks', () => {
+    const repo = branch();
+    write(repo, 'README.md', '# Text\n');
+    commitOk(repo, 'docs: text', agent);
+    passed(push(repo));
+    sent(repo);
+  });
+
+  test('a person sees missing checks but can publish code and plans', () => {
+    const repo = branch();
+    for (const file of ['a.js', 'b.js', 'c.js', 'openspec/changes/search/design.md']) write(repo, file, 'new\n');
+    commitOk(repo, 'feat: search');
+    const res = push(repo, {});
+    passed(res);
+    for (const rule of ['verify', 'review', 'plan']) assert.ok(res.stderr.includes(`внимание [${rule}]`), res.out);
+    assert.doesNotMatch(res.stderr, /ЗАПРЕТ/);
+    sent(repo);
   });
 });
 
@@ -845,6 +1027,7 @@ describe('pre-push --report', () => {
     const { repo } = workBranch({ 'src/math.test.ts': oneTest });
     write(repo, 'src/math.test.ts', `${oneTest}// ours\n`);
     commitOk(repo, 'test: note');
+    verify(repo);
     passed(push(repo));
     mainMovesOn(repo, () => write(repo, 'src/math.test.ts', twoTests));
     assert.equal(git(repo, ['merge', '-q', 'main'], agent).status, 1);
@@ -1054,6 +1237,7 @@ describe('protected rule', () => {
       commitOk(repo, 'feat: a');
       mainMovesOn(repo, () => write(repo, '.gitlab-ci.yml', 'stages: [test, deploy]\n'));
       passed(git(repo, ['merge', '-q', '--no-edit', 'main'], agent));
+      verify(repo);
       passed(push(repo));
       // the check is on: a CI change of its own on top is caught
       write(repo, '.gitlab-ci.yml', 'stages: []\n');
@@ -1090,6 +1274,7 @@ describe('protected rule', () => {
     write(repo, 'fixtures/.env', 'API_URL=\n');
     write(repo, 'deploy/notes.md', 'notes\n');
     passed(commit(repo, 'docs: notes', agent));
+    verify(repo);
     passed(push(repo));
     write(repo, 'deploy/app.yaml', 'x: 1\n');
     passed(commit(repo, 'chore: deploy', agent));
@@ -1102,6 +1287,7 @@ describe('protected rule', () => {
     const { repo } = workBranch();
     write(repo, 'src/deploy-button.tsx', 'export const DeployButton = () => null;\n');
     passed(commit(repo));
+    verify(repo);
     passed(push(repo));
   });
 });
@@ -1210,6 +1396,7 @@ describe('pre-push', () => {
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
+    verify(repo);
     passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
     blocked(git(repo, ['push', '-q', 'origin', 'feature/x:main'], agent), 'push-main');
     git(repo, ['checkout', '-q', 'main']);
@@ -1230,12 +1417,14 @@ describe('pre-push', () => {
     const { repo } = newRemotePair('main');
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
+    verify(repo);
     const plain = git(repo, ['push', '-q']);
     passed(plain);
     assert.doesNotMatch(plain.stderr, /harness/);
     write(repo, 'a.txt', 'b\n');
     git(repo, ['add', '-A']);
     passed(git(repo, ['commit', '-q', '--amend', '-m', 'feat: a2']));
+    verify(repo);
     const forced = git(repo, ['push', '-q', '--force', 'origin', 'main']);
     passed(forced);
     assert.doesNotMatch(forced.stderr, /harness/);
@@ -1256,6 +1445,7 @@ describe('pre-push', () => {
     const { repo } = newRemotePair('main');
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
+    verify(repo);
     const plain = git(repo, ['push', '-q'], agent);
     blocked(plain, 'push-main');
     assert.match(plain.stderr, /из сессии агента/);
@@ -1282,6 +1472,7 @@ describe('pre-push', () => {
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
     blocked(git(repo, ['push', '-q', 'origin', 'next'], agent), 'push-main');
+    verify(repo);
     passed(git(repo, ['push', '-q', 'origin', 'next:main'], agent));
   });
 
@@ -1312,11 +1503,13 @@ describe('pre-push', () => {
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
+    verify(repo);
     passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
     write(repo, 'a.txt', 'b\n');
     git(repo, ['add', '-A']);
     passed(git(repo, ['commit', '-q', '--amend', '-m', 'feat: a2']));
     blocked(git(repo, ['push', '-q', '--force-with-lease', 'origin', 'feature/x'], agent), 'force-push');
+    verify(repo);
     passed(git(repo, ['push', '-q', '--force', 'origin', 'feature/x'], { ...agent, HARNESS_ALLOW: 'force-push' }));
   });
 
@@ -1343,6 +1536,7 @@ describe('pre-push', () => {
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'b.txt', 'b\n');
     commitOk(repo, 'feat: b');
+    verify(repo);
     passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
   });
 
@@ -1351,6 +1545,7 @@ describe('pre-push', () => {
     git(repo, ['checkout', '-q', '-b', 'feature/x']);
     write(repo, 'a.txt', 'a\n');
     commitOk(repo, 'feat: a');
+    verify(repo);
     passed(git(repo, ['push', '-q', 'origin', 'feature/x'], agent));
     passed(git(repo, ['tag', 'v1']));
     passed(git(repo, ['push', '-q', 'origin', 'v1'], agent));

@@ -46,6 +46,20 @@ _pp_check() {
   fi
 }
 
+# Only a real ref update has both the server boundary and the exact commit to check.
+# Keep the loop in this shell: harness_block accumulates all failures of this push.
+_pp_quality() {
+  _pq_result=$(node "$HARNESS_CHECKS_DIR/../scripts/push.mjs" "$@" </dev/null 2>/dev/null) || {
+    harness_block pre-push "Не удалось проверить отправляемый коммит и ревью. Проверь установку Node.js и хуков harness."
+    return
+  }
+  while read -r _pq_rule _pq_message; do
+    [ -z "$_pq_rule" ] || harness_block "$_pq_rule" "$_pq_message"
+  done <<EOF
+$_pq_result
+EOF
+}
+
 _pp_report() {
   export GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0
   _pr_remotes=$(git remote 2>/dev/null) || return 1
@@ -85,6 +99,7 @@ harness_agent_session && _pp_agent=yes
 _pp_has_tracking=$(git for-each-ref --count=1 "refs/remotes/$_pp_remote/" 2>/dev/null)
 
 H_SERVER=
+_pp_pairs=
 
 _pp_is_zero() {
   case "$1" in
@@ -170,11 +185,19 @@ while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
     harness_block "$_pp_rule" \
       "Не удалось сравнить $_pp_local_ref с $_pp_remote и проверить тесты, CI и деплой." \
       "Обнови историю через git fetch $_pp_remote. Если сравнение по-прежнему недоступно, нужна проверка человеком."
+  else
+    _pp_pairs="$_pp_pairs $H_OLD $H_NEW"
   fi
   HARNESS_NOTICE=
 done <<EOF
 $_pp_updates
 EOF
+
+if [ -n "$_pp_pairs" ]; then
+  [ "$_pp_agent" = yes ] || HARNESS_NOTICE=yes
+  # shellcheck disable=SC2086 # pairs of Git object ids, never ref names
+  _pp_quality $_pp_pairs
+fi
 
 # The exact command is known only when the default branch is the single problem.
 [ "$HARNESS_BLOCKED" = push-main ] || _pp_hint=

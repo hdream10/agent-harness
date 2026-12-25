@@ -26,7 +26,7 @@ export const baseEnv = {
 };
 // The tests act as a person at a terminal: markers of an agent session change what the hooks allow.
 export const agentMarkers = ['AI_AGENT', 'CLAUDECODE', 'CODEX_SANDBOX', 'CODEX_THREAD_ID'];
-for (const name of ['HARNESS_ALLOW', ...agentMarkers]) delete baseEnv[name];
+for (const name of ['HARNESS_ALLOW', 'CLAUDE_CODE_SESSION_ID', ...agentMarkers]) delete baseEnv[name];
 // The usage journal must not read the real sessions of whoever runs the tests.
 for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'HARNESS_HOME']) delete baseEnv[name];
 baseEnv.HARNESS_JOURNAL = 'off';

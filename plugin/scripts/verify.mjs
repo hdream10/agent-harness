@@ -15,12 +15,11 @@
 // lint / typecheck / test scripts of package.json. A recorded "install: " line is the
 // command for --install and is not a check.
 // On success at the repository root the current state of the code is stamped as verified;
-// the Stop hook reads that stamp. The stamp does not count the documents, so an edit of a
+// pre-push reads that stamp. The stamp does not count the documents, so an edit of a
 // document alone keeps it. A state that has the stamp is not run again: verify says so and
 // exits 0, unless --force is given or the commands of the check have changed. A run that fails
 // takes the stamp of its state away. While a run from the root goes on (waiting for its turn
-// included) the state folder holds `verify.running.<pid>`: the Stop hook does not ask for a
-// verify that is already running.
+// included) the state folder holds `verify.running.<pid>`. Only a passing run earns a stamp.
 //
 // Every step takes its turn in the queue of the machine (queue.mjs): it runs at a low priority on
 // its share of the cores, and waits while the machine has no room. When the room does not come
@@ -31,23 +30,12 @@
 // git-hooks/checks/pre-push --report warns without changing the result.
 
 import { spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { harnessDir, markFailed, PLUGIN_ROOT, repoInfo, repoState, stamped, stateDirs, verifyCommand } from './lib.mjs';
+import { LOCKFILES, packageCommands, recordedCommands, stepsKey } from './verify-plan.mjs';
 import { BUSY, cpuSeconds, fullHere, lowPriority, noteShare, setPriority, shareEnv, shareOf, take, taskDir } from './queue.mjs';
 
-// By priority: a named check, then the project's own lint:ts, the bare compiler last.
-const TYPE_SCRIPTS = ['typecheck', 'type-check', 'types', 'check-types', 'check:types', 'lint:ts', 'tsc'];
-// The run CI makes goes first: it may hold a coverage threshold the plain run skips.
-const TEST_SCRIPTS = ['test:ci', 'test'];
-const LOCKFILES = [
-  ['pnpm-lock.yaml', 'pnpm'],
-  ['yarn.lock', 'yarn'],
-  ['bun.lock', 'bun'],
-  ['bun.lockb', 'bun'],
-  ['package-lock.json', 'npm'],
-];
 const INSTALL = { pnpm: 'pnpm install --frozen-lockfile', yarn: 'yarn install --frozen-lockfile', bun: 'bun install --frozen-lockfile', npm: 'npm ci' };
 // What each package manager leaves behind when an install has finished.
 const INSTALLED = ['node_modules/.yarn-integrity', 'node_modules/.yarn-state.yml', 'node_modules/.package-lock.json', 'node_modules/.modules.yaml'];
@@ -55,23 +43,6 @@ const INSTALLED = ['node_modules/.yarn-integrity', 'node_modules/.yarn-state.yml
 const BROKEN_SETUP = /Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND|does not provide an export named|command not found|: not found$|Couldn't find the node_modules state file/m;
 // A path the project maps itself ('./x', '@/x', '~/x', '#x') is its own code, not a package.
 const OWN_MODULE = /Cannot find module '(?:\.|@\/|~\/|#)/;
-
-function recordedCommands(info) {
-  if (!info) return null;
-  const file = path.join(info.commonDir, 'harness', 'verify');
-  if (!fs.existsSync(file)) return null;
-  const steps = fs
-    .readFileSync(file, 'utf8')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#'))
-    .map((line, index) => {
-      const match = /^([A-Za-z0-9_-]+):\s+(.+)$/.exec(line);
-      return match ? { label: match[1], command: match[2] } : { label: `step-${index + 1}`, command: line };
-    });
-  if (!steps.length) return null;
-  return { steps: steps.filter((step) => step.label !== 'install'), source: file, install: steps.find((step) => step.label === 'install')?.command };
-}
 
 // The nearest lockfile from the directory up to the repository root.
 function lockfile(current, top) {
@@ -135,27 +106,12 @@ function setupTrouble(dir, top, outputs) {
   return line ? `ошибка похожа на неполную установку зависимостей («${line.trim().slice(0, 160)}»)` : null;
 }
 
-// A script that other scripts call with arguments is the tool itself under a short name
-// ("tsc": "node …/bin/tsc", used as "yarn tsc -b tsconfig.lint.json"), not a check.
-function isToolAlias(scripts, name) {
-  const called = new RegExp(`\\b(?:yarn|pnpm|bun)(?:\\s+run)?\\s+${name}\\s+-|\\bnpm\\s+run\\s+${name}\\s+--\\s`);
-  return Object.entries(scripts).some(([other, body]) => other !== name && called.test(String(body)));
-}
-
 function detectedCommands(dir, top) {
   const manifestPath = path.join(dir, 'package.json');
   if (!fs.existsSync(manifestPath)) return null;
   const manifest = readManifest(dir);
   if (!manifest) return null;
-  const scripts = manifest.scripts || {};
-  const pm = packageManager(dir, top || dir);
-  const steps = [];
-  if (scripts.lint) steps.push({ label: 'lint', command: `${pm} run lint` });
-  const types = TYPE_SCRIPTS.find((name) => scripts[name] && !isToolAlias(scripts, name));
-  if (types) steps.push({ label: 'types', command: `${pm} run ${types}` });
-  const tests = TEST_SCRIPTS.find((name) => scripts[name] && !/no test specified/.test(scripts[name]));
-  if (tests) steps.push({ label: 'test', command: `${pm} run ${tests}` });
-  return steps.length ? { steps, source: manifestPath } : null;
+  return packageCommands(manifest, packageManager(dir, top || dir), manifestPath);
 }
 
 function tail(text, lines) {
@@ -198,7 +154,7 @@ function main(argv) {
   // what the step leaves running must not hold verify): the next run holds that many in the queue.
   const most = fullHere(process.env, cwd);
   // The stamp of a state counts while the commands of the check are the ones it was put for.
-  const steps = crypto.createHash('sha256').update(JSON.stringify((plan?.steps || []).map((step) => [step.label, step.command]))).digest('hex').slice(0, 16);
+  const steps = stepsKey(plan);
   const passed = (known) => {
     if (!atRoot || argv.includes('--force')) return false;
     const state = known || repoState(cwd);
@@ -351,7 +307,7 @@ function main(argv) {
   const stampDir = state && !moved ? harnessDir(state) : null;
   if (moved) console.log('verify: за время проверки файлы изменились. Проверено прежнее состояние, отметка не поставлена: запусти проверку ещё раз, когда правки закончены.');
   else if (stampDir) fs.writeFileSync(path.join(stampDir, 'verified'), `${state.code} ${steps}\n`);
-  else if (state) console.log('verify: отметку о проверке записать некуда (всё закрыто на запись). Если хук завершения спросит ещё раз, покажи этот результат.');
+  else if (state) console.log('verify: отметку о проверке записать некуда (всё закрыто на запись). Перед отправкой кода восстанови доступ на запись и запусти проверку снова.');
   if (state) warnOfPush(cwd);
   console.log(`verify: ПРОЙДЕН (${total} из ${total})${atRoot ? '' : ' — частичная проверка пакета, финальный verify запускается из корня репозитория'}`);
   return 0;

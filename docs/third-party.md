@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- |
 | [Superpowers](https://github.com/obra/superpowers) | 7.0.2, коммит `22f0b46` | MIT, © 2025 Jesse Vincent | test-driven-development: сначала падающий тест | `plugin/skills/testing/SKILL.md` |
 | | | | systematic-debugging: гипотеза и воспроизведение до фикса, стоп после трёх попыток | `plugin/skills/testing/repro-ladder.md`, `plugin/skills/flow/flows/bugfix.md`, роль `developer` |
-| | | | verification-before-completion: нет слова «готово» без свежего прогона | `plugin/skills/verify/SKILL.md`, хук `stop-verify.mjs` |
+| | | | verification-before-completion: нет слова «готово» без свежего прогона | `plugin/skills/verify/SKILL.md`, хук `pre-push` |
 | | | | receiving-code-review: проверять до исправления, отвечать доводом | `plugin/skills/external-review/SKILL.md` |
 | | | | writing-plans: план перед работой, урезан до пересказа | `plugin/skills/flow/templates/retelling.md` |
 | | | | using-superpowers: хук на старте сессии вставляет короткие правила | `plugin/hooks/session-start.mjs`, `plugin/hooks/core-rules.md` |

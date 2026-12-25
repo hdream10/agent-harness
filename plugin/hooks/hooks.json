@@ -11,11 +11,6 @@
         "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Agent|Task|SendMessage",
         "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs\"", "timeout": 15 }]
       }
-    ],
-    "Stop": [
-      {
-        "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/stop-verify.mjs\"", "timeout": 30 }]
-      }
     ]
   }
 }

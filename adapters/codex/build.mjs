@@ -173,10 +173,12 @@ function codexHooks(target) {
 }
 
 // A matcher can apply to both the adapter's commands and the user's commands.
-function selectHooks(hooks, expected, managed) {
-  const commands = new Set(Object.values(expected).flat().flatMap((group) => group.hooks.map((hook) => hook.command)));
+function selectHooks(hooks, expected, managed, target) {
   const selected = {};
   for (const [event, groups] of Object.entries(hooks)) {
+    const commands = new Set((expected[event] || []).flatMap((group) => group.hooks.map((hook) => hook.command)));
+    // Recognize the former Stop command for upgrades, uninstall and status only.
+    if (event === 'Stop') commands.add(`node "${target.runtime}/hooks/stop-verify.mjs" --host codex`);
     const kept = [];
     for (const group of groups) {
       const items = (group.hooks || []).filter((hook) => commands.has(hook.command) === managed);
@@ -195,7 +197,7 @@ function mergeHooks(target, remove = false) {
     config.hooks ||= {};
   }
   const expected = codexHooks(target);
-  config.hooks = selectHooks(config.hooks, expected, false);
+  config.hooks = selectHooks(config.hooks, expected, false, target);
   if (!remove) {
     for (const [event, groups] of Object.entries(expected)) config.hooks[event] = [...(config.hooks[event] || []), ...groups];
   }
@@ -416,7 +418,7 @@ function checkHooks(target) {
   try {
     const expected = codexHooks(target);
     const config = JSON.parse(fs.readFileSync(target.hooksFile, 'utf8'));
-    return isDeepStrictEqual(selectHooks(config.hooks, expected, true), expected);
+    return isDeepStrictEqual(selectHooks(config.hooks, expected, true, target), expected);
   } catch {
     return false;
   }

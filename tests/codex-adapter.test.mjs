@@ -65,6 +65,24 @@ describe('read-only Codex status', () => {
     assert.deepEqual(allFiles(home).map((file) => [file, fs.statSync(file).mtimeMs]), before);
   });
 
+  test('status detects an obsolete Stop hook without altering it and accepts a foreign Stop after upgrade', () => {
+    const dir = newDir('old-project');
+    const target = projectTarget(dir);
+    install(target);
+    const config = JSON.parse(read(target.hooksFile));
+    const own = { type: 'command', command: 'say done' };
+    const old = { type: 'command', command: 'node "' + target.runtime + '/hooks/stop-verify.mjs" --host codex', timeout: 30 };
+    config.hooks.Stop = [{ hooks: [own, old] }];
+    fs.writeFileSync(target.hooksFile, JSON.stringify(config));
+    const before = status(dir, '--project', dir);
+    assert.equal(before.code, 1, before.text);
+    assert.match(before.text, /Хуки: (?!OK)/);
+    assert.deepEqual(JSON.parse(read(target.hooksFile)), config);
+    install(target);
+    assert.deepEqual(JSON.parse(read(target.hooksFile)).hooks.Stop, [{ hooks: [own] }]);
+    assert.equal(status(dir, '--project', dir).code, 0);
+  });
+
   test('a damaged registry cannot orphan another profile on reinstall and uninstall', () => {
     const { home, target } = fakeUser();
     const other = userTarget({ HOME: home, CODEX_HOME: path.join(home, 'custom-profile') });
@@ -210,7 +228,7 @@ describe('generated files', () => {
 
   test('hooks point at the runtime, speak codex and cover apply_patch', () => {
     const hooks = JSON.parse(read(target.hooksFile)).hooks;
-    assert.deepEqual(Object.keys(hooks).sort(), ['PreToolUse', 'SessionStart', 'Stop']);
+    assert.deepEqual(Object.keys(hooks).sort(), ['PreToolUse', 'SessionStart']);
     assert.equal(hooks.PreToolUse[0].matcher, 'Bash|apply_patch');
     for (const groups of Object.values(hooks)) {
       for (const hook of groups[0].hooks) {
@@ -294,6 +312,20 @@ describe("the user's own files", () => {
     });
   }
 
+  for (const action of [install, uninstall]) {
+    test(`${action.name} removes the legacy harness Stop command even in a group shared with the user's hook`, () => {
+      const { target } = fakeUser();
+      install(target);
+      const config = JSON.parse(read(target.hooksFile));
+      const legacy = { type: 'command', command: `node "${target.runtime}/hooks/stop-verify.mjs" --host codex`, timeout: 30 };
+      const own = { ...legacy, command: 'node "/my/hooks/stop-verify.mjs" --host codex' };
+      config.hooks.Stop = [{ hooks: [legacy] }, { matcher: 'mine', hooks: [own, legacy] }];
+      fs.writeFileSync(target.hooksFile, JSON.stringify(config));
+      action(target);
+      assert.deepEqual(JSON.parse(read(target.hooksFile)).hooks.Stop, [{ matcher: 'mine', hooks: [own] }]);
+    });
+  }
+
   test('existing content survives install, re-install and uninstall', () => {
     const { target } = fakeUser();
     fs.mkdirSync(path.dirname(target.rulesFile), { recursive: true });
@@ -314,7 +346,7 @@ describe("the user's own files", () => {
     assert.equal(rules.match(/harness:begin/g).length, 1);
     const hooks = JSON.parse(read(target.hooksFile));
     assert.equal(hooks.version, 1);
-    assert.equal(hooks.hooks.Stop.length, 2);
+    assert.equal(hooks.hooks.Stop.length, 1);
     assert.equal(hooks.hooks.Stop[0].hooks[0].command, 'say done');
     assert.equal(hooks.hooks.PreToolUse.length, 1);
     assert.equal(read(configFile), config);
