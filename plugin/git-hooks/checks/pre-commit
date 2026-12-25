@@ -1,84 +1,27 @@
 #!/bin/sh
-# harness pre-commit: weakened tests, unexplained dependencies, protected paths, secrets.
-# Usage: pre-commit                  staged changes against HEAD (the git hook)
-#        pre-commit --range OLD NEW  an already committed range (agent-side fallback)
+# harness pre-commit: unexplained dependencies, files with secrets, secrets in the added lines.
+# Tests, CI, quality checks and deploy are free here: pre-push looks at them.
+# Usage: pre-commit    staged changes against HEAD (the git hook)
 . "$(dirname -- "$0")/lib.sh"
 harness_throwaway_repo && exit 0
 
-if [ "${1:-}" = --range ]; then
-  H_OLD=$2
-  H_NEW=$3
-elif git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+H_NEW=INDEX
+if git rev-parse -q --verify HEAD >/dev/null 2>&1; then
   H_OLD=HEAD
-  H_NEW=INDEX
 else
   H_OLD=$HARNESS_EMPTY_TREE
-  H_NEW=INDEX
 fi
 
-# Concluding a merge: what the merged branch brought is its authors' work, checked where it
-# was made. The commit answers for what it adds to the merge git would make by itself, so
-# the staged tree is compared with that merge: a side thrown away by hand is seen, a change
-# both sides made to one file is not blamed. Git before 2.38 cannot make such a tree, and an
-# octopus is not two-sided: there the commit is compared with HEAD.
-H_TESTS_EXPECTED=
-_pc_blob() { git rev-parse -q --verify "$1:$2" 2>/dev/null; }
-_pc_tests() { git show "$1:$2" 2>/dev/null | harness_count "$H_TEST_DECL"; }
-_pc_decls() { git show "$1:$2" 2>/dev/null | grep -E -e "$H_TEST_DECL" | sed 's/^[[:space:]]*//'; }
-
-# A conflicted file stands in that merge with the markers and both sides in it: nobody's
-# version, but every line of either side is there, so a line the branch brought is not new.
-# A file left as one of the sides has it is not a change of this commit; prints that side.
-# A test file taken from the branch stays compared: tests this side wrote may go with it.
-_pc_side() {
-  _ps_new=$(_pc_blob "" "$1")
-  if [ "$_ps_new" = "$(_pc_blob HEAD "$1")" ]; then
-    echo HEAD
-  elif [ "$_ps_new" = "$(_pc_blob MERGE_HEAD "$1")" ] && ! harness_is_test_file "$1"; then
-    echo MERGE_HEAD
-  fi
-}
-
-# How many tests a conflicted test file is to keep: what each side has, less what they
-# share from the base - a test both sides changed counts once, a test the branch removed is
-# not asked back. Not more than the different tests of the two sides: the same test added
-# on both is one test. Prints the number and the path.
-_pc_expected() {
-  harness_is_test_file "$1" || return 0
-  [ "$(_pc_blob "" "$1")" = "$(_pc_blob HEAD "$1")" ] && return 0
-  _pe_sum=$(($(_pc_tests HEAD "$1") + $(_pc_tests MERGE_HEAD "$1") - $(_pc_tests "$_pc_base" "$1")))
-  _pe_named=$(($({ _pc_decls HEAD "$1"; _pc_decls MERGE_HEAD "$1"; } | sort -u | wc -l)))
-  [ "$_pe_named" -lt "$_pe_sum" ] && _pe_sum=$_pe_named
-  printf '%s\t%s\n' "$_pe_sum" "$1"
-}
-
-if [ "$H_NEW" = INDEX ] && [ "$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null | wc -l)" -eq 1 ] && [ "$(wc -l <"$(git rev-parse --git-path MERGE_HEAD)")" -eq 1 ]; then
-  _pc_merge=$(git -c core.quotePath=false merge-tree --write-tree --name-only --no-messages HEAD MERGE_HEAD 2>/dev/null)
-  _pc_tree=$(printf '%s\n' "$_pc_merge" | head -n 1)
-  if git rev-parse -q --verify "$_pc_tree^{tree}" >/dev/null 2>&1; then
-    _pc_base=$(git merge-base HEAD MERGE_HEAD | head -n 1)
-    _pc_base=${_pc_base:-$HARNESS_EMPTY_TREE}
-    _pc_conflicts=$(printf '%s\n' "$_pc_merge" | sed 1d | grep -v '^$')
-    _pc_index=$(git rev-parse --git-path harness-merge-index)
-    GIT_INDEX_FILE=$_pc_index git read-tree "$_pc_tree"
-    printf '%s\n' "$_pc_conflicts" | while IFS= read -r _pc_path; do
-      _pc_from=$(_pc_side "$_pc_path")
-      [ -n "$_pc_from" ] || continue
-      GIT_INDEX_FILE=$_pc_index git update-index --force-remove -- "$_pc_path"
-      _pc_entry=$(git ls-tree --format='%(objectmode),%(objectname)' "$_pc_from" -- "$_pc_path")
-      [ -z "$_pc_entry" ] || GIT_INDEX_FILE=$_pc_index git update-index --add --cacheinfo "$_pc_entry,$_pc_path"
-    done
-    H_OLD=$(GIT_INDEX_FILE=$_pc_index git write-tree)
-    rm -f "$_pc_index"
-    H_TESTS_EXPECTED=$(printf '%s\n' "$_pc_conflicts" | while IFS= read -r _pc_path; do _pc_expected "$_pc_path"; done)
-  fi
+# Concluding a merge: the staged tree is compared with the merge git would make by itself.
+# An octopus is not two-sided: there the commit is compared with HEAD.
+if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 && [ "$(wc -l <"$(git rev-parse --git-path MERGE_HEAD)")" -eq 1 ]; then
+  harness_merge_sides HEAD MERGE_HEAD
 fi
 
 H_CHANGES=$(harness_git_diff --name-status)
 [ -n "$H_CHANGES" ] || exit 0
 
-harness_check_tests
 harness_check_deps
-harness_check_protected
+harness_check_protected secrets
 harness_check_secrets
 harness_finish

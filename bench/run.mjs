@@ -87,7 +87,10 @@ function runOnce(task, taskDir, tool, variant, index, dryRun) {
   const added = sh('git', ['-C', repo, 'worktree', 'add', '--detach', worktree, task.ref]);
   if (added.status !== 0) throw new Error(`не удалось создать worktree: ${added.stderr}`);
   try {
-    if (tool === 'codex' && variant === 'plugin') sh('node', [path.join(REPO_ROOT, 'adapters', 'codex', 'build.mjs'), '--project', worktree]);
+    if (tool === 'codex' && variant === 'plugin') {
+      const installed = sh(process.execPath, [path.join(REPO_ROOT, 'adapters', 'codex', 'build.mjs'), '--project', worktree]);
+      if (installed.status !== 0) throw new Error(`не удалось установить harness для Codex: ${installed.error || installed.stderr}`);
+    }
     const started = Date.now();
     const run = sh(agent.command, agent.args, { cwd: worktree, input: '' });
     const duration = Date.now() - started;

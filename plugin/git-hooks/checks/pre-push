@@ -1,20 +1,90 @@
 #!/bin/sh
 # harness pre-push: an agent session does not push to the remote's default branch, does not
 # force push and deletes nothing on the remote; nobody publishes commits with AI signatures.
+# What the push brings is compared as a whole with what the server has: an agent session sends
+# neither removed or switched off tests nor changes of protected paths. A person is told
+# about the tests, CI and deploy.
 # Local branches are the agent's own business: only the remote is guarded here, and a
 # repository in a directory of this machine is not the remote.
-# Usage (git hook protocol): pre-push <remote> <url>, ref updates on stdin.
+# Usage: pre-push <remote> <url>   the git hook, ref updates on stdin
+#        pre-push --report         the same warnings for the working tree, offline; never fails
+
+# Take the ref list first: git commands below may read stdin and swallow it.
+_pp_updates=
+[ "${1:-}" = --report ] || _pp_updates=$(cat)
 . "$(dirname -- "$0")/lib.sh"
 
+# Keep both the index and all new objects (including merge-tree's) outside the repository.
+# Only read existing objects through the alternate store. Never stage local secret files.
+_pp_work_tree() {
+  _pw_tmp=$(mktemp -d "${TMPDIR:-/tmp}/harness-report.XXXXXX") || return 1
+  trap 'rm -rf "$_pw_tmp"' EXIT
+  mkdir -p "$_pw_tmp/objects/info" || return 1
+  git rev-parse --path-format=absolute --git-path objects >"$_pw_tmp/objects/info/alternates" || return 1
+  cp "$(git rev-parse --git-path index)" "$_pw_tmp/index" || return 1
+  export GIT_INDEX_FILE="$_pw_tmp/index" GIT_OBJECT_DIRECTORY="$_pw_tmp/objects"
+  _pw_exclude=$(harness_protected_section secrets) || return 1
+  [ -n "$_pw_exclude" ] || return 1
+  set -- .
+  while IFS= read -r _pw_glob; do
+    set -- "$@" ":(top,exclude)$_pw_glob"
+  done <<EOF
+$_pw_exclude
+EOF
+  git -c core.splitIndex=false add -A -- "$@" >/dev/null 2>&1 || return 1
+  H_NEW=$(git write-tree 2>/dev/null)
+}
+
+_pp_check() {
+  harness_push_base "$@" || return 1
+  H_CHANGES=$(harness_git_diff --name-status) || return 1
+  [ -n "$H_CHANGES" ] || return 0
+  harness_check_tests || return 1
+  harness_check_protected gates
+  if [ "$HARNESS_NOTICE" != yes ]; then
+    harness_check_protected secrets
+  fi
+}
+
+_pp_report() {
+  export GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0
+  _pr_remotes=$(git remote 2>/dev/null) || return 1
+  [ -n "$_pr_remotes" ] || return 0
+  _pr_top=$(git rev-parse --show-toplevel) && cd "$_pr_top" || return 1
+  _pr_branch=$(git branch --show-current) || return 1
+  _pr_remote=$(git config --get "branch.$_pr_branch.pushRemote" ||
+    git config --get remote.pushDefault || git config --get "branch.$_pr_branch.remote")
+  if [ -z "$_pr_remote" ]; then
+    case "$_pr_remotes" in
+      *'
+'*) _pr_remote=origin ;;
+      *) _pr_remote=$_pr_remotes ;;
+    esac
+  fi
+  harness_server_state "$_pr_remote" offline || return 1
+  _pr_head=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || return 1
+  _pp_work_tree || return 1
+  HARNESS_NOTICE=yes
+  _pp_check "$_pr_head"
+}
+
+if [ "${1:-}" = --report ]; then
+  _pp_report || printf 'harness: тесты не с чем сравнить или не удалось проверить изменения тестов, CI и деплоя. Проверь историю и результат git fetch.\n' >&2
+  exit 0
+fi
+
+_pp_url=${2:-${1:-origin}}
 _pp_remote=${1:-origin}
-# Take the ref list first: git commands below may read stdin and swallow it.
-_pp_updates=$(cat)
 harness_local_target "${2:-}" && exit 0
-_pp_default=$(harness_default_branch "$_pp_remote")
+# If Git got a URL instead of a remote name, it passes that URL twice. Never print it.
+[ "$_pp_remote" != "${2:-}" ] || _pp_remote='remote'
+_pp_default=$(harness_default_branch "$_pp_remote" "$_pp_url")
 _pp_hint=
 _pp_agent=no
 harness_agent_session && _pp_agent=yes
 _pp_has_tracking=$(git for-each-ref --count=1 "refs/remotes/$_pp_remote/" 2>/dev/null)
+
+H_SERVER=
 
 _pp_is_zero() {
   case "$1" in
@@ -42,7 +112,7 @@ while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
       if [ "$_pp_main" = yes ]; then
         _pp_src=${_pp_local_ref#refs/heads/}
         [ "$_pp_src" = "$_pp_branch" ] || _pp_src="$_pp_src:$_pp_branch"
-        _pp_hint="git push $_pp_remote $_pp_src"
+        [ "${1:-}" = "${2:-}" ] || _pp_hint="git push $_pp_remote $_pp_src"
         harness_block push-main \
           "Push в основную ветку $_pp_remote/$_pp_branch из сессии агента запрещён." \
           "Отправь рабочую ветку и открой MR."
@@ -80,6 +150,28 @@ while read -r _pp_local_ref _pp_local_sha _pp_remote_ref _pp_remote_sha; do
         "Перепиши сообщения этих коммитов без Co-Authored-By и упоминаний ИИ."
     fi
   fi
+
+  # A deleted ref brings nothing, a tag of a file or a tree has no history to compare.
+  _pp_is_zero "$_pp_local_sha" && continue
+  if ! H_NEW=$(git rev-parse -q --verify "$_pp_local_sha^{commit}" 2>/dev/null); then
+    case "$_pp_remote_ref:$(git cat-file -t "$_pp_local_sha^{}" 2>/dev/null)" in
+      refs/tags/*:blob | refs/tags/*:tree) continue ;;
+    esac
+    H_NEW=
+  fi
+  [ -n "$H_SERVER" ] || harness_server_state "$_pp_url" || H_SERVER=error
+  _pp_there=$_pp_remote_sha
+  _pp_is_zero "$_pp_there" && _pp_there=
+  [ "$_pp_agent" = yes ] || HARNESS_NOTICE=yes
+  if [ -z "$H_NEW" ] || [ "$H_SERVER" = error ] || ! _pp_check "$H_NEW" "$_pp_there"; then
+    # With the tests rule lifted the protected paths are still to be compared.
+    _pp_rule=tests
+    harness_allowed tests && _pp_rule=protected
+    harness_block "$_pp_rule" \
+      "Не удалось сравнить $_pp_local_ref с $_pp_remote и проверить тесты, CI и деплой." \
+      "Обнови историю через git fetch $_pp_remote. Если сравнение по-прежнему недоступно, нужна проверка человеком."
+  fi
+  HARNESS_NOTICE=
 done <<EOF
 $_pp_updates
 EOF

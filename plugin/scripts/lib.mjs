@@ -30,12 +30,16 @@ export function repoInfo(cwd) {
   return { top, gitDir, commonDir: path.resolve(cwd, common) };
 }
 
-export function loadPatterns(name) {
-  return fs
-    .readFileSync(path.join(PATTERNS_DIR, name), 'utf8')
+const readPatterns = (name) => fs.readFileSync(path.join(PATTERNS_DIR, name), 'utf8');
+
+const patternLines = (text) =>
+  text
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('#'));
+
+export function loadPatterns(name) {
+  return patternLines(readPatterns(name));
 }
 
 // Rules a human switched off for this repository: git config --add harness.allow <rule>
@@ -54,13 +58,22 @@ function globToRegExp(glob) {
   return new RegExp(`^${body}$`);
 }
 
-// Same semantics as the shell `case` in git-hooks/checks/lib.sh: "*" also matches "/".
-export function protectedMatcher(cwd) {
+// Whether a path belongs to a part of protected-paths.txt: 'gates' (CI, quality checks, deploy)
+// or 'secrets'. The same rules as harness_check_protected in git-hooks/checks/lib.sh: "*" also
+// matches "/", the globs of harness.protected are gates, the exceptions work for both parts, a
+// path that is in both is a secret.
+export function protectedMatcher(cwd, section) {
   const extra = (gitOut(['config', '--get-all', 'harness.protected'], cwd) || '').split('\n').filter(Boolean);
-  const globs = [...loadPatterns('protected-paths.txt'), ...extra];
-  const deny = globs.filter((glob) => !glob.startsWith('!')).map(globToRegExp);
-  const except = globs.filter((glob) => glob.startsWith('!')).map((glob) => globToRegExp(glob.slice(1)));
-  return (relPath) => !except.some((re) => re.test(relPath)) && deny.some((re) => re.test(relPath));
+  const [gates, secrets = []] = readPatterns('protected-paths.txt').split(/^# \[secrets\]$/m).map(patternLines);
+  const matcher = (globs) => {
+    const patterns = globs.map(globToRegExp);
+    return (relPath) => patterns.some((re) => re.test(relPath));
+  };
+  const named = (globs) => matcher(globs.filter((glob) => !glob.startsWith('!')));
+  const isExcepted = matcher([...gates, ...secrets, ...extra].filter((glob) => glob.startsWith('!')).map((glob) => glob.slice(1)));
+  const isSecret = named(secrets);
+  const isGate = named([...gates, ...extra]);
+  return (relPath) => !isExcepted(relPath) && (section === 'secrets' ? isSecret(relPath) : isGate(relPath) && !isSecret(relPath));
 }
 
 // Files of a plan a plan reviewer has to see: the layout of OpenSpec, and what the
@@ -132,14 +145,19 @@ export function repoState(cwd) {
     const ids = gitList(['hash-object', '--stdin-paths'], info.top, `${onDisk.join('\n')}\n`);
     onDisk.forEach((file, index) => blobs.set(file, ids[index] || 'unreadable'));
   }
+  return { ...info, head, ...fingerprint(blobs, [...blobs.keys()]), blobs, untracked };
+}
+
+// The two fingerprints over the named files only.
+export function fingerprint(blobs, files) {
   const hash = crypto.createHash('sha256');
   const code = crypto.createHash('sha256');
-  for (const file of [...blobs.keys()].sort()) {
+  for (const file of [...files].sort()) {
     const entry = `${file}\0${blobs.get(file)}\n`;
     hash.update(entry);
     if (!DOC_FILE.test(file)) code.update(entry);
   }
-  return { ...info, head, hash: hash.digest('hex'), code: code.digest('hex'), untracked };
+  return { hash: hash.digest('hex'), code: code.digest('hex') };
 }
 
 // HEAD's log: the entries that make a commit here (a pull that rebases picks them too, a
@@ -147,6 +165,8 @@ export function repoState(cwd) {
 // address of a remote may stand in such an entry, colons and all.
 const MADE_HERE = /^(commit|cherry-pick|revert|am\b|(rebase|pull)\b[^(]*\((pick|reword|edit|squash|fixup|continue)\)|(merge|pull)\b.*: Merge made)/;
 const REBASE_BASE = /^(rebase|pull)\b[^(]*(\(start\))?: checkout /;
+// The log itself, newest first: [, hash, time in seconds, action].
+const headMoves = (cwd) => gitList(['reflog', 'show', '--date=unix', '--format=%H %gd %gs', 'HEAD'], cwd).map((entry) => /^(\S+) \S+@\{(\d+)\} (.*)$/.exec(entry)).filter(Boolean);
 
 // Files that differ between the commit `since` and the working tree, untracked included.
 // What the session itself changed: uncommitted work and the commits made after `from`
@@ -163,7 +183,7 @@ export function changedSince(state, since, cwd, from, written = false) {
   if (!Number.isFinite(from)) return [...new Set([...gitList(['diff', '--name-only', '-z', since], cwd), ...state.untracked])];
   const uncommitted = gitList(['diff', '--name-only', '-z', 'HEAD'], cwd);
   const at = Math.floor(from / 1000);
-  const moves = gitList(['reflog', 'show', '--date=unix', '--format=%H %gd %gs', 'HEAD'], cwd).map((entry) => /^(\S+) \S+@\{(\d+)\} (.*)$/.exec(entry)).filter(Boolean);
+  const moves = headMoves(cwd);
   const made = new Set(moves.filter(([, , time, action]) => Number(time) >= at && MADE_HERE.test(action)).map(([, hash]) => hash));
   const bases = moves.filter(([, hash, , action]) => REBASE_BASE.test(action) && !made.has(hash)).map(([, hash]) => hash);
   const commits = gitList(['log', '--no-merges', '--format=%H %at', `--since=@${at}`, `${since}..HEAD`, '--not', ...new Set(bases)], cwd)
@@ -172,6 +192,25 @@ export function changedSince(state, since, cwd, from, written = false) {
     .map(([hash]) => hash);
   const own = commits.length ? gitList(['log', '--no-walk', '--name-only', '--format=', '-z', ...commits], cwd) : [];
   return [...new Set([...uncommitted, ...own, ...state.untracked])];
+}
+
+// Of these files, the ones a branch update after `from` (ms) did not bring: a file that is now
+// the same as in what was merged, or in what the branch was put onto, is not in its diff.
+// A rebase onto a commit the branch already had (a squash of a fixup) brings nothing.
+export function notBrought(state, files, from) {
+  const at = Math.floor(from / 1000);
+  const moves = headMoves(state.top);
+  const recent = moves.filter(([, , time]) => Number(time) >= at);
+  if (!recent.length) return files;
+  const had = (hash, index) => gitOut(['merge-base', '--is-ancestor', hash, String(moves[index + 1]?.[1])], state.top) !== null;
+  const tips = recent.filter(([, hash, , action], index) => /: Fast-forward$/.test(action) || (REBASE_BASE.test(action) && !had(hash, index))).map(([, hash]) => hash);
+  const merged = gitList(['log', '--no-walk', '--merges', '--format=%P', ...recent.map(([, hash]) => hash)], state.top).flatMap((parents) => parents.split(' ').slice(1));
+  let left = files;
+  for (const tip of new Set([...tips, ...merged])) {
+    const theirs = new Map(gitList(['ls-tree', '-r', '-z', tip], state.top).map((entry) => [entry.slice(entry.indexOf('\t') + 1), entry.split(/[ \t]/)[2]]));
+    left = left.filter((file) => theirs.get(file) !== state.blobs.get(file));
+  }
+  return left;
 }
 
 export function onlyDocs(files) {
@@ -257,6 +296,185 @@ export function readState(state, name) {
     .map((dir) => path.join(dir, name))
     .filter((file) => fs.existsSync(file))
     .map((file) => fs.readFileSync(file, 'utf8'));
+}
+
+// The name a session keeps its state under.
+export const sessionKey = (id) => `session-${String(id || '').replace(/[^A-Za-z0-9_-]/g, '_')}`;
+
+// What the tree was like when the session first met it: the stop hook counts from here.
+// Returns the folder of the state, or null when there is nowhere to keep it.
+export function markStart(state, session) {
+  const dir = harnessDir(state);
+  /* node:coverage ignore next */ // no state folder is writable: the system refuses, a test cannot arrange it
+  if (!dir) return null;
+  const file = path.join(dir, `${sessionKey(session)}.json`);
+  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ head: state.head, hash: state.hash, at: Date.now() }));
+  return dir;
+}
+
+// The repositories a session edits: the guard notes each on the first edit there, before the
+// edit is made, whatever folder the session or its subagent runs in. The stop hook then looks
+// at every one, not only at the folder it is called in: a lead sits in one worktree while the
+// code is written in another. The list lives where a sandboxed session can write as well.
+const treesFile = (session, env) => path.join(env.HARNESS_HOME || sharedTmp(), 'trees', sessionKey(session));
+const MONTH = 30 * 24 * 3600 * 1000;
+
+export function sessionTrees(session, env = process.env) {
+  try {
+    return fs.readFileSync(treesFile(session, env), 'utf8').split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function rememberTree(session, top, env) {
+  const list = treesFile(session, env);
+  const dir = path.dirname(list);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.appendFileSync(list, `${top}\n`);
+  for (const name of fs.readdirSync(dir)) {
+    if (fs.statSync(path.join(dir, name)).mtimeMs < Date.now() - MONTH) fs.rmSync(path.join(dir, name));
+  }
+}
+
+// The closest folder up the tree from a file that holds `.git`: a repository, its worktree, a
+// submodule. The file and its folder may not exist yet. A worktree may lie inside the repository
+// it belongs to, so the path alone does not tell.
+export function nearestRepo(file) {
+  let at = path.dirname(file);
+  while (!fs.existsSync(path.join(at, '.git')) && path.dirname(at) !== at) at = path.dirname(at);
+  return fs.existsSync(path.join(at, '.git')) ? at : null;
+}
+
+// A throwaway repository, as the git hooks see it: `.git` in the temp directory and no remote.
+// An agent's scratch repository is not work to be checked. HARNESS_HOOKS_IN_TEMP=1 keeps it.
+function throwaway(top, env) {
+  if (env.HARNESS_HOOKS_IN_TEMP === '1' || gitOut(['remote'], top)) return false;
+  const real = (dir) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return null;
+    }
+  };
+  const git = real(repoInfo(top).commonDir);
+  // The temp directory of the system and `/tmp` as well: an agent is given a scratch folder there.
+  return [os.tmpdir(), '/tmp'].map(real).some((tmp) => tmp && `${git}${path.sep}`.startsWith(`${tmp}${path.sep}`));
+}
+
+export function noteTrees(session, cwd, files, env = process.env) {
+  if (!session || !files.length) return;
+  try {
+    const known = sessionTrees(session, env);
+    for (const near of new Set(files.map((file) => nearestRepo(path.resolve(cwd, file))).filter(Boolean))) {
+      const info = repoInfo(near);
+      // A worktree deleted and made again at the same path is known but has lost its start.
+      if (!info || (known.includes(info.top) && readState(info, `${sessionKey(session)}.json`).length)) continue;
+      if (throwaway(info.top, env) || !markStart(repoState(info.top), session) || known.includes(info.top)) continue;
+      rememberTree(session, info.top, env);
+      known.push(info.top);
+    }
+  } catch {
+    // the list is a convenience of the stop hook: an edit never waits for it
+  }
+}
+
+// Resolves symlinks for a path that may not exist yet (git reports real paths).
+export function realPath(file) {
+  const missing = [];
+  let current = file;
+  while (!fs.existsSync(current) && path.dirname(current) !== current) {
+    missing.unshift(path.basename(current));
+    current = path.dirname(current);
+  }
+  return path.join(fs.realpathSync(current), ...missing);
+}
+
+// What the guard saw of a session, a line each: `<ms> <file>` for an edit made by its tools,
+// `review` once a reviewer was started. No such line - the guard saw no start (Codex, a session
+// after a restart of the machine) - and the record of the session is all there is to go by.
+const editedFile = (session, env) => `${treesFile(session, env)}.edited`;
+
+function noteLines(session, lines, env) {
+  fs.mkdirSync(path.dirname(editedFile(session, env)), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(editedFile(session, env), lines.map((line) => `${line}\n`).join(''));
+}
+
+export function noteEdits(session, cwd, files, env = process.env) {
+  try {
+    const inRepos = files.map((file) => path.resolve(cwd, file)).filter(nearestRepo);
+    if (session && inRepos.length) noteLines(session, inRepos.map((file) => `${Date.now()} ${realPath(file)}`), env);
+  } catch {
+    // an edit never waits for the list
+  }
+}
+
+// { files: Map of an edited file to the time of its last edit, reviewSeen }, or null: no list.
+export function sessionEdits(session, env = process.env) {
+  try {
+    const lines = fs.readFileSync(editedFile(session, env), 'utf8').split('\n');
+    const files = new Map(lines.map((line) => /^(\d+) (.+)$/.exec(line)).filter(Boolean).map(([, at, file]) => [file, Number(at)]));
+    return { files, reviewSeen: lines.includes('review') };
+  } catch {
+    return null;
+  }
+}
+
+// The trees a text names by their paths. The longest path goes first and is taken out of the
+// text: a worktree inside a repository does not name the repository, and `<repo>-second` is
+// not `<repo>`.
+export function namedTrees(text, trees) {
+  let rest = String(text || '');
+  return [...trees].sort((a, b) => b.length - a.length).filter((top) => {
+    const before = rest;
+    rest = rest.replace(new RegExp(`(?<![\\p{L}\\p{N}_./~-])${top.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_@+~-]|\\.[\\p{L}\\p{N}_])`, 'gu'), ' ');
+    return rest !== before;
+  });
+}
+
+// Remembers what the reviewer was given: the content of every file of the tree at that moment.
+// The trees are the ones the first of the texts that names any speaks of, else the home one.
+export function markReviewed(session, cwd, texts, env = process.env) {
+  if (!session) return;
+  try {
+    const home = [repoInfo(cwd)?.top].filter(Boolean);
+    const trees = new Set([...home, ...sessionTrees(session, env)]);
+    const named = texts.map((text) => namedTrees(text, trees)).find((list) => list.length) || home;
+    noteLines(session, ['review'], env);
+    for (const state of named.map(repoState).filter(Boolean)) {
+      fs.writeFileSync(path.join(harnessDir(state), `${sessionKey(session)}.reviewed`), JSON.stringify({ at: Date.now(), blobs: [...state.blobs] }));
+    }
+  } catch {
+    // nowhere to keep the mark: one start of the reviewer covers the session, as before
+  }
+}
+
+// The card of the reviewer a message of the session goes to, or null when it goes to anybody
+// else: by the name the session gave the agent or by the id the start returned, as the record
+// of the session (Claude Code) has them.
+export function reviewerCard(to, transcript) {
+  const name = String(to || '').replace(/ \[[^\]]*\]$/, '');
+  if (!name) return null;
+  const parse = (line) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return null;
+    }
+  };
+  let lines;
+  try {
+    lines = fs.readFileSync(String(transcript), 'utf8').split('\n');
+  } catch {
+    return null;
+  }
+  const calls = lines
+    .filter((line) => line.includes('"subagent_type":"harness:reviewer"'))
+    .flatMap((line) => parse(line)?.message?.content ?? [])
+    .filter((part) => part?.type === 'tool_use' && part.input?.subagent_type === 'harness:reviewer');
+  const started = lines.filter((line) => line.includes(`"agentId":${JSON.stringify(name)}`)).map((line) => parse(line)?.message?.content?.[0]?.tool_use_id);
+  const call = calls.findLast((item) => item.input.name === name || started.includes(item.id));
+  return call ? String(call.input.prompt || '') : null;
 }
 
 // Whether a process with this id is running. A broken or empty id is nobody's.

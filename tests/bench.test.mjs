@@ -139,6 +139,31 @@ describe('bench runners with a stand-in agent', () => {
   const rows = (prefix) => fs.readFileSync(path.join(results, fs.readdirSync(results).find((name) => name.startsWith(prefix))), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
 
+  test('task bench: a failed Codex install stops before the agent, check and results', () => {
+    const task = path.join(tmp, 'broken-install');
+    const out = path.join(task, 'results');
+    fs.mkdirSync(task);
+    fs.writeFileSync(path.join(task, 'task.json'), JSON.stringify({ id: 'bad-hooks', repo: '.', ref: 'HEAD', check: 'touch "$TASK/checked"' }));
+    fs.writeFileSync(path.join(task, 'prompt.md'), 'Сделай задачу.');
+    // Stand in for git and the agent. The real adapter sees malformed project hooks.
+    fs.writeFileSync(path.join(task, 'git'), `#!/bin/sh
+case "$3 $4" in
+  "worktree add") mkdir -p "$6/.codex" && echo '{' > "$6/.codex/hooks.json" ;;
+  "worktree remove") touch "$TASK/removed" ;;
+esac
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(task, 'codex'), '#!/bin/sh\ntouch "$TASK/started"\n', { mode: 0o755 });
+    const result = bench('run.mjs', [task, '--tool', 'codex', '--variant', 'plugin'], {
+      TASK: task, TMPDIR: task, BENCH_RESULTS: out, PATH: `${task}${path.delimiter}${process.env.PATH}`,
+    });
+    assert.equal(fs.existsSync(path.join(task, 'started')), false);
+    assert.equal(fs.existsSync(path.join(task, 'checked')), false);
+    assert.ok(!fs.existsSync(out) || !fs.readdirSync(out).length);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /codex/i);
+    assert.ok(fs.existsSync(path.join(task, 'removed')));
+  });
+
   test('task bench: a worktree per run, hidden tests copied in, the check decides', () => {
     const repo = path.join(tmp, 'task-repo');
     fs.mkdirSync(repo);

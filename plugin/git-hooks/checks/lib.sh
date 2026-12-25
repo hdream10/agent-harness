@@ -8,6 +8,9 @@ export LC_ALL
 
 HARNESS_FAILED=0
 HARNESS_BLOCKED=
+# "yes": violations are only told, nothing is stopped. A check sets it itself; what the
+# environment says does not count, or an agent would switch the blocks off with it.
+HARNESS_NOTICE=
 HARNESS_CHECKS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 HARNESS_PATTERNS_DIR="$HARNESS_CHECKS_DIR/../patterns"
 HARNESS_EMPTY_TREE=$(git hash-object -t tree /dev/null)
@@ -59,7 +62,7 @@ harness_allowed() {
   git config --get-all harness.allow 2>/dev/null | _harness_listed "$1"
 }
 
-# harness_block <rule> <line>...
+# harness_block <rule> <fact>... [-- <what the agent does next>...]
 harness_block() {
   _hb_rule=$1
   shift
@@ -67,17 +70,23 @@ harness_block() {
     printf 'harness: [%s] нарушение есть, но правило снято человеком (HARNESS_ALLOW или harness.allow)\n' "$_hb_rule" >&2
     return 0
   fi
-  HARNESS_FAILED=1
-  case " $HARNESS_BLOCKED " in
-    *" $_hb_rule "*) ;;
-    *) HARNESS_BLOCKED="${HARNESS_BLOCKED:+$HARNESS_BLOCKED }$_hb_rule" ;;
-  esac
-  {
-    printf '\nharness: ЗАПРЕТ [%s]\n' "$_hb_rule"
-    for _hb_line in "$@"; do
-      printf '  %s\n' "$_hb_line"
-    done
-  } >&2
+  if [ "$HARNESS_NOTICE" = yes ]; then
+    printf '\nharness: внимание [%s]\n' "$_hb_rule" >&2
+  else
+    HARNESS_FAILED=1
+    case " $HARNESS_BLOCKED " in
+      *" $_hb_rule "*) ;;
+      *) HARNESS_BLOCKED="${HARNESS_BLOCKED:+$HARNESS_BLOCKED }$_hb_rule" ;;
+    esac
+    printf '\nharness: ЗАПРЕТ [%s]\n' "$_hb_rule" >&2
+  fi
+  for _hb_line in "$@"; do
+    if [ "$_hb_line" = -- ]; then
+      [ "$HARNESS_NOTICE" = yes ] && return 0
+      continue
+    fi
+    printf '  %s\n' "$_hb_line" >&2
+  done
 }
 
 # harness_finish [<command>]: ends the hook. After a block it prints what a human runs
@@ -94,7 +103,7 @@ harness_finish() {
 }
 
 # --- diff source -------------------------------------------------------------
-# H_OLD is a commit or the empty tree, H_NEW is a commit or the word INDEX.
+# H_OLD is a commit or a tree, H_NEW is a commit, a tree or the word INDEX.
 
 harness_git_diff() {
   if [ "$H_NEW" = INDEX ]; then
@@ -120,16 +129,169 @@ harness_added_lines() {
   harness_git_diff -U0 -- "$1" | grep '^+' | grep -v '^+++ '
 }
 
-harness_removed_lines() {
-  harness_git_diff -U0 -- "$1" | grep '^-' | grep -v '^--- '
-}
-
 harness_count() {
   grep -cE -e "$1" || true
 }
 
 harness_patterns() {
   grep -vE '^[[:space:]]*(#|$)' "$HARNESS_PATTERNS_DIR/$1"
+}
+
+# --- two sides of a merge ------------------------------------------------------
+# What a merged branch brought is its authors' work, checked where it was made. The one who
+# merges answers for what differs from the merge git would make by itself: a side thrown away
+# by hand is seen, a change both sides made to one file is not blamed.
+
+_hm_blob() {
+  if [ "$1" = INDEX ]; then
+    git rev-parse -q --verify ":$2" 2>/dev/null
+  else
+    git rev-parse -q --verify "$1:$2" 2>/dev/null
+  fi
+}
+_hm_tests() { git show "$1:$2" 2>/dev/null | harness_count "$H_TEST_DECL"; }
+_hm_decls() { git show "$1:$2" 2>/dev/null | grep -E -e "$H_TEST_DECL" | sed 's/^[[:space:]]*//'; }
+
+# A conflicted file stands in that merge with the markers and both sides in it: nobody's
+# version, but every line of either side is there, so a line the branch brought is not new.
+# A file left as one of the sides has it is not a change of this work; prints that side.
+# A test file stays compared even when our version was taken whole: it can lose tests
+# added on the other side. Keep the old add/add rule for independently created files.
+_hm_side() {
+  _hs_new=$(_hm_blob "$H_NEW" "$1")
+  if [ "$_hs_new" = "$(_hm_blob "$_hm_ours" "$1")" ]; then
+    if [ "$H_NEW" != INDEX ] && harness_is_test_file "$1" && _hm_blob "$_hm_base" "$1" >/dev/null; then
+      return 0
+    fi
+    printf '%s\n' "$_hm_ours"
+  elif [ "$_hs_new" = "$(_hm_blob "$_hm_theirs" "$1")" ] && ! harness_is_test_file "$1"; then
+    printf '%s\n' "$_hm_theirs"
+  fi
+}
+
+# harness_merge_sides <ours> <theirs>: H_OLD becomes the tree of their merge, H_CONFLICTS its
+# conflicted files. Fails and leaves H_OLD alone when git cannot make such a tree (before 2.38).
+harness_merge_sides() {
+  _hm_ours=$1
+  _hm_theirs=$2
+  _hm_base=$(git merge-base --all "$1" "$2") || return 1
+  [ "$(printf '%s\n' "$_hm_base" | grep -c .)" -eq 1 ] || return 1
+  _hm_merge=$(git -c core.quotePath=false merge-tree --write-tree --name-only --no-messages "$1" "$2" 2>/dev/null)
+  _hm_status=$?
+  [ "$_hm_status" -le 1 ] || return 1
+  _hm_tree=$(printf '%s\n' "$_hm_merge" | head -n 1)
+  git rev-parse -q --verify "$_hm_tree^{tree}" >/dev/null 2>&1 || return 1
+  H_CONFLICTS=$(printf '%s\n' "$_hm_merge" | sed 1d | grep -v '^$')
+  if [ "$_hm_status" -eq 1 ]; then
+    [ -n "$H_CONFLICTS" ] || return 1
+    _hm_tree=$(_hm_resolve_conflicts) || return 1
+  fi
+  H_OLD=$_hm_tree
+}
+
+_hm_resolve_conflicts() {
+  _hm_index=$(git rev-parse --git-path index) || return 1
+  _hm_index="$_hm_index.harness-merge.$$"
+  trap 'rm -f "$_hm_index" "$_hm_index.lock"' EXIT
+  GIT_INDEX_FILE=$_hm_index git read-tree "$_hm_tree" || return 1
+  while IFS= read -r _hm_path; do
+    _hm_from=$(_hm_side "$_hm_path")
+    [ -n "$_hm_from" ] || continue
+    GIT_INDEX_FILE=$_hm_index git update-index --force-remove -- "$_hm_path" || return 1
+    _hm_entry=$(git --literal-pathspecs ls-tree --format='%(objectmode),%(objectname)' "$_hm_from" -- "$_hm_path") || return 1
+    [ -z "$_hm_entry" ] || GIT_INDEX_FILE=$_hm_index git update-index --add --cacheinfo "$_hm_entry,$_hm_path" || return 1
+  done <<EOF
+$H_CONFLICTS
+EOF
+  GIT_INDEX_FILE=$_hm_index git write-tree
+}
+
+# How many tests every conflicted test file is to keep, after harness_merge_sides: what each
+# side has, less what they share from the base - a test both sides changed counts once, a test
+# the branch removed is not asked back. Not more than the different tests of the two sides:
+# the same test added on both is one test. Prints the number and the path.
+harness_expected_tests() {
+  while IFS= read -r _he_path; do
+    [ -n "$_he_path" ] || continue
+    harness_is_test_file "$_he_path" || continue
+    _he_sum=$(($(_hm_tests "$_hm_ours" "$_he_path") + $(_hm_tests "$_hm_theirs" "$_he_path") - $(_hm_tests "$_hm_base" "$_he_path")))
+    _he_named=$(($({ _hm_decls "$_hm_ours" "$_he_path"; _hm_decls "$_hm_theirs" "$_he_path"; } | sort -u | wc -l)))
+    [ "$_he_named" -lt "$_he_sum" ] && _he_sum=$_he_named
+    printf '%s\t%s\n' "$_he_sum" "$_he_path"
+  done <<EOF
+$H_CONFLICTS
+EOF
+}
+
+# --- what the server already has -----------------------------------------------
+
+# harness_server_state <remote> [offline]: only this server's branches count.
+#   known    its heads are here (tracking refs only for an offline report)
+#   empty    it has no branches
+#   partial  some heads are unknown: H_SERVER_SHAS holds only the ones available here
+harness_server_state() {
+  H_SERVER=partial
+  H_SERVER_SHAS=
+  if [ "${2:-}" = offline ]; then
+    H_SERVER_SHAS=$(git for-each-ref --format='%(objectname)' "refs/remotes/$1/" 2>/dev/null) || return 1
+    [ -z "$H_SERVER_SHAS" ] || H_SERVER=known
+    return 0
+  fi
+  # A tracking ref may still exist here after the branch was deleted on the server.
+  _ss_heads=$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads -- "$1" 2>/dev/null </dev/null) || return 1
+  if [ -z "$_ss_heads" ]; then
+    H_SERVER=empty
+    return 0
+  fi
+  _ss_objects=$(printf '%s\n' "$_ss_heads" | cut -f 1 | git cat-file --batch-check 2>/dev/null) || return 1
+  H_SERVER_SHAS=$(printf '%s\n' "$_ss_objects" | awk '$2 == "commit" { print $1 }')
+  if [ "$H_SERVER_SHAS" = "$(printf '%s\n' "$_ss_heads" | cut -f 1)" ]; then
+    H_SERVER=known
+  fi
+}
+
+# harness_push_base <commit> [<what the pushed ref holds on the server>]: sets H_OLD, what the
+# work up to <commit> is compared with, and H_TESTS_EXPECTED. H_NEW and H_SERVER are set before.
+# The work is everything the server does not have, so it starts at the edge of what the server
+# has. The edge is one commit, or two when the main branch was merged into a branch already
+# on the server: there the start is the merge of the two, so that what others did on the main
+# branch is not blamed on this work. Fails when the start cannot be found.
+harness_push_base() {
+  H_TESTS_EXPECTED=
+  _pb_there=
+  if [ -n "${2:-}" ]; then
+    _pb_there=$(git rev-parse -q --verify "$2^{commit}" 2>/dev/null) || return 1
+  fi
+  _pb_list=$(printf '%s\n' "$_pb_there" "$H_SERVER_SHAS" | sed -n 's/^./^&/p' |
+    git rev-list --boundary --stdin "$1" 2>/dev/null) || return 1
+  if [ "$(printf '%s\n' "$_pb_list" | grep -c '^[^-]')" -eq 0 ]; then
+    H_OLD=$1
+    return 0
+  fi
+  # An unfetched head may have a closer boundary than any known branch,
+  # including the one being updated. An older boundary can hide a lost test.
+  [ "$H_SERVER" != partial ] || return 1
+  _pb_tips=$(printf '%s\n' "$_pb_list" | sed -n 's/^-//p')
+  if [ -z "$_pb_tips" ]; then
+    H_OLD=$HARNESS_EMPTY_TREE
+    return 0
+  fi
+  # shellcheck disable=SC2086 # a list of commits
+  _pb_tips=$(git merge-base --independent $_pb_tips) || return 1
+  _pb_count=$(printf '%s\n' "$_pb_tips" | grep -c .)
+  if [ "$_pb_count" -eq 1 ]; then
+    H_OLD=$_pb_tips
+    return 0
+  fi
+  [ "$_pb_count" -eq 2 ] || return 1
+  # This side is what the pushed ref holds, or else what the branch grew from.
+  _pb_ours=$(printf '%s\n' "$_pb_tips" | grep -xF -e "${_pb_there:-none}")
+  if [ -z "$_pb_ours" ]; then
+    _pb_line=$(git rev-list --first-parent "$1") || return 1
+    _pb_ours=$(printf '%s\n' "$_pb_line" | grep -xF -e "$_pb_tips") || return 1
+  fi
+  harness_merge_sides "$_pb_ours" "$(printf '%s\n' "$_pb_tips" | grep -vxF -e "$_pb_ours")" || return 1
+  H_TESTS_EXPECTED=$(harness_expected_tests)
 }
 
 # --- tests: count must not drop, no new skip/only ------------------------------
@@ -164,6 +326,120 @@ H_TEST_WEAK="$H_TEST_WEAK"'|\[Ignore[](]'
 H_TEST_WEAK="$H_TEST_WEAK"'|(^|[^[:alnum:]_])t\.Skip(f|Now)?\('
 H_TEST_WEAK="$H_TEST_WEAK"'|#\[ignore'
 
+# Match each marker to the test it applies to. A move within the file cancels
+# out, but enabling one test cannot pay for switching off a different one.
+harness_new_test_markers() {
+  _tm_old=$(printf '%s\n' "$_ct_before" | wc -l)
+  printf '%s\n' "$_ct_before" "$_ct_after" | weak="$H_TEST_WEAK" awk -v old="$_tm_old" '
+    function record(key) { delta[groups[depth] SUBSEP key] += side }
+    function flush(declaration) {
+      while (count > 0) record(pending[count--] declaration)
+    }
+    # Quoted strings are one token even if they contain commas or brackets.
+    function scan(text) {
+      return match(text, /[][{},()]|"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047|`([^`\\]|\\.)*`|\/\/|#/)
+    }
+    # Read a JS title or a whole pytest decorator, never crossing into the
+    # next snapshot. Only a top-level reason is explanatory, not a condition.
+    function header(text, open, py,    name, arg, args, token, level) {
+      name = substr(text, 1, open - 1)
+      sub(/[[:space:]]+$/, "", name)
+      text = substr(text, open + 1)
+      for (;;) {
+        if (!scan(text)) {
+          arg = arg text
+          if ((side < 0 && NR >= old) || (getline text) <= 0) return name "(" args arg
+          sub(/^[[:space:]]+/, "", text)
+          continue
+        }
+        arg = arg substr(text, 1, RSTART - 1)
+        token = substr(text, RSTART, RLENGTH)
+        text = substr(text, RSTART + RLENGTH)
+        if (token == (py ? "#" : "//")) {
+          text = ""
+          continue
+        }
+        if (!level && (token == "," || token == ")")) {
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", arg)
+          if (!py) return name "(" arg token text
+          if (arg != "" && name !~ /skip$/ && arg !~ /^reason[[:space:]]*=[^=]/)
+            args = args (args == "" ? "" : ",") arg
+          if (token == ")") return name (args == "" ? "" : "(" args ")")
+          arg = ""
+          continue
+        }
+        if (index("([{", token)) level++
+        if (index(")]}", token)) level--
+        arg = arg token
+      }
+    }
+    function title(line) {
+      if (match(line, /"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047|`([^`\\]|\\.)*`/))
+        return substr(line, 1, RSTART + RLENGTH - 1)
+      return line
+    }
+    # Follow nested suite calls up to each marker, ignoring parentheses in titles.
+    function advance(text,    token, call) {
+      while (scan(text)) {
+        call = substr(text, 1, RSTART - 1)
+        token = substr(text, RSTART, RLENGTH)
+        text = substr(text, RSTART + RLENGTH)
+        if (token == "//") break
+        if (token == "(") {
+          groups[depth + 1] = groups[depth]
+          depth++
+          if (call ~ /(^|[^[:alnum:]_])[xf]?(describe|context|suite)(\.[[:alnum:]_]+)*[[:space:]]*$/)
+            groups[depth] = groups[depth] SUBSEP title(text)
+        } else if (token == ")" && depth) depth--
+      }
+    }
+    BEGIN { side = -1; depth = 0 }
+    NR == old + 1 {
+      flush("")
+      owner = ""
+      depth = 0
+      side = 1
+    }
+    {
+      sub(/^[[:space:]]+/, "")
+      if ($0 == "") next
+      if (match($0, /^@(pytest\.mark\.)?(skip|skipif|xfail)[[:space:]]*\(/))
+        $0 = header($0, RLENGTH, 1)
+      else if (match($0, /^[xf]?(describe|context|suite|it|test|specify)(\.[[:alnum:]_]+)*[[:space:]]*\(/))
+        $0 = header($0, RLENGTH, 0)
+      if (count && !/^(@|#|\[|\/\/)/) flush(title($0))
+      if (/^((async[[:space:]]+)?def[[:space:]]+test_|func[[:space:]]+(Test|Benchmark|Fuzz))/) owner = $0
+      line = $0
+      start = 1
+      while (match(line, ENVIRON["weak"])) {
+        key = substr(line, RSTART)
+        sub(/^[^[:alnum:]_@#\[]/, "", key)
+        line = substr(line, RSTART + RLENGTH - 1)
+        at = length($0) - length(key) + 1
+        advance(substr($0, start, at - start))
+        start = at
+        if (key ~ /^(pytest\.|t\.Skip)/) {
+          record(owner SUBSEP key)
+        } else if (key ~ /^(@|#|\[)/ || key ~ /\([[:space:]]*$/) {
+          # Decorators, attributes and calls with the title on the next line.
+          pending[++count] = key
+        } else {
+          record(title(key))
+        }
+      }
+      advance(substr($0, start))
+    }
+    END {
+      flush("")
+      for (key in delta) if (delta[key] > 0) added += delta[key]
+      print added + 0
+    }
+  '
+}
+
+# What an agent does with a change that only a human sends to the server.
+H_LEAVE_TO_HUMAN='Если так и задумано, на сервер это отправляет человек: закончи работу локально и назови это в отчёте.'
+
 harness_check_tests() {
   _ct_old=0
   _ct_new=0
@@ -173,18 +449,21 @@ harness_check_tests() {
   while IFS='	' read -r _ct_status _ct_path; do
     [ -n "$_ct_path" ] || continue
     harness_is_test_file "$_ct_path" || continue
-    _ct_o=$(harness_show_old "$_ct_path" | harness_count "$H_TEST_DECL")
-    # a file with a conflict in a merge: pre-commit says how many tests it is to keep
+    _ct_before=
+    _ct_after=
+    [ "$_ct_status" = A ] || _ct_before=$(harness_show_old "$_ct_path") || return 1
+    [ "$_ct_status" = D ] || _ct_after=$(harness_show_new "$_ct_path") || return 1
+    _ct_o=$(printf '%s\n' "$_ct_before" | harness_count "$H_TEST_DECL")
+    # a file with a conflict in a merge: harness_push_base says how many tests it is to keep
     _ct_e=$(printf '%s\n' "${H_TESTS_EXPECTED:-}" | awk -F'\t' -v path="$_ct_path" '$2 == path { print $1 }')
     [ -n "$_ct_e" ] && _ct_o=$_ct_e
-    _ct_n=$(harness_show_new "$_ct_path" | harness_count "$H_TEST_DECL")
+    _ct_n=$(printf '%s\n' "$_ct_after" | harness_count "$H_TEST_DECL")
     _ct_old=$((_ct_old + _ct_o))
     _ct_new=$((_ct_new + _ct_n))
     [ "$_ct_n" -lt "$_ct_o" ] && _ct_shrunk="$_ct_shrunk $_ct_path($_ct_o->$_ct_n)"
-    _ct_wa=$(harness_added_lines "$_ct_path" | harness_count "$H_TEST_WEAK")
-    _ct_wr=$(harness_removed_lines "$_ct_path" | harness_count "$H_TEST_WEAK")
-    if [ "$_ct_wa" -gt "$_ct_wr" ]; then
-      _ct_weak=$((_ct_weak + _ct_wa - _ct_wr))
+    _ct_added=$(harness_new_test_markers) || return 1
+    if [ "$_ct_added" -gt 0 ]; then
+      _ct_weak=$((_ct_weak + _ct_added))
       _ct_weak_files="$_ct_weak_files $_ct_path"
     fi
   done <<EOF
@@ -194,13 +473,12 @@ EOF
     harness_block tests \
       "Число тестов уменьшилось: было $_ct_old, стало $_ct_new." \
       "Где:$_ct_shrunk" \
-      "Удалять тесты, чтобы прогон прошёл, запрещено. Если тест уходит из-за заявленного" \
-      "изменения поведения, это подтверждает человек."
+      -- "Убрал ради зелёного прогона — верни. $H_LEAVE_TO_HUMAN"
   fi
   if [ "$_ct_weak" -gt 0 ]; then
     harness_block tests \
       "В тестах появились skip/only/fixme/todo ($_ct_weak):$_ct_weak_files" \
-      "Отключать и сужать тесты запрещено. Почини код или тест, либо подними вопрос человеку."
+      -- "Отключил ради зелёного прогона — почини код или тест. $H_LEAVE_TO_HUMAN"
   fi
 }
 
@@ -279,6 +557,7 @@ EOF
   if [ -n "$_cd_missing" ]; then
     harness_block deps \
       "Новые зависимости без записанной причины:$_cd_missing" \
+      -- \
       "Сначала проверь, нет ли в проекте библиотеки с тем же назначением." \
       "Если зависимость нужна, запиши причину (она пойдёт в отчёт), по строке на пакет:" \
       "  mkdir -p \"\$(dirname '$_cd_file')\" && echo '<пакет>: <зачем и почему не подходит то, что уже есть>' >> '$_cd_file'"
@@ -289,46 +568,63 @@ EOF
   fi
 }
 
-# --- protected paths: CI, quality gates, deploy, secrets -----------------------
+# --- protected paths: gates (CI, quality checks, deploy) and files with secrets ----
 
+# $1 path, $2 globs, one per line
 harness_path_matches() {
-  # $1 path, $2 "!" to test the exception patterns, "" for the normal ones
   while IFS= read -r _pm_pat; do
-    case "$_pm_pat" in
-      '') continue ;;
-      '!'*)
-        [ "$2" = '!' ] || continue
-        _pm_pat=${_pm_pat#!}
-        ;;
-      *) [ "$2" = '!' ] && continue ;;
-    esac
+    [ -n "$_pm_pat" ] || continue
     # shellcheck disable=SC2254 # the pattern is meant to be a glob
     case "$1" in
       $_pm_pat) return 0 ;;
     esac
   done <<EOF
-$H_PROTECTED
+$2
 EOF
   return 1
 }
 
+# harness_protected_section <gates|secrets>: the globs of one part of protected-paths.txt
+harness_protected_section() {
+  awk -v want="$1" '
+    BEGIN { part = "gates" }
+    $0 == "# [secrets]" { part = "secrets" }
+    part == want && !/^[[:space:]]*(#|!|$)/
+  ' "$HARNESS_PATTERNS_DIR/protected-paths.txt"
+}
+
+# harness_check_protected <gates|secrets>. The globs of harness.protected are gates, the
+# exceptions work for both parts, a path that is in both is a secret.
 harness_check_protected() {
-  H_PROTECTED=$(
-    harness_patterns protected-paths.txt
-    git config --get-all harness.protected 2>/dev/null
-  )
+  _cp_config=$(git config --get-all harness.protected 2>/dev/null)
+  _cp_except=$({ harness_patterns protected-paths.txt; printf '%s\n' "$_cp_config"; } | sed -n 's/^!//p')
+  _cp_secrets=$(harness_protected_section secrets)
+  _cp_gates=$(harness_protected_section gates; printf '%s\n' "$_cp_config" | grep -v '^!')
   _cp_hits=
   while IFS='	' read -r _cp_status _cp_path; do
     [ -n "$_cp_path" ] || continue
-    harness_path_matches "$_cp_path" '!' && continue
-    harness_path_matches "$_cp_path" '' && _cp_hits="$_cp_hits $_cp_path"
+    harness_path_matches "$_cp_path" "$_cp_except" && continue
+    if harness_path_matches "$_cp_path" "$_cp_secrets"; then
+      _cp_part=secrets
+    elif harness_path_matches "$_cp_path" "$_cp_gates"; then
+      _cp_part=gates
+    else
+      continue
+    fi
+    [ "$_cp_part" = "$1" ] && _cp_hits="$_cp_hits $_cp_path"
   done <<EOF
 $H_CHANGES
 EOF
-  if [ -n "$_cp_hits" ]; then
+  [ -n "$_cp_hits" ] || return 0
+  if [ "$1" = secrets ]; then
     harness_block protected \
-      "Изменены защищённые файлы (CI, проверки, деплой, секреты):$_cp_hits" \
-      "Такие изменения делаются только вместе с человеком. Убери их из коммита и задай вопрос."
+      "Файлы с секретами:$_cp_hits" \
+      -- "Такой файл не коммитят и не отправляют: убери его из коммита и добавь в .gitignore." \
+      "Если он нужен в репозитории, спроси человека."
+  else
+    harness_block protected \
+      "Изменены защищённые файлы (CI, проверки, деплой):$_cp_hits" \
+      -- "$H_LEAVE_TO_HUMAN"
   fi
 }
 
@@ -369,6 +665,7 @@ EOF
   if [ -n "$_cs_hits" ]; then
     harness_block secrets \
       "Похоже на секрет в добавленных строках:$_cs_hits" \
+      -- \
       "Ключи, токены и пароли живут в локальном файле вне репозитория, не в коде." \
       "Убери значение из файла. Если ключ уже попал в историю или логи, скажи человеку: его надо перевыпустить."
   fi
@@ -384,15 +681,12 @@ harness_ai_signature() {
 # --- default branch of a remote -------------------------------------------------
 
 harness_default_branch() {
-  _db_ref=$(git symbolic-ref -q "refs/remotes/$1/HEAD" 2>/dev/null)
+  # A push URL may lead to a different server, even for the same remote name.
+  _db_ref=$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref -- "$2" HEAD 2>/dev/null </dev/null | awk '$1 == "ref:" { print $2; exit }')
   if [ -n "$_db_ref" ]; then
-    printf '%s\n' "${_db_ref#refs/remotes/"$1"/}"
+    printf '%s\n' "${_db_ref#refs/heads/}"
     return 0
   fi
-  # Not recorded locally: ask the remote and remember the answer.
-  _db_ref=$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref "$1" HEAD 2>/dev/null </dev/null | awk '$1 == "ref:" { print $2; exit }')
-  [ -n "$_db_ref" ] || return 1
-  _db_ref=${_db_ref#refs/heads/}
-  git symbolic-ref "refs/remotes/$1/HEAD" "refs/remotes/$1/$_db_ref" 2>/dev/null || true
-  printf '%s\n' "$_db_ref"
+  _db_ref=$(git symbolic-ref -q "refs/remotes/$1/HEAD" 2>/dev/null) || return 1
+  printf '%s\n' "${_db_ref#refs/remotes/"$1"/}"
 }

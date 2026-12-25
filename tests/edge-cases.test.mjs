@@ -5,12 +5,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { baseEnv, cleanup, git, home, newDir, newRemotePair, newRepo, realCores, remove, write } from './helpers.mjs';
+import { baseEnv, cleanup, git, home, newDir, newRemotePair, newRepo, realCores, remove, useGuardHooks, write } from './helpers.mjs';
 import { copyTree, install as codexInstall, parseFrontmatter, projectTarget, userTarget } from '../adapters/codex/build.mjs';
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
-import { claudeSettingsPath, gitHooksStatus, harnessHome, hooksVersion, installGitHooks, pluginVersion, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
+import { claudeSettingsPath, copyGitHooks, describeGitHooks, gitHooksStatus, harnessHome, hooksVersion, installGitHooks, pluginVersion, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
 import { advice, fromMeminfo, fromVmStat } from '../plugin/scripts/resources.mjs';
-import { changedSince, depHasReason, depsFile, harnessDir, readState, repoInfo, repoState, stamped, stateDirs } from '../plugin/scripts/lib.mjs';
+import { changedSince, depHasReason, depsFile, harnessDir, readState, repoInfo, repoState, sessionEdits, stamped, stateDirs } from '../plugin/scripts/lib.mjs';
 import { budget, fullShare } from '../plugin/scripts/queue.mjs';
 
 after(cleanup);
@@ -164,6 +164,42 @@ describe('session start edge cases', () => {
   });
 });
 
+describe('configured hook activation', () => {
+  test('a standalone core.hooksPath dispatcher needs the event enabled, regardless of the named config hook', () => {
+    const cwd = newRepo({ hooks: false });
+    const env = { ...baseEnv, PATH: fakeGitPath('git version 2.56.1'), HARNESS_HOME: newDir('hookspath') };
+    const dir = copyGitHooks(path.join(env.HARNESS_HOME, 'git-hooks'));
+    assert.equal(git(cwd, ['config', 'core.hooksPath', dir], env).status, 0);
+    assert.equal(git(cwd, ['config', 'hook.harness-pre-push.enabled', 'false'], env).status, 0);
+    assert.equal(gitHooksStatus({ cwd, env }).pushActive, true);
+    // Git 2.56.1 still runs the hookdir script, but git-config documents that disabling
+    // the event covers hookdir too. The status must not promise protection in this case.
+    assert.equal(git(cwd, ['config', 'hook.pre-push.enabled', 'false'], env).status, 0);
+    assert.equal(gitHooksStatus({ cwd, env }).pushActive, false);
+  });
+
+  for (const key of ['hook.harness-pre-push.enabled', 'hook.pre-push.enabled']) {
+    for (const scope of ['--global', '--local']) {
+      test(`${scope} ${key} controls pre-push even with an intact command and event`, () => {
+        const cwd = newRepo({ hooks: false });
+        const env = {
+          ...baseEnv, PATH: fakeGitPath('git version 2.56.1'), HARNESS_HOME: newDir('config-hooks'),
+          GIT_CONFIG_GLOBAL: path.join(newDir('config'), 'gitconfig'),
+        };
+        assert.equal(installGitHooks({ env }).mode, 'config');
+        assert.equal(gitHooksStatus({ cwd, env }).active, true);
+        assert.equal(git(cwd, ['config', scope, key, 'off'], env).status, 0);
+        const disabled = gitHooksStatus({ cwd, env });
+        assert.equal(disabled.pushActive, false);
+        assert.equal(disabled.active, false);
+
+        assert.equal(git(cwd, ['config', '--local', key, 'yes'], env).status, 0);
+        assert.equal(gitHooksStatus({ cwd, env }).active, true);
+      });
+    }
+  }
+});
+
 describe('installer on old git', () => {
   const oldGit = { ...baseEnv, PATH: fakeGitPath('git version 2.40.1'), HARNESS_HOME: path.join(newDir('old-git-home'), '.harness') };
   const install = (args, env = oldGit, cwd = home) => spawnSync('node', [path.join(plugin, 'scripts/install.mjs'), ...args], { cwd, env, encoding: 'utf8' });
@@ -210,6 +246,24 @@ describe('installer on old git', () => {
     assert.match(install(['--uninstall']).stdout, /сняты/);
     assert.equal(install(['--status']).stdout.includes('не установлены'), true);
     assert.equal(claudeSettingsPath({}), path.join(home, '.claude', 'settings.json'));
+  });
+
+  test('on new git a missing commit-msg event is detected even when the pre-push command is wired', () => {
+    const env = { ...oldGit, PATH: fakeGitPath('git version 2.54.0'), HARNESS_HOME: newDir('config-hooks') };
+    try {
+      assert.equal(installGitHooks({ env }).mode, 'config');
+      const initial = git(home, ['config', '--global', '--get', 'hook.harness-commit-msg.event'], env);
+      assert.equal(initial.status, 0, initial.stderr);
+      assert.equal(initial.stdout.trim(), 'commit-msg');
+      assert.equal(gitHooksStatus({ env, cwd: home }).active, true);
+      assert.equal(git(home, ['config', '--global', '--unset', 'hook.harness-commit-msg.event'], env).status, 0);
+      const status = gitHooksStatus({ env, cwd: home });
+      assert.equal(status.active, false);
+      assert.equal(status.pushActive, true);
+      assert.match(status.reason, /commit-msg/);
+    } finally {
+      uninstallGitHooks({ env });
+    }
   });
 
   test('on new git an old core.hooksPath of ours is dropped; Claude settings are reported', () => {
@@ -574,6 +628,229 @@ describe('verify edge cases', () => {
 describe('guard edge cases', () => {
   const bash = (cwd, command) => decide({ tool_name: 'Bash', tool_input: { command }, cwd });
 
+  const move = (to, from = 'old.txt') => `*** Begin Patch\n*** Update File: ${from}\n*** Move to: ${to}\n@@\n-a\n+b\n*** End Patch`;
+
+  test('edits and moves into a neighbouring repository cannot change its Git wiring', () => {
+    const [cwd, other] = [newDir(), newDir()];
+    for (const dir of [cwd, other]) fs.mkdirSync(path.join(dir, '.git'));
+    for (const file of ['.git/config', '.git/hooks/pre-push']) {
+      const target = path.join(other, file);
+      for (const result of [
+        decide({ cwd, tool_name: 'Edit', tool_input: { file_path: target } }, 'claude'),
+        decide({ cwd, tool_name: 'apply_patch', tool_input: { command: move(target) } }, 'codex'),
+      ]) {
+        assert.equal(result?.decision, 'deny');
+        assert.match(result.reason, /\[bypass\]/);
+        assert.ok(result.reason.includes(file), result.reason);
+      }
+    }
+  });
+
+  test('edits and moves cannot change the current repository’s external core.hooksPath', () => {
+    const cwd = newRepo({ hooks: false });
+    const dir = newDir('external-hooks');
+    const target = path.join(dir, 'pre-push');
+    assert.equal(git(cwd, ['config', 'core.hooksPath', dir]).status, 0);
+    for (const result of [
+      decide({ cwd, tool_name: 'Edit', tool_input: { file_path: target } }, 'claude'),
+      decide({ cwd, tool_name: 'apply_patch', tool_input: { command: move(target) } }, 'codex'),
+    ]) {
+      assert.equal(result?.decision, 'deny');
+      assert.match(result.reason, /\[bypass\]/);
+      assert.ok(result.reason.includes(target), result.reason);
+    }
+  });
+
+  test('edits and moves use the target repository’s own exceptions and hooks path', () => {
+    const [open, closed] = [newRepo(), newRepo()];
+    assert.equal(git(open, ['config', 'harness.allow', 'protected']).status, 0);
+    assert.equal(git(closed, ['config', 'core.hooksPath', 'tools/checks']).status, 0);
+    const edits = (cwd, target) => [
+      decide({ cwd, tool_name: 'Write', tool_input: { file_path: target } }, 'claude'),
+      decide({ cwd, tool_name: 'apply_patch', tool_input: { command: move(target) } }, 'codex'),
+    ];
+    for (const result of edits(closed, path.join(open, '.env.local'))) assert.equal(result, null);
+    for (const [file, rule] of [['.env.local', 'protected'], ['tools/checks/pre-push', 'bypass']]) {
+      for (const result of edits(open, path.join(closed, file))) {
+        assert.equal(result?.decision, 'deny');
+        assert.ok(result.reason.includes(`[${rule}]`) && result.reason.includes(file), result.reason);
+      }
+    }
+  });
+
+  for (const [file, rule] of [['apps/api/.env.local', 'protected'], [path.join(home, '.gitconfig'), 'bypass']]) {
+    test(`Codex Move to: a destination covered by ${rule} is denied`, () => {
+      const cwd = newDir();
+      for (const key of ['command', 'patch']) {
+        const result = decide({ cwd, tool_name: 'apply_patch', tool_input: { [key]: move(file) } }, 'codex');
+        assert.equal(result?.decision, 'deny');
+        assert.ok(result.reason.includes(`[${rule}]`) && result.reason.includes(file), result.reason);
+      }
+    });
+  }
+
+  test('Codex Move to: Stop sees both paths of an allowed move and neither path of a denied one', () => {
+    const cwd = newDir();
+    fs.mkdirSync(path.join(cwd, '.git'));
+    const env = { HARNESS_HOME: newDir() };
+    const patch = (file, from) => node('hooks/guard.mjs', ['--host', 'codex'], {
+      cwd, env, input: JSON.stringify({ session_id: 'move', cwd, tool_name: 'apply_patch', tool_input: { command: move(file, from) } }),
+    });
+    const allowed = patch('deploy/new.yml');
+    assert.equal(allowed.status, 0, allowed.stderr);
+    assert.equal(allowed.stdout, '');
+    const files = () => [...sessionEdits('move', env).files.keys()].sort();
+    const expected = ['deploy/new.yml', 'old.txt'].map((file) => path.join(fs.realpathSync(cwd), file));
+    assert.deepEqual(files(), expected);
+    assert.equal(JSON.parse(patch('.env', 'other.txt').stdout).hookSpecificOutput.permissionDecision, 'deny');
+    assert.deepEqual(files(), expected);
+  });
+
+  for (const host of ['codex', 'claude']) {
+    test(`${host}: missing pre-push denies a remote push but leaves a local push free`, () => {
+      const cwd = newDir();
+      const local = newDir();
+      const guard = (target) => {
+        const command = `git push "${target}" HEAD:feature`;
+        const tool = host === 'codex' ? { tool_name: 'exec_command', tool_input: { cmd: command } } : { tool_name: 'Bash', tool_input: { command } };
+        const res = node('hooks/guard.mjs', ['--host', host], { cwd, env: { HARNESS_HOME: newDir() }, input: JSON.stringify({ cwd, ...tool }) });
+        assert.equal(res.status, 0, res.stderr);
+        return res.stdout;
+      };
+      assert.equal(guard(local), '');
+      const remote = guard('origin');
+      assert.ok(remote, 'push without pre-push was permitted');
+      const decision = JSON.parse(remote).hookSpecificOutput;
+      assert.equal(decision.permissionDecision, 'deny');
+      assert.match(decision.permissionDecisionReason, /\[pre-push\]/);
+    });
+  }
+
+  test('local --repo and a dry run need no pre-push, cancelling the dry run does', () => {
+    const cwd = newDir();
+    const local = newDir();
+    for (const option of [`--repo="${local}"`, `--repo "${local}"`]) assert.equal(bash(cwd, `git push ${option} HEAD:feature`), null);
+    for (const flag of ['--dry-run', '-n']) assert.equal(bash(cwd, `git push ${flag} origin HEAD:feature`), null);
+    const send = bash(cwd, 'git push --dry-run --no-dry-run origin HEAD:feature');
+    assert.equal(send?.decision, 'deny');
+    assert.match(send.reason, /\[pre-push\]/);
+  });
+
+  test('overriding hook settings with --config-env is denied in either spelling', () => {
+    const cwd = newDir();
+    for (const option of ['--config-env=core.hooksPath=HOOKS', '--config-env hook.harness-pre-push.command=COMMAND']) {
+      const res = bash(cwd, `git ${option} push origin feature`);
+      assert.equal(res?.decision, 'deny');
+      assert.match(res.reason, /\[bypass\]/);
+    }
+  });
+
+  test('unreadable pre-push status leaves changes local and denies the push', () => {
+    const cwd = newDir();
+    const env = { HARNESS_HOME: newDir() };
+    fs.mkdirSync(path.join(env.HARNESS_HOME, 'git-hooks', 'VERSION'), { recursive: true });
+    const input = JSON.stringify({ cwd, tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:feature' } });
+    const res = node('hooks/guard.mjs', [], { cwd, env, input });
+    assert.equal(res.status, 0, res.stderr);
+    const decision = JSON.parse(res.stdout).hookSpecificOutput;
+    assert.equal(decision.permissionDecision, 'deny');
+    assert.match(decision.permissionDecisionReason, /\[pre-push\]/);
+  });
+
+  test('a stale or missing pre-push in the configured hooks directory prevents a remote push', () => {
+    const { repo, remote } = newRemotePair();
+    const env = { HARNESS_HOME: newDir() };
+    const dir = copyGitHooks(path.join(env.HARNESS_HOME, 'git-hooks'));
+    assert.equal(git(repo, ['config', 'core.hooksPath', dir]).status, 0);
+    const guard = (target) => {
+      const input = JSON.stringify({ cwd: repo, tool_name: 'Bash', tool_input: { command: `git push "${target}" HEAD:feature` } });
+      const res = node('hooks/guard.mjs', [], { cwd: repo, env, input });
+      assert.equal(res.status, 0, res.stderr);
+      return res.stdout;
+    };
+    assert.equal(guard('origin'), '');
+    for (const damage of [
+      () => write(dir, 'VERSION', 'old\n'),
+      () => remove(dir, 'checks/pre-push'),
+      () => write(dir, 'checks/lib.sh', '# stale\n'),
+      () => write(dir, 'pre-push', '# stale dispatcher\n'),
+      () => fs.chmodSync(path.join(dir, 'pre-push'), 0o644),
+      () => fs.chmodSync(path.join(dir, 'checks/pre-push'), 0o644),
+    ]) {
+      damage();
+      const decision = JSON.parse(guard('origin')).hookSpecificOutput;
+      assert.equal(decision.permissionDecision, 'deny');
+      assert.match(decision.permissionDecisionReason, /\[pre-push\]/);
+      assert.equal(guard(remote), '');
+      copyGitHooks(dir);
+    }
+  });
+
+  test('the pre-push installation of the actual working directory counts', (t) => {
+    useGuardHooks(t);
+    const { repo } = newRemotePair();
+    const other = newRemotePair().repo;
+    assert.equal(git(other, ['config', '--unset', 'core.hooksPath']).status, 0);
+    const push = 'git push origin HEAD:feature';
+    assert.equal(bash(repo, push), null);
+    for (const res of [
+      bash(repo, `cd "${other}" && ${push}`),
+      bash(repo, `git -C "${other}" push origin HEAD:feature`),
+      decide({ cwd: repo, tool_name: 'exec_command', tool_input: { cmd: push, workdir: other } }, 'codex'),
+    ]) {
+      assert.equal(res?.decision, 'deny');
+      assert.match(res.reason, /\[pre-push\]/);
+    }
+    assert.equal(bash(other, `cd "${repo}" && ${push}`), null);
+  });
+
+  test('describeGitHooks reports partial protection when only pre-push is confirmed', () => {
+    const message = describeGitHooks({ active: false, pushActive: true, reason: 'нет commit-msg' });
+    assert.match(message, /активны частично/i);
+    assert.doesNotMatch(message, /активны полностью/i);
+    assert.match(message, /commit-msg/);
+    assert.match(message, /pre-push активен/i);
+  });
+
+  test('status and SessionStart report an active pre-push when commit-msg is missing', () => {
+    const cwd = newRepo({ hooks: false });
+    const env = { HARNESS_HOME: newDir() };
+    const dir = copyGitHooks(path.join(env.HARNESS_HOME, 'git-hooks'));
+    assert.equal(git(cwd, ['config', 'core.hooksPath', dir]).status, 0);
+    remove(dir, 'checks/commit-msg');
+
+    const status = node('scripts/install.mjs', ['--status'], { cwd, env });
+    const start = node('hooks/session-start.mjs', ['--host', 'codex'], { cwd, env, input: JSON.stringify({ cwd }) });
+    assert.equal(status.status, 0, status.stderr);
+    assert.equal(start.status, 0, start.stderr);
+    for (const message of [status.stdout, JSON.parse(start.stdout).hookSpecificOutput.additionalContext]) {
+      assert.match(message, /активны частично/i);
+      assert.doesNotMatch(message, /активны полностью/i);
+      assert.match(message, /commit-msg/);
+      assert.match(message, /pre-push активен/i);
+      assert.doesNotMatch(message, /НЕ активны|Запреты на уровне git здесь не работают/i);
+    }
+  });
+
+  for (const hook of ['pre-commit', 'commit-msg']) {
+    test(`missing ${hook} is reported even when pre-push still works`, () => {
+      const { repo } = newRemotePair();
+      const env = { ...baseEnv, HARNESS_HOME: newDir() };
+      const dir = copyGitHooks(path.join(env.HARNESS_HOME, 'git-hooks'));
+      assert.equal(git(repo, ['config', 'core.hooksPath', dir]).status, 0);
+      assert.equal(gitHooksStatus({ cwd: repo, env }).active, true);
+      remove(dir, `checks/${hook}`);
+      const status = gitHooksStatus({ cwd: repo, env });
+      assert.equal(status.active, false);
+      assert.equal(status.pushActive, true);
+      assert.ok(status.reason.includes(hook), status.reason);
+      const input = JSON.stringify({ cwd: repo, tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:feature' } });
+      const res = node('hooks/guard.mjs', [], { cwd: repo, env, input });
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout + res.stderr, '');
+    });
+  }
+
   test('quoting, escapes, odd heredocs and git options are parsed like a shell', () => {
     assert.deepEqual(splitCommands('echo "a\\"b" c\\ d \\\nnext'), [['echo', 'a"b', 'c d', 'next']]);
     assert.deepEqual(splitCommands('cat <<123'), [['cat', '<<123']]);
@@ -581,7 +858,8 @@ describe('guard edge cases', () => {
     assert.deepEqual(splitCommands('eval "git push"').at(-1), ['git', 'push']);
   });
 
-  test('push: option values, detached HEAD, deleting the default branch, bare git', () => {
+  test('push: option values, detached HEAD, deleting the default branch, bare git', (t) => {
+    useGuardHooks(t);
     const pair = newRemotePair();
     assert.equal(bash(pair.repo, 'git --no-pager -C . push -o ci.skip origin feature'), null);
     git(pair.repo, ['checkout', '-q', '--detach']);
@@ -604,8 +882,10 @@ describe('guard edge cases', () => {
     assert.equal(decide({ tool_name: 'exec_command', tool_input: { cmd: 'ls' }, cwd: repo }), null);
     assert.equal(decide({ tool_name: 'shell', tool_input: { command: ['git', 'status'] }, cwd: repo }), null);
     assert.equal(decide({ tool_name: 'Bash', tool_input: {}, cwd: repo }), null);
-    const patch = '*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n*** End Patch';
-    assert.equal(decide({ tool_name: 'apply_patch', tool_input: { patch }, cwd: repo }).decision, 'ask');
+    const patch = (file) => decide({ tool_name: 'apply_patch', tool_input: { patch: `*** Begin Patch\n*** Update File: ${file}\n*** End Patch` }, cwd: repo });
+    assert.equal(patch('.env').decision, 'deny');
+    assert.match(patch('.env').reason, /\[protected\]/);
+    assert.equal(patch('.github/workflows/ci.yml'), null);
     assert.equal(decide({ tool_name: 'apply_patch', tool_input: {}, cwd: repo }), null);
     assert.equal(decide({ tool_name: 'Edit', tool_input: { file_path: 'a.js' }, cwd: newDir('plain') }), null);
     assert.equal(decide({ tool_name: 'Read' }), null);
@@ -614,8 +894,11 @@ describe('guard edge cases', () => {
   test('the hook script: codex denies, an internal error lets the call through', () => {
     const repo = newRepo();
     const guard = (args, input) => node('hooks/guard.mjs', args, { cwd: repo, input: JSON.stringify(input) });
-    const codex = JSON.parse(guard(['--host', 'codex'], { tool_name: 'Edit', tool_input: { file_path: '.github/workflows/ci.yml' }, cwd: repo }).stdout);
-    assert.equal(codex.hookSpecificOutput.permissionDecision, 'deny');
+    const edit = (file) => guard(['--host', 'codex'], { tool_name: 'Edit', tool_input: { file_path: file }, cwd: repo }).stdout;
+    const codex = JSON.parse(edit('.env')).hookSpecificOutput;
+    assert.equal(codex.permissionDecision, 'deny');
+    assert.match(codex.permissionDecisionReason, /\[protected\]/);
+    assert.equal(edit('.github/workflows/ci.yml'), '');
     const broken = guard([], { tool_name: 'Edit', tool_input: { file_path: 5 }, cwd: repo });
     assert.equal(broken.stdout, '');
     assert.match(broken.stderr, /внутренняя ошибка/);
