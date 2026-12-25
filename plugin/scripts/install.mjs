@@ -92,6 +92,10 @@ function shellQuote(value) {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function hookCommand(dir, name) {
+  return `sh ${shellQuote(path.join(dir, 'checks', name))}`;
+}
+
 export function installGitHooks({ env = process.env, force = false } = {}) {
   const home = env.HOME || os.homedir();
   const dir = copyGitHooks(path.join(harnessHome(env), 'git-hooks'));
@@ -100,7 +104,7 @@ export function installGitHooks({ env = process.env, force = false } = {}) {
 
   if (supportsConfigHooks(env)) {
     for (const name of CHECKS) {
-      git(['config', '--global', `hook.harness-${name}.command`, `sh ${shellQuote(path.join(dir, 'checks', name))}`], { env });
+      git(['config', '--global', `hook.harness-${name}.command`, hookCommand(dir, name)], { env });
       git(['config', '--global', '--replace-all', `hook.harness-${name}.event`, name], { env });
     }
     if (ours) git(['config', '--global', '--unset', 'core.hooksPath'], { env });
@@ -133,27 +137,58 @@ export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) 
   const versionFile = path.join(dir, 'VERSION');
   const installed = fs.existsSync(versionFile);
   const version = installed ? fs.readFileSync(versionFile, 'utf8').trim() : '';
-  const status = { installed, version, stale: installed && version !== hooksVersion(), dir, mode: 'none', active: false, reason: '' };
+  const status = { installed, version, stale: installed && version !== hooksVersion(), dir, mode: 'none', active: false, pushActive: false, reason: '' };
   if (!installed) {
     status.reason = 'git-хуки harness не установлены';
     return status;
   }
   const inRepo = git(['rev-parse', '--git-dir'], { env, cwd }).ok;
   const scope = inRepo ? [] : ['--global'];
-  if (supportsConfigHooks(env) && git(['config', ...scope, '--get', 'hook.harness-pre-push.command'], { env, cwd }).ok) {
+  const config = (key) => git(['config', ...scope, '--get', key], { env, cwd }).out;
+  const effective = config('core.hooksPath');
+  const configured = (name) => config(`hook.harness-${name}.command`) === hookCommand(dir, name) && config(`hook.harness-${name}.event`) === name;
+  if (supportsConfigHooks(env) && configured('pre-push')) {
     status.mode = 'config';
-    status.active = true;
-    return status;
-  }
-  const effective = git(['config', ...scope, '--get', 'core.hooksPath'], { env, cwd }).out;
-  if (samePath(effective, dir, home)) {
+  } else if (samePath(effective, dir, home)) {
     status.mode = 'hookspath';
-    status.active = true;
+  } else {
+    status.reason = effective
+      ? `в этом репозитории core.hooksPath указывает на ${effective} и перекрывает harness`
+      : 'git не настроен на хуки harness';
     return status;
   }
-  status.reason = effective
-    ? `в этом репозитории core.hooksPath указывает на ${effective} и перекрывает harness`
-    : 'git не настроен на хуки harness';
+  // VERSION alone cannot tell if a file was removed or replaced after installation.
+  const matches = (file, source = file) => fs.readFileSync(path.join(dir, file)).equals(fs.readFileSync(path.join(PLUGIN_ROOT, 'git-hooks', source)));
+  // Check pre-push first. A missing commit hook must be reported without disabling
+  // the independent check that protects a push.
+  for (const name of ['pre-push', ...CHECKS.filter((item) => item !== 'pre-push')]) {
+    try {
+      if (status.mode === 'hookspath') {
+        fs.accessSync(path.join(dir, name), fs.constants.X_OK);
+        if (!matches(name, 'dispatch')) {
+          status.reason = `диспетчер ${name} отличается от плагина`;
+          return status;
+        }
+      } else if (name !== 'pre-push' && !configured(name)) {
+        status.reason = `git не настроен на хук ${name}`;
+        return status;
+      }
+      const files = [`checks/${name}`];
+      if (name === 'pre-push') {
+        fs.accessSync(path.join(dir, 'checks/pre-push'), fs.constants.X_OK);
+        files.push('checks/lib.sh', 'patterns/protected-paths.txt', 'patterns/ai-signature.txt');
+      }
+      if (!files.every((file) => matches(file))) {
+        status.reason = `файлы ${name} отличаются от плагина`;
+        return status;
+      }
+      if (name === 'pre-push') status.pushActive = true;
+    } catch {
+      status.reason = `файлы ${name} недоступны или хук не исполняется`;
+      return status;
+    }
+  }
+  status.active = true;
   return status;
 }
 
@@ -180,10 +215,17 @@ export function setClaudeAttribution(file) {
   return { changed: true };
 }
 
+export function describeGitHooks(status) {
+  const state = status.active
+    ? `активны (${status.mode === 'config' ? 'hook.* в конфиге git' : 'глобальный core.hooksPath'})`
+    : `${status.pushActive ? 'активны частично' : 'НЕ активны'}: ${status.reason}`;
+  return `${state}. pre-push ${status.pushActive ? 'активен' : 'неактивен'}`;
+}
+
 function printStatus(cwd) {
   const status = gitHooksStatus({ cwd });
   console.log(`git-хуки: ${status.installed ? `установлены, версия ${status.version}` : 'не установлены'}${status.stale ? ' (устарели, запусти установку ещё раз)' : ''}`);
-  console.log(`в ${cwd}: ${status.active ? `активны (${status.mode === 'config' ? 'hook.* в конфиге git' : 'глобальный core.hooksPath'})` : `НЕ активны: ${status.reason}`}`);
+  console.log(`в ${cwd}: ${describeGitHooks(status)}`);
   if (!supportsConfigHooks()) {
     console.log('git старше 2.54: хуки стоят через core.hooksPath. В репозиториях со своим core.hooksPath (Husky) они не сработают,');
     console.log('а pre-commit и Lefthook откажутся ставить свои хуки. Обнови git до 2.54+ и запусти установку ещё раз — конфликт уйдёт.');

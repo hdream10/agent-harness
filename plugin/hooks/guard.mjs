@@ -4,8 +4,10 @@
 // enforcement, this layer catches the attempt before work is wasted and covers
 // the things git never sees (bypass flags, MR bodies, package installs).
 //
-//   node guard.mjs                 Claude Code: "ask" hands the decision to the human
-//   node guard.mjs --host codex    Codex has no "ask": such calls are denied
+// What breaks a rule is denied with what to do instead, so the agent goes on without waiting
+// for an answer. Only merging and approving a request is left to the human:
+//   node guard.mjs                 Claude Code: "ask" hands that decision to the human
+//   node guard.mjs --host codex    Codex has no "ask": that call is denied too
 //
 // Any internal error lets the call through: a broken guard must not brick the session.
 
@@ -14,8 +16,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { harnessHome } from '../scripts/install.mjs';
-import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, markReviewed, noteEdits, noteTrees, protectedMatcher, readStdinJson, realPath, repoInfo, reviewerCard } from '../scripts/lib.mjs';
+import { gitHooksStatus, harnessHome } from '../scripts/install.mjs';
+import { aiSignatureRegexes, depHasReason, depsFile, gitOut, isAllowed, markReviewed, nearestRepo, noteEdits, noteTrees, protectedMatcher, readStdinJson, realPath, repoInfo, reviewerCard } from '../scripts/lib.mjs';
 
 // --- shell command parsing ------------------------------------------------------
 
@@ -122,9 +124,10 @@ function parseGit(words, cwd) {
   while (i < rest.length && rest[i].startsWith('-')) {
     if (GIT_OPTS_WITH_VALUE.has(rest[i])) {
       if (rest[i] === '-C' && rest[i + 1]) dir = path.resolve(dir, rest[i + 1]);
-      if (rest[i] === '-c' && rest[i + 1]) configs.push(rest[i + 1]);
+      if (['-c', '--config-env'].includes(rest[i]) && rest[i + 1]) configs.push(rest[i + 1]);
       i += 2;
     } else {
+      if (rest[i].startsWith('--config-env=')) configs.push(rest[i].slice('--config-env='.length));
       i += 1;
     }
   }
@@ -229,7 +232,7 @@ function checkBypass(raw, gitCalls, commands) {
   return '';
 }
 
-const PUSH_OPTS_WITH_VALUE = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
+const PUSH_OPTS_WITH_VALUE = new Set(['-o', '--push-option', '--receive-pack', '--exec']);
 
 // A repository in a directory of this machine is not the remote (the same rule as in
 // git-hooks/checks/lib.sh): only a URL is guarded.
@@ -247,11 +250,16 @@ function checkPush(call) {
   const positional = [];
   let force = false;
   let remove = false;
+  let dryRun = false;
   const everyBranch = call.args.includes('--all') || call.args.includes('--branches');
   const tagsOnly = call.args.includes('--tags');
   for (let i = 0; i < call.args.length; i += 1) {
     const arg = call.args[i];
-    if (arg === '--force' || arg === '--mirror' || arg.startsWith('--force-with-lease') || arg === '--force-if-includes' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)) force = true;
+    if (arg === '--repo') positional.push(call.args[++i]);
+    else if (arg.startsWith('--repo=')) positional.push(arg.slice('--repo='.length));
+    else if (arg === '--no-dry-run') dryRun = false;
+    else if (arg === '--dry-run' || arg === '-n') dryRun = true;
+    else if (arg === '--force' || arg === '--mirror' || arg.startsWith('--force-with-lease') || arg === '--force-if-includes' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)) force = true;
     else if (arg === '--delete' || arg === '--prune' || /^-[a-zA-Z]*d[a-zA-Z]*$/.test(arg)) remove = true;
     else if (PUSH_OPTS_WITH_VALUE.has(arg)) i += 1;
     else if (!arg.startsWith('-')) positional.push(arg);
@@ -281,12 +289,22 @@ function checkPush(call) {
   if (main) {
     const what = remove ? 'Удаление основной ветки' : 'Push в основную ветку';
     // No repository switch lifts this one: a person pushes there freely, the agent never does.
-    return { rule: 'push-main', reason: `${what} ${remote}/${main} запрещён. Отправь рабочую ветку и открой MR.` };
+    const label = remote.replace(/^.*:.*$/, 'remote');
+    return { rule: 'push-main', reason: `${what} ${label}/${main} запрещён. Отправь рабочую ветку и открой MR.` };
   }
   if (remove && !isAllowed('force-push', call.cwd)) {
     return { rule: 'force-push', reason: 'Удаление веток и тегов на удалённом репозитории запрещено. Локально удаляй что угодно, на удалённом это делает человек.' };
   }
-  return null;
+  if (dryRun) return null;
+  let reason;
+  try {
+    const status = gitHooksStatus({ cwd: call.cwd });
+    if (status.pushActive && !status.stale) return null;
+    reason = status.stale ? 'установленные хуки устарели' : status.reason;
+  } catch {
+    reason = 'не удалось проверить установку хуков';
+  }
+  return { rule: 'pre-push', reason: `Проверка pre-push недоступна — ${reason}. Оставь изменения локально и сообщи об этом в отчёте.` };
 }
 
 // The remote's default branch: recorded origin/HEAD, else asked from the remote, else the
@@ -376,18 +394,33 @@ function checkDeps(commands, cwd) {
 
 function editedFiles(tool, input) {
   if (tool === 'apply_patch') {
-    return [...String(input.command || input.patch || '').matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map((m) => m[1].trim());
+    return [...String(input.command || input.patch || '').matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)].map((m) => m[1].trim());
   }
   return [input.file_path, input.notebook_path].filter(Boolean);
 }
 
-function checkProtected(files, cwd) {
-  if (!files.length || isAllowed('protected', cwd)) return [];
-  const top = realPath(repoInfo(cwd)?.top || cwd);
-  const matches = protectedMatcher(cwd);
-  return files
-    .map((file) => path.relative(top, realPath(path.resolve(cwd, file))))
-    .filter((rel) => !rel.startsWith('..') && matches(rel));
+// Files with secrets. CI, quality gates and deploy are free to edit here: git-hooks/checks/pre-push
+// stops them on the way to the server.
+function checkEdits(files, cwd) {
+  const groups = new Map();
+  const external = [];
+  for (const file of files) {
+    const full = realPath(path.resolve(cwd, file));
+    const top = nearestRepo(full) || (full.startsWith(realPath(cwd) + path.sep) ? realPath(cwd) : path.dirname(full));
+    if (top !== cwd) external.push(full);
+    if (!groups.has(top)) groups.set(top, []);
+    groups.get(top).push(full);
+  }
+  // The calling repository's core.hooksPath can point outside its own tree.
+  const wiring = external.length ? gitWiring(external, cwd) : [];
+  const hits = [];
+  for (const [top, paths] of groups) {
+    wiring.push(...gitWiring(paths, top));
+    if (isAllowed('protected', top)) continue;
+    const matches = protectedMatcher(top, 'secrets');
+    hits.push(...paths.map((file) => path.relative(top, file)).filter(matches));
+  }
+  return { wiring: [...new Set(wiring)], hits };
 }
 
 // The same files reached by an edit tool: the config and the hooks of the repository, of its
@@ -395,15 +428,12 @@ function checkProtected(files, cwd) {
 function gitWiring(files, cwd) {
   const info = repoInfo(cwd);
   const home = os.homedir();
-  const [top, gitDirs] = info ? [info.top, [...new Set([info.gitDir, info.commonDir])]] : [cwd, []];
+  const [top, gitDirs] = info ? [info.top, [...new Set([info.gitDir, info.commonDir])]] : [cwd, [path.join(cwd, '.git')]];
   const configs = [path.join(home, '.gitconfig'), path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'git', 'config'), ...gitDirs.flatMap((dir) => [path.join(dir, 'config'), path.join(dir, 'config.worktree')])].map(realPath);
   // the hooks of the repository, the installed hooks of harness, and wherever git is told to look
   const elsewhere = gitOut(['config', '--get', 'core.hooksPath'], cwd);
   const hooks = [...gitDirs.map((dir) => path.join(dir, 'hooks')), path.join(harnessHome(), 'git-hooks'), ...(elsewhere ? [path.resolve(top, elsewhere.replace(/^~(?=\/)/, home))] : [])].map(realPath);
-  return files.filter((file) => {
-    const full = realPath(path.resolve(cwd, file));
-    return configs.includes(full) || hooks.some((dir) => full === dir || full.startsWith(dir + path.sep));
-  });
+  return files.filter((full) => configs.includes(full) || hooks.some((dir) => full === dir || full.startsWith(dir + path.sep)));
 }
 
 // --- decision ---------------------------------------------------------------------
@@ -413,22 +443,25 @@ export function decide(event, host = 'claude') {
   const input = event.tool_input || {};
   const cwd = event.cwd || process.cwd();
   const deny = (rule, reason) => ({ decision: 'deny', reason: `harness: ЗАПРЕТ [${rule}] ${reason}` });
-  // Only a human may lift a rule. Claude Code can ask them in place; Codex cannot.
-  const human = (rule, reason) =>
-    host === 'claude'
-      ? { decision: 'ask', reason: `harness [${rule}]: ${reason}. Это решает только человек.` }
-      : deny(rule, `${reason}. Это решает только человек: задай вопрос и не выполняй команду сам.`);
 
   const isShell = tool === 'Bash' || tool === 'shell' || tool === 'local_shell' || tool === 'exec_command';
   if (isShell) {
     const raw = Array.isArray(input.command) ? input.command.join(' ') : String(input.command || input.cmd || '');
     if (!raw) return null;
     const commands = splitCommands(raw);
-    const gitCalls = commands.map((words) => parseGit(words, cwd)).filter(Boolean);
+    let dir = path.resolve(cwd, input.workdir || '.');
+    const gitCalls = commands.map((words) => {
+      if (words[0] === 'cd' && words[1]) dir = path.resolve(dir, words.at(-1));
+      return parseGit(words, dir);
+    }).filter(Boolean);
 
     const bypass = checkBypass(raw, gitCalls, commands);
-    if (bypass) return human('bypass', bypass);
-    if (mergesRequest(commands)) return human('merge', 'слияние и одобрение MR или PR');
+    if (bypass) return deny('bypass', `${bypass}. Обход запрещён: выполни без него. Нужен именно он — оставь команду пользователю в отчёте и продолжай остальное.`);
+    if (mergesRequest(commands)) {
+      // Only a human decides this. Claude Code can ask them in place; Codex cannot.
+      const reason = 'слияние и одобрение MR или PR. Это решает только человек';
+      return host === 'claude' ? { decision: 'ask', reason: `harness [merge]: ${reason}.` } : deny('merge', `${reason}: задай вопрос и не выполняй команду сам.`);
+    }
 
     for (const call of gitCalls.filter((item) => item.sub === 'push')) {
       const hit = checkPush(call);
@@ -445,10 +478,9 @@ export function decide(event, host = 'claude') {
     return null;
   }
 
-  const wiring = gitWiring(editedFiles(tool, input), cwd);
-  if (wiring.length) return human('bypass', `правка настроек или хуков git: ${wiring.join(', ')}`);
-  const hits = checkProtected(editedFiles(tool, input), cwd);
-  if (hits.length) return human('protected', `правка защищённого файла (CI, проверки, деплой, секреты): ${hits.join(', ')}`);
+  const { wiring, hits } = checkEdits(editedFiles(tool, input), cwd);
+  if (wiring.length) return deny('bypass', `Правка настроек или хуков git: ${wiring.join(', ')}. Не правь их; нужна правка — опиши её пользователю в отчёте и продолжай остальное.`);
+  if (hits.length) return deny('protected', `Файл с секретами: ${hits.join(', ')}. Не правь его: опиши в отчёте, какую переменную добавить, или обнови пример (\`.env.example\`).`);
   return null;
 }
 

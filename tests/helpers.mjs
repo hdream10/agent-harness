@@ -15,6 +15,8 @@ const globalConfig = path.join(fakeHome, 'gitconfig');
 fs.writeFileSync(globalConfig, '');
 copyGitHooks(hooksDir);
 
+// Guards also launch Git in-process. Permit only local transports in every fixture.
+process.env.GIT_ALLOW_PROTOCOL = 'file';
 export const baseEnv = {
   ...process.env,
   HOME: fakeHome,
@@ -46,6 +48,13 @@ Object.assign(process.env, { HOME: fakeHome, GIT_CONFIG_GLOBAL: globalConfig, GI
 delete process.env.HARNESS_ALLOW;
 delete process.env.HARNESS_HOME;
 export const home = fakeHome;
+
+// configure() points Git at tmpRoot/git-hooks. Only guard tests that expect an active
+// installation should see the same copy via HARNESS_HOME.
+export function useGuardHooks(t) {
+  process.env.HARNESS_HOME = tmpRoot;
+  t.after(() => { delete process.env.HARNESS_HOME; });
+}
 
 export function cleanup() {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

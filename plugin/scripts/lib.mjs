@@ -30,12 +30,16 @@ export function repoInfo(cwd) {
   return { top, gitDir, commonDir: path.resolve(cwd, common) };
 }
 
-export function loadPatterns(name) {
-  return fs
-    .readFileSync(path.join(PATTERNS_DIR, name), 'utf8')
+const readPatterns = (name) => fs.readFileSync(path.join(PATTERNS_DIR, name), 'utf8');
+
+const patternLines = (text) =>
+  text
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('#'));
+
+export function loadPatterns(name) {
+  return patternLines(readPatterns(name));
 }
 
 // Rules a human switched off for this repository: git config --add harness.allow <rule>
@@ -54,13 +58,22 @@ function globToRegExp(glob) {
   return new RegExp(`^${body}$`);
 }
 
-// Same semantics as the shell `case` in git-hooks/checks/lib.sh: "*" also matches "/".
-export function protectedMatcher(cwd) {
+// Whether a path belongs to a part of protected-paths.txt: 'gates' (CI, quality checks, deploy)
+// or 'secrets'. The same rules as harness_check_protected in git-hooks/checks/lib.sh: "*" also
+// matches "/", the globs of harness.protected are gates, the exceptions work for both parts, a
+// path that is in both is a secret.
+export function protectedMatcher(cwd, section) {
   const extra = (gitOut(['config', '--get-all', 'harness.protected'], cwd) || '').split('\n').filter(Boolean);
-  const globs = [...loadPatterns('protected-paths.txt'), ...extra];
-  const deny = globs.filter((glob) => !glob.startsWith('!')).map(globToRegExp);
-  const except = globs.filter((glob) => glob.startsWith('!')).map((glob) => globToRegExp(glob.slice(1)));
-  return (relPath) => !except.some((re) => re.test(relPath)) && deny.some((re) => re.test(relPath));
+  const [gates, secrets = []] = readPatterns('protected-paths.txt').split(/^# \[secrets\]$/m).map(patternLines);
+  const matcher = (globs) => {
+    const patterns = globs.map(globToRegExp);
+    return (relPath) => patterns.some((re) => re.test(relPath));
+  };
+  const named = (globs) => matcher(globs.filter((glob) => !glob.startsWith('!')));
+  const isExcepted = matcher([...gates, ...secrets, ...extra].filter((glob) => glob.startsWith('!')).map((glob) => glob.slice(1)));
+  const isSecret = named(secrets);
+  const isGate = named([...gates, ...extra]);
+  return (relPath) => !isExcepted(relPath) && (section === 'secrets' ? isSecret(relPath) : isGate(relPath) && !isSecret(relPath));
 }
 
 // Files of a plan a plan reviewer has to see: the layout of OpenSpec, and what the
@@ -327,7 +340,7 @@ function rememberTree(session, top, env) {
 // The closest folder up the tree from a file that holds `.git`: a repository, its worktree, a
 // submodule. The file and its folder may not exist yet. A worktree may lie inside the repository
 // it belongs to, so the path alone does not tell.
-function nearestRepo(file) {
+export function nearestRepo(file) {
   let at = path.dirname(file);
   while (!fs.existsSync(path.join(at, '.git')) && path.dirname(at) !== at) at = path.dirname(at);
   return fs.existsSync(path.join(at, '.git')) ? at : null;
@@ -410,7 +423,7 @@ export function sessionEdits(session, env = process.env) {
 // The trees a text names by their paths. The longest path goes first and is taken out of the
 // text: a worktree inside a repository does not name the repository, and `<repo>-second` is
 // not `<repo>`.
-function namedTrees(text, trees) {
+export function namedTrees(text, trees) {
   let rest = String(text || '');
   return [...trees].sort((a, b) => b.length - a.length).filter((top) => {
     const before = rest;

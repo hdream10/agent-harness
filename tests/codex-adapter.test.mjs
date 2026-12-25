@@ -1,10 +1,11 @@
 // The Codex adapter: generated files are complete, valid and leave the user's own config intact.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { cleanup, newDir } from './helpers.mjs';
+import { baseEnv, cleanup, newDir } from './helpers.mjs';
 import { install, projectTarget, uninstall, userTarget } from '../adapters/codex/build.mjs';
 
 after(cleanup);
@@ -19,6 +20,111 @@ function fakeUser() {
   const home = newDir('codex-home');
   return { home, target: userTarget({ HOME: home }) };
 }
+
+describe('read-only Codex status', () => {
+  const cli = path.resolve(import.meta.dirname, '../adapters/codex/build.mjs');
+  function status(home, ...args) {
+    const env = { ...baseEnv, HOME: home, CODEX_HOME: path.join(home, 'custom-profile') };
+    const result = spawnSync(process.execPath, [cli, '--status', ...args], { env, encoding: 'utf8' });
+    assert.ifError(result.error);
+    return { code: result.status, text: result.stdout + result.stderr };
+  }
+
+  for (const args of [[], ['--install']]) {
+    test(`rejects --project followed by ${args[0] || 'no argument'} before checking status`, () => {
+      const home = newDir('missing-project-path');
+      const result = spawnSync(process.execPath, [cli, '--status', '--project', ...args], {
+        cwd: home, env: { ...baseEnv, HOME: home }, encoding: 'utf8',
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.match(result.stderr, /папку проекта после --project/i);
+      assert.equal(result.stdout, '');
+      assert.deepEqual(fs.readdirSync(home), []);
+    });
+  }
+
+  test('reports a missing project installation without creating any files', () => {
+    const dir = newDir('empty-project');
+    const result = status(dir, '--project', dir);
+    assert.deepEqual(fs.readdirSync(dir), []);
+    assert.equal(result.code, 1, result.text);
+    assert.match(result.text, /нет|отсутств|не установлен/i);
+  });
+
+  test('lists all five components of an up-to-date custom profile', () => {
+    const home = newDir('profile');
+    const target = userTarget({ HOME: home, CODEX_HOME: path.join(home, 'custom-profile') });
+    install(target);
+    const before = allFiles(home).map((file) => [file, fs.statSync(file).mtimeMs]);
+    const result = status(home);
+    assert.equal(result.code, 0, result.text);
+    for (const component of [/агент|рол[иь]|agents/i, /навык|скилл|skills/i, /хук|hooks/i, /правил|AGENTS\.md/i, /runtime|рантайм/i]) {
+      assert.match(result.text, component);
+    }
+    assert.deepEqual(allFiles(home).map((file) => [file, fs.statSync(file).mtimeMs]), before);
+  });
+
+  test('a damaged registry cannot orphan another profile on reinstall and uninstall', () => {
+    const { home, target } = fakeUser();
+    const other = userTarget({ HOME: home, CODEX_HOME: path.join(home, 'custom-profile') });
+    install(target);
+    install(other);
+    const intact = status(home);
+    assert.equal(intact.code, 0, intact.text);
+    fs.writeFileSync(target.homesFile, '[');
+    install(target);
+    const marker = `${target.homesFile}.incomplete`;
+    assert.ok(fs.existsSync(marker));
+    uninstall(target);
+
+    assert.ok(!fs.existsSync(target.rulesFile));
+    assert.ok(fs.existsSync(marker));
+    const remaining = status(home);
+    assert.equal(remaining.code, 1, remaining.text);
+    assert.ok(remaining.text.includes(marker), remaining.text);
+    for (const component of ['Роли', 'Скиллы', 'Хуки', 'Правила', 'Runtime']) {
+      assert.ok(remaining.text.includes(`${component}: OK`), remaining.text);
+    }
+    const hook = JSON.parse(read(other.hooksFile)).hooks.PreToolUse[0].hooks[0];
+    const guard = /node "([^"]+)"/.exec(hook.command)[1];
+    const res = spawnSync(process.execPath, [guard, '--host', 'codex'], {
+      env: { ...baseEnv, HOME: home, CODEX_HOME: other.codexHome }, encoding: 'utf8',
+      input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git commit --no-verify -m x' }, cwd: home }),
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  });
+
+  for (const [component, relative, label] of [
+    ['role', '.codex/agents/harness-scout.toml', /агент|рол[иь]|scout|agents/i],
+    ['skill support file', '.agents/skills/harness-testing/repro-ladder.md', /навык|скилл|skills|repro-ladder/i],
+    ['hook', '.codex/hooks.json', /хук|hooks/i],
+    ['rules block', 'AGENTS.md', /правил|AGENTS\.md/i],
+    ['runtime script', '.codex/harness/scripts/verify.mjs', /runtime|рантайм|verify\.mjs/i],
+  ]) {
+    test(`reports a stale ${component} without changing it, then confirms reinstall`, () => {
+      const dir = newDir('stale-project');
+      const target = projectTarget(dir);
+      install(target);
+      const file = path.join(dir, relative);
+      const original = read(file);
+      const stale = component === 'hook' ? original.replace('Bash|apply_patch', 'Bash')
+        : component === 'rules block' ? original.replace('harness-flow', 'obsolete-flow') : `${original}\n# obsolete\n`;
+      assert.notEqual(stale, original);
+      fs.writeFileSync(file, stale);
+      const result = status(dir, '--project', dir);
+      assert.equal(read(file), stale);
+      assert.equal(result.code, 1, result.text);
+      assert.match(result.text, label);
+
+      install(target);
+      assert.equal(read(file), original);
+      const current = status(dir, '--project', dir);
+      assert.equal(current.code, 0, current.text);
+    });
+  }
+});
 
 describe('generated files', () => {
   const { target } = fakeUser();
@@ -91,6 +197,17 @@ describe('generated files', () => {
     assert.equal(spawnSync('node', [path.join(target.runtime, 'scripts', 'verify.mjs'), '--list'], { cwd: newDir('empty'), encoding: 'utf8' }).status, 2);
   });
 
+  test('epic prompts refer to installed Codex roles and skills', () => {
+    const epic = path.join(target.runtime, 'scripts', 'epic');
+    const planner = read(path.join(epic, 'planner.md'));
+    const node = read(path.join(epic, 'node.md'));
+    assert.match(planner, /\bharness-scout\b/);
+    assert.match(planner, /\bharness-architect\b/);
+    assert.match(planner, /\bharness-verify\b/);
+    assert.match(node, /\bharness-flow\b/);
+    assert.doesNotMatch(planner + node, /harness:/);
+  });
+
   test('hooks point at the runtime, speak codex and cover apply_patch', () => {
     const hooks = JSON.parse(read(target.hooksFile)).hooks;
     assert.deepEqual(Object.keys(hooks).sort(), ['PreToolUse', 'SessionStart', 'Stop']);
@@ -120,6 +237,63 @@ describe('generated files', () => {
 });
 
 describe("the user's own files", () => {
+  test('uninstall without a registry removes local rules but keeps shared files for other profiles', () => {
+    const { home, target } = fakeUser();
+    const other = userTarget({ HOME: home, CODEX_HOME: path.join(home, 'second') });
+    install(target);
+    install(other);
+    const files = [other.rulesFile, path.join(other.runtime, 'scripts/verify.mjs'), path.join(other.skills, 'harness-flow/SKILL.md')];
+    const before = files.map(read);
+    fs.unlinkSync(target.homesFile);
+
+    uninstall(target);
+    assert.ok(!fs.existsSync(target.rulesFile));
+    assert.deepEqual(files.map(read), before);
+    assert.ok(!fs.existsSync(target.homesFile));
+  });
+
+  test('only the last CODEX_HOME uninstall removes shared runtime and skills', () => {
+    const { home, target } = fakeUser();
+    const second = userTarget({ HOME: home, CODEX_HOME: path.join(home, 'second') });
+    install(target);
+    install(second);
+    const script = path.join(second.runtime, 'scripts', 'verify.mjs');
+    const skill = path.join(second.skills, 'harness-flow', 'SKILL.md');
+    const files = [script, skill, second.hooksFile, second.rulesFile, path.join(second.agents, 'harness-scout.toml')];
+    const before = files.map(read);
+
+    uninstall(target);
+    assert.ok(!fs.existsSync(target.rulesFile));
+    assert.ok(!fs.existsSync(target.hooksFile));
+    assert.ok(!fs.existsSync(path.join(target.agents, 'harness-scout.toml')));
+    assert.deepEqual(JSON.parse(read(second.homesFile)), [second.codexHome]);
+    assert.deepEqual(files.map(read), before);
+
+    uninstall(second);
+    assert.ok(!fs.existsSync(second.runtime));
+    assert.ok(!fs.existsSync(path.dirname(skill)));
+  });
+
+  for (const action of ['reinstall', 'uninstall']) {
+    test(`${action} keeps foreign hooks and matcher in a mixed group`, () => {
+      const { target } = fakeUser();
+      install(target);
+      const config = JSON.parse(read(target.hooksFile));
+      const [group] = config.hooks.PreToolUse;
+      const managed = [...group.hooks];
+      const foreign = { type: 'command', command: 'echo checked', timeout: 8 };
+      group.hooks.push(foreign);
+      fs.writeFileSync(target.hooksFile, JSON.stringify(config));
+
+      if (action === 'reinstall') install(target);
+      else uninstall(target);
+      assert.ok(fs.existsSync(target.hooksFile));
+      const groups = JSON.parse(read(target.hooksFile)).hooks.PreToolUse;
+      assert.deepEqual(groups.flatMap((item) => item.hooks).filter((hook) => hook.command !== foreign.command), action === 'reinstall' ? managed : []);
+      assert.deepEqual(groups.filter((item) => item.matcher === group.matcher).flatMap((item) => item.hooks).filter((hook) => hook.command === foreign.command), [foreign]);
+    });
+  }
+
   test('existing content survives install, re-install and uninstall', () => {
     const { target } = fakeUser();
     fs.mkdirSync(path.dirname(target.rulesFile), { recursive: true });
@@ -166,5 +340,144 @@ describe("the user's own files", () => {
     uninstall(target);
     assert.ok(!fs.existsSync(path.join(dir, 'AGENTS.md')));
     assert.ok(!fs.existsSync(path.join(dir, '.codex/harness')));
+  });
+});
+
+describe('Codex rebuild', () => {
+  function run(cli, ...args) {
+    const result = spawnSync(process.execPath, [cli, ...args], { env: baseEnv, encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    return { code: result.status, text: result.stdout + result.stderr };
+  }
+
+  function previewFixture() {
+    const dir = fs.realpathSync(newDir('preview'));
+    for (const part of ['adapters', 'plugin']) {
+      fs.cpSync(path.resolve(import.meta.dirname, '..', part), path.join(dir, part), { recursive: true });
+    }
+    return {
+      dir,
+      target: projectTarget(path.join(dir, 'dist/codex')),
+      build() {
+        const result = run(path.join(dir, 'adapters/codex/build.mjs'));
+        assert.equal(result.code, 0, result.text);
+      },
+    };
+  }
+
+  test('preview rejects a symlinked dist before writing outside the project', () => {
+    const { dir } = previewFixture();
+    const dist = path.join(dir, 'dist');
+    const outside = newDir('external');
+    fs.symlinkSync(outside, dist);
+
+    const result = run(path.join(dir, 'adapters/codex/build.mjs'));
+    assert.deepEqual(fs.readdirSync(outside), []);
+    assert.equal(fs.readlinkSync(dist), outside);
+    assert.equal(result.code, 1, result.text);
+  });
+
+  test('repeating preview refreshes generated files and keeps local additions', () => {
+    const { build, target } = previewFixture();
+    build();
+    const script = path.join(target.runtime, 'scripts/verify.mjs');
+    const original = read(script);
+    fs.writeFileSync(script, 'obsolete');
+    const local = [path.dirname(target.rulesFile), target.runtime, path.join(target.skills, 'harness-testing')]
+      .map((dir) => path.join(dir, 'mine.txt'));
+    for (const file of local) fs.writeFileSync(file, 'mine');
+
+    build();
+    assert.equal(read(script), original);
+    for (const file of local) assert.equal(read(file), 'mine');
+    assert.equal(read(target.rulesFile).match(/harness:begin/g).length, 1);
+  });
+
+  for (const edited of [false, true]) {
+    test(`preview ${edited ? 'keeps edited' : 'removes unchanged'} files no longer shipped`, () => {
+      const { build, dir, target } = previewFixture();
+      const files = [
+        ['scripts', path.join(target.runtime, 'scripts')],
+        ['skills/testing', path.join(target.skills, 'harness-testing')],
+      ].map(([src, dest]) => [path.join(dir, 'plugin', src, 'old.md'), path.join(dest, 'old.md')]);
+      for (const [source] of files) fs.writeFileSync(source, 'shipped\n');
+      build();
+      for (const [source, file] of files) {
+        assert.equal(read(file), 'shipped\n');
+        fs.unlinkSync(source);
+        if (edited) fs.writeFileSync(file, 'local edit');
+      }
+
+      build();
+      for (const [, file] of files) {
+        if (edited) assert.equal(read(file), 'local edit');
+        else assert.ok(!fs.existsSync(file), file);
+      }
+    });
+  }
+
+  const cli = path.resolve(import.meta.dirname, '../adapters/codex/build.mjs');
+  for (const relative of ['.codex/harness/scripts/verify.mjs', '.agents/skills/harness-testing', '.codex/hooks.json', 'AGENTS.md']) {
+    for (const action of ['status', 'install']) {
+      test(`${action} rejects a symlink at ${relative}`, () => {
+        const dir = newDir('project');
+        install(projectTarget(dir));
+        const link = path.join(dir, relative);
+        const outside = path.join(newDir('external'), 'copy');
+        fs.renameSync(link, outside);
+        fs.symlinkSync(outside, link);
+        const file = fs.statSync(outside).isDirectory() ? path.join(outside, 'SKILL.md') : outside;
+        // Status must reject even a byte-identical copy. Install must not repair an external file.
+        if (action === 'install') fs.writeFileSync(file, '{}');
+        const before = read(file);
+        const args = action === 'status' ? ['--status'] : [];
+        const result = run(cli, ...args, '--project', dir);
+        assert.equal(read(file), before);
+        assert.equal(fs.readlinkSync(link), outside);
+        assert.equal(result.code, 1, result.text);
+      });
+    }
+  }
+
+  test('reinstall preserves a local directory that replaced a retired runtime file', () => {
+    const target = projectTarget(newDir('project'));
+    install(target);
+    const manifest = path.join(target.runtime, '.harness-files.json');
+    const retired = path.join(target.runtime, 'scripts/retired.mjs');
+    const hash = createHash('sha256').update('old script').digest('hex');
+    fs.writeFileSync(manifest, JSON.stringify({ [retired]: hash }));
+    fs.mkdirSync(retired);
+    const local = path.join(retired, 'mine.txt');
+    fs.writeFileSync(local, 'mine');
+
+    install(target);
+    assert.equal(read(local), 'mine');
+    assert.ok(!Object.hasOwn(JSON.parse(read(manifest)), retired));
+  });
+
+  test('a matching manifest hash cannot authorize deletion outside the installation', () => {
+    const dir = newDir('project');
+    const target = projectTarget(dir);
+    install(target);
+    const manifest = path.join(target.runtime, '.harness-files.json');
+    const outside = newDir('external');
+    const scripts = path.join(target.runtime, 'scripts');
+    fs.symlinkSync(outside, path.join(scripts, 'old'));
+    const retired = path.join(scripts, 'retired.mjs');
+    const files = [
+      retired,
+      path.join(outside, 'absolute'),
+      `${scripts}/${path.relative(scripts, outside)}/relative`,
+      path.join(scripts, 'old/link'),
+    ];
+    const hash = createHash('sha256').update('mine').digest('hex');
+    for (const file of files) fs.writeFileSync(file, 'mine');
+    fs.writeFileSync(manifest, JSON.stringify(Object.fromEntries(files.map((file) => [file, hash]))));
+
+    const result = run(cli, '--project', dir);
+    assert.equal(result.code, 0, result.text);
+    assert.ok(!fs.existsSync(retired), retired);
+    for (const name of ['absolute', 'relative', 'link']) assert.equal(read(path.join(outside, name)), 'mine');
   });
 });

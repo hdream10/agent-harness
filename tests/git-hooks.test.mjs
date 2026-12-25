@@ -1,13 +1,16 @@
 // The prohibitions must really block: every case drives real git through the hooks.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, describe, test } from 'node:test';
 import { decide } from '../plugin/hooks/guard.mjs';
-import { agentMarkers, cleanup, commit, commitOk, git, hooksDir, newDir, newRemotePair, newRepo, rebaseFeature, remove, write } from './helpers.mjs';
+import { agentMarkers, baseEnv, cleanup, commit, commitOk, git, hooksDir, newDir, newRemotePair, newRepo, rebaseFeature, remove, write } from './helpers.mjs';
 
 after(cleanup);
+
+const agent = { CLAUDECODE: '1' };
 
 function blocked(res, rule) {
   assert.notEqual(res.status, 0, `expected a block, got success:\n${res.out}`);
@@ -18,46 +21,227 @@ function passed(res) {
   assert.equal(res.status, 0, `expected success, got:\n${res.out}`);
 }
 
+const push = (repo, env = agent, ...refs) => git(repo, ['push', '-q', 'origin', ...(refs.length ? refs : ['HEAD'])], env);
+const onServer = (repo) => git(repo, ['ls-remote', 'origin']).stdout;
+
+// An agent session is stopped and nothing on the server has moved.
+function refused(repo, rule, { env = agent, refs = [] } = {}) {
+  const before = onServer(repo);
+  const res = push(repo, env, ...refs);
+  blocked(res, rule);
+  assert.equal(onServer(repo), before, 'the refused push changed the server');
+  return res;
+}
+
+// A person is told what happened to the tests and is not stopped.
+function noticed(res) {
+  passed(res);
+  assert.match(res.stderr, /harness: внимание \[tests\]/, res.out);
+  assert.doesNotMatch(res.stderr, /ЗАПРЕТ/);
+}
+
 const twoTests = `import { expect, test } from 'vitest';
 test('adds', () => { expect(1 + 1).toBe(2); });
 test('subtracts', () => { expect(2 - 1).toBe(1); });
 `;
+const oneTest = `${twoTests.split('\n').slice(0, 2).join('\n')}\n`;
+
+// Fixtures that the rules catch are assembled at run time: written out literally,
+// they would stop a push of this very file once the hooks are installed.
+const call = (...parts) => `${parts.join('.')}(`;
+
+// `main` with these files is on the server, a working branch is checked out from it.
+// With `pushed` the branch is on the server too, with a commit of its own.
+function workBranch(files = { 'src/math.test.ts': twoTests }, { pushed = false } = {}) {
+  const pair = newRemotePair('main');
+  for (const [file, content] of Object.entries(files)) write(pair.repo, file, content);
+  commitOk(pair.repo, 'chore: start', { HARNESS_ALLOW: 'all' });
+  passed(push(pair.repo, {}, 'main'));
+  passed(git(pair.repo, ['checkout', '-q', '-b', 'feature/x']));
+  if (pushed) {
+    write(pair.repo, 'work.txt', 'work\n');
+    commitOk(pair.repo, 'feat: work');
+    passed(push(pair.repo, {}));
+  }
+  return pair;
+}
+
+// Somebody else's change reaches `main` on the server; the working branch stays checked out.
+function mainMovesOn(repo, change) {
+  passed(git(repo, ['checkout', '-q', 'main']));
+  change();
+  passed(commit(repo, 'chore: what the others did', { HARNESS_ALLOW: 'all' }));
+  passed(push(repo, {}, 'main'));
+  passed(git(repo, ['checkout', '-q', 'feature/x']));
+}
 
 describe('tests rule', () => {
-  test('removing a test is blocked', () => {
-    const repo = newRepo();
-    write(repo, 'src/math.test.ts', twoTests);
-    commitOk(repo, 'test: math');
-    write(repo, 'src/math.test.ts', twoTests.split('\n').slice(0, 2).join('\n') + '\n');
-    blocked(commit(repo), 'tests');
+  // The commit is free for everybody; what leaves for the server is what counts.
+  const removed = (repo) => write(repo, 'src/math.test.ts', oneTest);
+  const deleted = (repo) => remove(repo, 'src/math.test.ts');
+  const skipped = (repo) => write(repo, 'src/math.test.ts', `${twoTests}${call('test', 'skip')}'later', () => {});\n`);
+
+  for (const [name, change] of [['removing a test', removed], ['deleting a test file', deleted], ['a new skip', skipped]]) {
+    test(`${name}: the commit passes, the push of an agent session is blocked`, () => {
+      const { repo } = workBranch();
+      change(repo);
+      passed(commit(repo, 'feat: change', agent));
+      assert.match(refused(repo, 'tests').stderr, /src\/math\.test\.ts/);
+    });
+
+    test(`${name}: a person commits and pushes, and is told the same facts`, () => {
+      const { repo } = workBranch();
+      change(repo);
+      passed(commit(repo));
+      const facts = (res) => res.stderr.split('\n').filter((line) => line.includes('src/math.test.ts')).map((line) => line.trim());
+      const told = facts(refused(repo, 'tests'));
+      assert.ok(told.length > 0);
+      const res = push(repo, {});
+      noticed(res);
+      assert.deepEqual(facts(res), told);
+      assert.equal(git(repo, ['rev-parse', 'origin/feature/x']).stdout, git(repo, ['rev-parse', 'HEAD']).stdout);
+    });
+  }
+
+  test('HARNESS_NOTICE does not turn the block of an agent session into a notice', () => {
+    const { repo } = workBranch();
+    removed(repo);
+    passed(commit(repo, 'feat: change', { ...agent, HARNESS_NOTICE: 'yes' }));
+    refused(repo, 'tests', { env: { ...agent, HARNESS_NOTICE: 'yes' } });
   });
 
-  test('deleting a test file is blocked', () => {
-    const repo = newRepo();
-    write(repo, 'src/math.test.ts', twoTests);
-    commitOk(repo, 'test: math');
-    remove(repo, 'src/math.test.ts');
-    blocked(commit(repo), 'tests');
+  test('a push to a directory of this machine is free', () => {
+    const { repo, remote } = workBranch();
+    git(repo, ['remote', 'set-url', 'origin', remote]);
+    removed(repo);
+    passed(commit(repo, 'feat: change', agent));
+    const res = push(repo);
+    passed(res);
+    assert.doesNotMatch(res.stderr, /harness/);
   });
 
-  // A merge that ends in a conflict is concluded by a commit, and the hook compared it with
-  // HEAD: the session was blamed for the tests the merged branch had removed.
+  test('one bad branch among several stops the whole push', () => {
+    const { repo } = workBranch();
+    removed(repo);
+    passed(commit(repo));
+    passed(git(repo, ['checkout', '-q', '-b', 'feature/clean', 'main']));
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    refused(repo, 'tests', { refs: ['feature/clean', 'feature/x'] });
+    refused(repo, 'tests', { refs: ['feature/x', 'feature/clean'] });
+    passed(push(repo, agent, 'feature/clean'));
+  });
+
+  describe('the whole branch is compared with the server', () => {
+    test('a test moved to another file by neighbouring commits passes', () => {
+      const { repo } = workBranch();
+      removed(repo);
+      passed(commit(repo, 'refactor: take the test out', agent));
+      const lines = twoTests.split('\n');
+      write(repo, 'src/sub.test.ts', `${lines[0]}\n${lines[2]}\n`);
+      passed(commit(repo, 'refactor: put it here', agent));
+      passed(push(repo));
+    });
+
+    test('a test that never reached the server may go', () => {
+      const { repo } = workBranch();
+      write(repo, 'src/draft.test.ts', twoTests);
+      passed(commit(repo, 'test: draft', agent));
+      remove(repo, 'src/draft.test.ts');
+      passed(commit(repo, 'test: no draft', agent));
+      passed(push(repo));
+    });
+
+    test('a test this branch has already brought to the server may not', () => {
+      const { repo } = workBranch({ 'src/math.test.ts': twoTests, 'src/own.test.ts': oneTest }, { pushed: true });
+      write(repo, 'src/own.test.ts', twoTests);
+      passed(commit(repo, 'test: own', agent));
+      passed(push(repo));
+      write(repo, 'src/own.test.ts', oneTest);
+      passed(commit(repo, 'test: no own', agent));
+      assert.match(refused(repo, 'tests').stderr, /src\/own\.test\.ts/);
+    });
+
+    test('a removal a person has already pushed is not asked again', () => {
+      const { repo } = workBranch(undefined, { pushed: true });
+      removed(repo);
+      passed(commit(repo, 'test: drop obsolete'));
+      noticed(push(repo, {}));
+      write(repo, 'a.txt', 'a\n');
+      passed(commit(repo, 'feat: a', agent));
+      passed(push(repo));
+    });
+
+    test('keeping the already pushed side of a conflict cannot drop a test added on main to an existing file', () => {
+      const file = 'src/math.test.ts';
+      const { repo } = workBranch({ [file]: oneTest });
+      const ours = `${oneTest}// ours\n`;
+      write(repo, file, ours);
+      commitOk(repo, 'test: note');
+      passed(push(repo));
+      mainMovesOn(repo, () => write(repo, file, twoTests));
+      assert.equal(git(repo, ['merge', '-q', 'main'], agent).status, 1);
+      assert.match(git(repo, ['status', '--porcelain', '--', file]).stdout, /^UU /);
+      write(repo, file, ours);
+      passed(commit(repo, 'merge: main', agent));
+      assert.ok(refused(repo, 'tests').stderr.includes(file));
+      write(repo, file, `${twoTests}// ours\n`);
+      passed(commit(repo, 'test: restore coverage', agent));
+      passed(push(repo));
+    });
+
+    for (const pushed of [false, true]) {
+      const kind = pushed ? 'a branch already on the server' : 'a new branch';
+
+      test(`${kind}: what the merged main branch removed is not the pusher's, its own removal is`, () => {
+        const { repo } = workBranch({ 'src/math.test.ts': twoTests, 'src/own.test.ts': twoTests }, { pushed });
+        write(repo, 'a.txt', 'a\n');
+        commitOk(repo, 'feat: a');
+        mainMovesOn(repo, () => removed(repo));
+        passed(git(repo, ['merge', '-q', '--no-edit', 'main'], agent));
+        write(repo, 'src/own.test.ts', oneTest);
+        passed(commit(repo, 'test: drop own', agent));
+        const { stderr } = refused(repo, 'tests');
+        assert.match(stderr, /src\/own\.test\.ts/);
+        assert.doesNotMatch(stderr, /src\/math\.test\.ts/);
+        // without its own removal the same merge leaves freely
+        passed(git(repo, ['reset', '-q', '--hard', 'HEAD~1'], agent));
+        passed(push(repo));
+      });
+
+      test(`${kind}: a test of the main branch lost in a conflict is caught`, () => {
+        const { repo } = workBranch({ 'src/math.test.ts': oneTest }, { pushed });
+        write(repo, 'src/math.test.ts', `${oneTest}// ours\n`);
+        commitOk(repo, 'test: note');
+        mainMovesOn(repo, () => write(repo, 'src/math.test.ts', twoTests));
+        assert.notEqual(git(repo, ['merge', '-q', 'main'], agent).status, 0);
+        write(repo, 'src/math.test.ts', `${oneTest}// ours\n`);
+        passed(commit(repo, 'merge: main', agent));
+        assert.match(refused(repo, 'tests').stderr, /src\/math\.test\.ts/);
+      });
+    }
+  });
+
+  // The main branch is merged with conflicts: the session must not be blamed for the tests
+  // the others removed, nor get away with the ones it lost while resolving.
   describe('concluding a merge', () => {
     const pkg = (version, deps) => `${JSON.stringify({ name: 'x', version, dependencies: deps }, null, 2)}\n`;
     const tests = (...names) => names.map((name) => `test('${name}', () => {});\n`).join('');
     const clash = { ours: tests('one', 'two, ours', 'three'), theirs: tests('one', 'two, theirs') };
-    // each side adds a test of its own, the branch switches one off. The marker is put
-    // together at run time, as the fixtures below are: literally, it would stop this file.
+    // each side adds a test of its own, the main branch switches one off. The marker is put
+    // together at run time, as the fixtures above are: literally, it would stop this file.
     const off = ['test', 'skip'].join('.');
     const grow = { ours: tests('one', 'o'), theirs: `${off}('one', () => {});\n${tests('t')}`, both: `${off}('one', () => {});\n${tests('o', 't')}` };
-    // both change the first test, the branch removes the last one away from the conflict
+    // both change the first test, the main branch removes the last one away from the conflict
     const gap = '// 1\n// 2\n// 3\n// 4\n// 5\n';
     const trim = { base: `${tests('one')}${gap}${tests('two', 'three')}`, ours: `${tests('one, ours')}${gap}${tests('two', 'three')}`, theirs: `${tests('one, theirs')}${gap}${tests('two')}`, both: `${tests('one, both')}${gap}${tests('two')}` };
-    // `theirs` removes two test files, adds CI and a dependency; `main` bumps the version.
-    // Both change the notes, tests, a workflow and a test file one of them removed, and
-    // both add the same new test file: seven conflicts, resolved the plain way.
-    function conflict() {
-      const repo = newRepo();
+    // `main` on the server removes two test files, adds CI and a dependency; the working
+    // branch bumps the version. Both change the notes, tests, a workflow and a test file one
+    // of them removed, and both add the same new test file: seven conflicts, resolved the
+    // plain way. The branch is on the server already, unless `pushed` says otherwise.
+    function conflict({ pushed = true } = {}) {
+      const { repo } = newRemotePair('main');
+      const lifted = { HARNESS_ALLOW: 'all' };
       write(repo, 'src/math.test.ts', twoTests);
       write(repo, 'src/own.test.ts', twoTests);
       write(repo, 'src/both.test.ts', `${twoTests}// end\n`);
@@ -68,21 +252,9 @@ describe('tests rule', () => {
       write(repo, '.github/workflows/ci.yml', 'on: push\n');
       write(repo, 'package.json', pkg('1.0.0', { a: '1.0.0' }));
       write(repo, 'notes.txt', 'one\n');
-      commitOk(repo, 'test: math', { HARNESS_ALLOW: 'deps,protected' });
-      git(repo, ['checkout', '-q', '-b', 'theirs']);
-      remove(repo, 'src/math.test.ts');
-      remove(repo, 'src/gone.test.ts');
-      write(repo, 'src/both.test.ts', `${twoTests.split('\n').slice(0, 2).join('\n')}\n// end\n`);
-      write(repo, 'src/clash.test.ts', clash.theirs);
-      write(repo, 'src/grow.test.ts', grow.theirs);
-      write(repo, 'src/trim.test.ts', trim.theirs);
-      write(repo, 'src/same.test.ts', tests('same', 'theirs'));
-      write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
-      write(repo, '.github/workflows/ci.yml', 'on: [push, pull_request]\n');
-      write(repo, 'package.json', pkg('1.0.0', { a: '1.0.0', lodash: '4.0.0' }));
-      write(repo, 'notes.txt', 'theirs\n');
-      commitOk(repo, 'chore: what the others did', { HARNESS_ALLOW: 'tests,protected,deps' });
-      git(repo, ['checkout', '-q', 'main']);
+      commitOk(repo, 'test: math', lifted);
+      passed(push(repo, {}, 'main'));
+      git(repo, ['checkout', '-q', '-b', 'feature/x']);
       write(repo, 'notes.txt', 'ours\n');
       write(repo, 'package.json', pkg('1.1.0', { a: '1.0.0' }));
       write(repo, 'src/both.test.ts', `// start\n${twoTests}// end\n`);
@@ -92,8 +264,22 @@ describe('tests rule', () => {
       write(repo, 'src/gone.test.ts', tests('one', 'two, renamed'));
       write(repo, 'src/same.test.ts', tests('same', 'ours'));
       write(repo, '.github/workflows/ci.yml', 'on: workflow_dispatch\n');
-      commitOk(repo, 'docs: notes', { HARNESS_ALLOW: 'protected' });
-      assert.notEqual(git(repo, ['merge', '-q', 'theirs']).status, 0);
+      commitOk(repo, 'docs: notes', lifted);
+      if (pushed) passed(push(repo, {}));
+      mainMovesOn(repo, () => {
+        remove(repo, 'src/math.test.ts');
+        remove(repo, 'src/gone.test.ts');
+        write(repo, 'src/both.test.ts', `${oneTest}// end\n`);
+        write(repo, 'src/clash.test.ts', clash.theirs);
+        write(repo, 'src/grow.test.ts', grow.theirs);
+        write(repo, 'src/trim.test.ts', trim.theirs);
+        write(repo, 'src/same.test.ts', tests('same', 'theirs'));
+        write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
+        write(repo, '.github/workflows/ci.yml', 'on: [push, pull_request]\n');
+        write(repo, 'package.json', pkg('1.0.0', { a: '1.0.0', lodash: '4.0.0' }));
+        write(repo, 'notes.txt', 'theirs\n');
+      });
+      assert.notEqual(git(repo, ['merge', '-q', 'main']).status, 0);
       for (const file of ['notes.txt', 'src/clash.test.ts', 'src/grow.test.ts', 'src/trim.test.ts', 'src/gone.test.ts', 'src/same.test.ts', '.github/workflows/ci.yml']) {
         assert.match(git(repo, ['status', '--porcelain', '--', file]).stdout, /^(UU|AA|UD) /, file);
       }
@@ -107,134 +293,501 @@ describe('tests rule', () => {
       return repo;
     }
 
-    test('what the branch brought is not the commit\'s, nor is a conflict resolved to one of the sides', () => {
-      const repo = conflict();
-      passed(commit(repo, 'merge: theirs'));
-      assert.equal(git(repo, ['rev-list', '--count', '--merges', 'HEAD']).stdout.trim(), '1');
-      assert.ok(!fs.existsSync(path.join(repo, '.git', 'harness-merge-index')));
-    });
+    // The commit that concludes the merge is free, the push answers for the lost tests.
+    function losesTests(repo, file) {
+      passed(commit(repo, 'merge: main', agent));
+      assert.match(refused(repo, 'tests').stderr, new RegExp(file.replaceAll('.', '\\.')));
+    }
+
+    for (const pushed of [true, false]) {
+      test(`what the main branch brought is not the pusher's, nor is a conflict resolved to one of the sides (${pushed ? 'pushed' : 'new'} branch)`, () => {
+        const repo = conflict({ pushed });
+        passed(commit(repo, 'merge: main', agent));
+        assert.equal(git(repo, ['rev-list', '--count', '--merges', 'HEAD']).stdout.trim(), '1');
+        passed(push(repo));
+        assert.deepEqual(fs.readdirSync(path.join(repo, '.git')).filter((file) => file.includes('harness-merge')), []);
+      });
+    }
 
     test('a conflicted test put together by hand keeps the tests of both sides', () => {
       const repo = conflict();
       write(repo, 'src/clash.test.ts', tests('one', 'two, both', 'three'));
-      passed(commit(repo, 'merge: theirs'));
+      passed(commit(repo, 'merge: main', agent));
+      passed(push(repo));
     });
 
-    test('its own tests lost in a conflict are the commit\'s: by hand, or with the branch\'s version taken whole', () => {
+    test('its own tests lost in a conflict are the pusher\'s: by hand, or with the main branch\'s version taken whole', () => {
       const byHand = conflict();
       write(byHand, 'src/clash.test.ts', tests('one', 'two, both'));
-      blocked(commit(byHand, 'merge: theirs'), 'tests');
+      losesTests(byHand, 'src/clash.test.ts');
       const taken = conflict();
       write(taken, 'src/clash.test.ts', clash.theirs);
-      blocked(commit(taken, 'merge: theirs'), 'tests');
+      losesTests(taken, 'src/clash.test.ts');
     });
 
-    test('a test each side added is kept: dropped by hand or with the branch\'s version, it is the commit\'s', () => {
+    test('a test each side added is kept: dropped by hand or with the main branch\'s version, it is the pusher\'s', () => {
       const byHand = conflict();
       write(byHand, 'src/grow.test.ts', `${grow.theirs}// resolved\n`);
-      blocked(commit(byHand, 'merge: theirs'), 'tests');
+      losesTests(byHand, 'src/grow.test.ts');
       const taken = conflict();
       write(taken, 'src/grow.test.ts', grow.theirs);
-      blocked(commit(taken, 'merge: theirs'), 'tests');
-      // a test switched off while resolving is new, the one the branch switched off is not
+      losesTests(taken, 'src/grow.test.ts');
+      // a test switched off while resolving is new, the one the main branch switched off is not
       const weak = conflict();
       write(weak, 'src/grow.test.ts', grow.both.replace("test('o'", `${off}('o'`));
-      blocked(commit(weak, 'merge: theirs'), 'tests');
+      losesTests(weak, 'src/grow.test.ts');
     });
 
     test('a protected file merged by hand goes to the human, left as this side has it does not', () => {
       const repo = conflict();
       write(repo, '.github/workflows/ci.yml', 'on: [push, workflow_dispatch]\n');
-      blocked(commit(repo, 'merge: theirs'), 'protected');
+      passed(commit(repo, 'merge: main', agent));
+      refused(repo, 'protected');
       write(repo, '.github/workflows/ci.yml', 'on: workflow_dispatch\n');
-      passed(commit(repo, 'merge: theirs'));
+      passed(commit(repo, 'ci: as it was', agent));
+      passed(push(repo));
     });
 
     test('its own weakening is: a test dropped while resolving', () => {
       const repo = conflict();
-      write(repo, 'src/own.test.ts', twoTests.split('\n').slice(0, 2).join('\n') + '\n');
-      blocked(commit(repo, 'merge: theirs'), 'tests');
+      write(repo, 'src/own.test.ts', oneTest);
+      losesTests(repo, 'src/own.test.ts');
     });
 
-    test('its own side thrown away is: a test file the branch never had', () => {
+    test('its own side thrown away is: a test file the main branch never touched', () => {
       const repo = conflict();
       remove(repo, 'src/own.test.ts');
-      blocked(commit(repo, 'merge: theirs'), 'tests');
+      losesTests(repo, 'src/own.test.ts');
     });
 
-    test('a dependency and a protected file of its own are', () => {
+    test('a dependency of its own stops the commit', () => {
       const repo = conflict();
       write(repo, 'package.json', pkg('1.1.0', { a: '1.0.0', lodash: '4.0.0', 'left-pad': '1.0.0' }));
-      blocked(commit(repo, 'merge: theirs'), 'deps');
+      const res = commit(repo, 'merge: main');
+      blocked(res, 'deps');
+      assert.match(res.stderr, /left-pad/);
+      assert.doesNotMatch(res.stderr, /lodash/);
+    });
+
+    test('a protected file of its own stops the push', () => {
+      const repo = conflict();
       write(repo, 'package.json', pkg('1.1.0', { a: '1.0.0', lodash: '4.0.0' }));
       write(repo, '.gitlab-ci.yml', 'stages: [test, deploy]\n');
-      blocked(commit(repo, 'merge: theirs'), 'protected');
+      passed(commit(repo, 'merge: main', agent));
+      assert.match(refused(repo, 'protected').stderr, /\.gitlab-ci\.yml/);
     });
   });
 
-  // Fixtures that the rules catch are assembled at run time: written out literally,
-  // they would stop a commit of this very file once the hooks are installed.
-  const call = (...parts) => `${parts.join('.')}(`;
   for (const marker of [call('test', 'skip'), call('test', 'only'), call('it', 'fixme'), call(`x${'it'}`), call('describe', 'skip')]) {
-    test(`new ${marker} is blocked`, () => {
-      const repo = newRepo();
-      write(repo, 'src/math.test.ts', twoTests);
-      commitOk(repo, 'test: math');
+    test(`new ${marker} is committed, but not pushed`, () => {
+      const { repo } = workBranch();
       write(repo, 'src/math.test.ts', `${twoTests}${marker}'later', () => {});\n`);
-      blocked(commit(repo), 'tests');
+      passed(commit(repo, 'feat: change', agent));
+      refused(repo, 'tests');
     });
   }
 
-  test('python: removed test and new skip marker are blocked', () => {
-    const repo = newRepo();
-    write(repo, 'tests/test_math.py', 'def test_add():\n    assert 1 + 1 == 2\n\ndef test_sub():\n    assert 2 - 1 == 1\n');
-    commitOk(repo, 'test: math');
+  test('python: a removed test and a new skip marker are blocked on push', () => {
+    const { repo } = workBranch({ 'tests/test_math.py': 'def test_add():\n    assert 1 + 1 == 2\n\ndef test_sub():\n    assert 2 - 1 == 1\n' });
     write(repo, 'tests/test_math.py', 'def test_add():\n    assert 1 + 1 == 2\n');
-    blocked(commit(repo), 'tests');
+    passed(commit(repo, 'feat: change', agent));
+    refused(repo, 'tests');
     write(repo, 'tests/test_math.py', `import pytest\n\ndef test_add():\n    assert 1 + 1 == 2\n\n@pytest.mark.${'skip'}\ndef test_sub():\n    assert 2 - 1 == 1\n`);
-    blocked(commit(repo), 'tests');
+    passed(commit(repo, 'feat: change', agent));
+    refused(repo, 'tests');
   });
 
   test('editing a test body keeps the count and passes', () => {
-    const repo = newRepo();
-    write(repo, 'src/math.test.ts', twoTests);
-    commitOk(repo, 'test: math');
+    const { repo } = workBranch();
     write(repo, 'src/math.test.ts', twoTests.replace('toBe(2)', 'toEqual(2)'));
     passed(commit(repo));
+    passed(push(repo));
   });
 
   test('moving a test between files in one commit passes', () => {
-    const repo = newRepo();
-    write(repo, 'src/math.test.ts', twoTests);
-    commitOk(repo, 'test: math');
+    const { repo } = workBranch();
     const lines = twoTests.split('\n');
     write(repo, 'src/math.test.ts', `${lines[0]}\n${lines[1]}\n`);
     write(repo, 'src/sub.test.ts', `${lines[0]}\n${lines[2]}\n`);
     passed(commit(repo));
+    passed(push(repo));
   });
 
   test('removing playwright test.use / test.step is not a removed test', () => {
-    const repo = newRepo();
     const spec = "import { test } from '@playwright/test';\ntest.use({ locale: 'ru' });\ntest('opens', async ({ page }) => {\n  await test.step('go', async () => {});\n});\n";
-    write(repo, 'e2e/open.spec.ts', spec);
-    commitOk(repo, 'test: e2e');
+    const { repo } = workBranch({ 'e2e/open.spec.ts': spec });
     write(repo, 'e2e/open.spec.ts', spec.replace("test.use({ locale: 'ru' });\n", '').replace("  await test.step('go', async () => {});\n", ''));
     passed(commit(repo));
+    passed(push(repo));
   });
 
   test('a human can lift the rule for one command or for a repository', () => {
+    const { repo } = workBranch({ 'src/math.test.ts': twoTests, 'src/other.test.ts': twoTests });
+    remove(repo, 'src/math.test.ts');
+    passed(commit(repo, 'test: drop obsolete', agent));
+    refused(repo, 'tests');
+    passed(push(repo, { ...agent, HARNESS_ALLOW: 'tests' }));
+
+    remove(repo, 'src/other.test.ts');
+    passed(commit(repo, 'test: drop other', agent));
+    refused(repo, 'tests');
+    git(repo, ['config', '--add', 'harness.allow', 'tests']);
+    passed(push(repo));
+  });
+});
+
+// Where the comparison starts when the clone knows little about the server.
+describe('what is already on the server', () => {
+  const tracking = (repo) => git(repo, ['for-each-ref', 'refs/remotes']).stdout;
+
+  test('an unreadable branch tip stops an agent and warns a person at the pre-push boundary', () => {
+    const cwd = newDir();
+    const url = pathToFileURL(newDir()).href;
+    const input = `refs/heads/work ${'1'.repeat(40)} refs/heads/work ${'0'.repeat(40)}\n`;
+    const check = (env) => spawnSync('sh', [path.join(hooksDir, 'checks', 'pre-push'), 'origin', url], {
+      cwd, input, env: { ...baseEnv, ...env }, encoding: 'utf8',
+    });
+    for (const marker of [{ CODEX_THREAD_ID: 'push' }, agent]) {
+      const res = check(marker);
+      assert.equal(res.status, 1, res.stderr);
+      assert.match(res.stderr, /harness: ЗАПРЕТ/);
+      assert.match(res.stderr, /refs\/heads\/work/);
+    }
+    const person = check({});
+    assert.equal(person.status, 0, person.stderr);
+    assert.match(person.stderr, /harness: внимание/);
+    assert.match(person.stderr, /refs\/heads\/work/);
+    assert.doesNotMatch(person.stderr, /ЗАПРЕТ/);
+  });
+
+  // The server has `main` of this repository, yet the clone has never fetched from it.
+  function neverFetched() {
+    const remote = newDir('server');
+    passed(git(remote, ['init', '-q', '--bare', '-b', 'main']));
+    const url = pathToFileURL(remote).href;
     const repo = newRepo();
     write(repo, 'src/math.test.ts', twoTests);
-    commitOk(repo, 'test: math');
-    remove(repo, 'src/math.test.ts');
-    blocked(commit(repo), 'tests');
-    passed(commit(repo, 'test: drop obsolete', { HARNESS_ALLOW: 'tests' }));
+    write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
+    commitOk(repo, 'chore: start', { HARNESS_ALLOW: 'all' });
+    passed(git(repo, ['push', '-q', url, 'main']));
+    passed(git(repo, ['remote', 'add', 'origin', url]));
+    passed(git(repo, ['checkout', '-q', '-b', 'feature/x']));
+    assert.equal(tracking(repo), '');
+    return repo;
+  }
 
-    write(repo, 'src/other.test.ts', twoTests);
-    commitOk(repo, 'test: other');
-    remove(repo, 'src/other.test.ts');
-    git(repo, ['config', '--add', 'harness.allow', 'tests']);
-    passed(commit(repo, 'test: drop other', { CLAUDECODE: '1' }));
+  test('without tracking refs an ordinary push of an agent session passes', () => {
+    const repo = neverFetched();
+    write(repo, 'a.txt', 'a\n');
+    passed(commit(repo, 'feat: a', agent));
+    passed(push(repo));
+    assert.match(onServer(repo), /refs\/heads\/feature\/x/);
+  });
+
+  test('without tracking refs a removed test and a changed CI file are caught', () => {
+    const repo = neverFetched();
+    write(repo, 'src/math.test.ts', oneTest);
+    write(repo, '.gitlab-ci.yml', 'stages: [deploy]\n');
+    passed(commit(repo, 'feat: change', agent));
+    const res = refused(repo, 'tests');
+    blocked(res, 'protected');
+  });
+
+  test('a commit published on another remote still needs checking on origin', () => {
+    const { repo } = workBranch();
+    const mirror = newDir('mirror');
+    passed(git(mirror, ['init', '-q', '--bare', '-b', 'main']));
+    passed(git(repo, ['remote', 'add', 'mirror', mirror]));
+    write(repo, 'src/math.test.ts', oneTest);
+    write(repo, 'deploy/app.yaml', 'replicas: 2\n');
+    passed(commit(repo, 'feat: change', agent));
+    passed(git(repo, ['push', '-q', 'mirror', 'feature/x'], agent));
+    assert.equal(git(repo, ['rev-parse', 'mirror/feature/x']).stdout, git(repo, ['rev-parse', 'HEAD']).stdout);
+    const res = refused(repo, 'tests', { env: { CODEX_THREAD_ID: 'push' } });
+    blocked(res, 'protected');
+    assert.match(res.stderr, /src\/math\.test\.ts/);
+    assert.match(res.stderr, /deploy\/app\.yaml/);
+  });
+
+  test('a stale tracking ref pointing at HEAD cannot hide a test removal from the push destination', () => {
+    const { repo } = workBranch();
+    remove(repo, 'src/math.test.ts');
+    passed(commit(repo, 'test: drop', agent));
+    passed(git(repo, ['update-ref', 'refs/remotes/origin/feature/x', 'HEAD']));
+    assert.doesNotMatch(onServer(repo), /refs\/heads\/feature\/x/);
+    assert.match(refused(repo, 'tests').stderr, /src\/math\.test\.ts/);
+  });
+
+  test('a separate push URL is checked even when the fetch URL already has this commit', () => {
+    const { repo, remote, url } = workBranch();
+    const mirror = newDir('fetch-only');
+    passed(git(repo, ['clone', '-q', '--bare', remote, mirror]));
+    passed(git(repo, ['remote', 'set-url', 'origin', mirror]));
+    remove(repo, 'src/math.test.ts');
+    passed(commit(repo, 'test: drop', agent));
+    passed(push(repo));
+    assert.match(onServer(repo), /refs\/heads\/feature\/x/);
+    passed(git(repo, ['remote', 'set-url', '--push', 'origin', url]));
+    const before = git(repo, ['ls-remote', url]);
+    passed(before);
+    assert.doesNotMatch(before.stdout, /refs\/heads\/feature\/x/);
+    assert.match(refused(repo, 'tests').stderr, /src\/math\.test\.ts/);
+    assert.equal(git(repo, ['ls-remote', url]).stdout, before.stdout);
+  });
+
+  test('an ambiguous three-way boundary cannot hide a test lost while merging', () => {
+    const { repo } = workBranch(undefined, { pushed: true });
+    for (const side of ['left', 'right']) {
+      passed(git(repo, ['checkout', '-q', '-b', side, 'main']));
+      write(repo, `src/${side}.test.ts`, oneTest);
+      commitOk(repo, `test: ${side}`);
+      passed(push(repo));
+    }
+    passed(git(repo, ['checkout', '-q', 'feature/x']));
+    passed(git(repo, ['merge', '-q', '--no-commit', 'left', 'right']));
+    remove(repo, 'src/right.test.ts');
+    passed(commit(repo, 'merge: both branches', agent));
+    refused(repo, 'tests');
+    noticed(push(repo, {}));
+  });
+
+  test('a failed diff cannot turn a test removal into a clean push', () => {
+    const { repo, url } = workBranch();
+    remove(repo, 'src/math.test.ts');
+    passed(commit(repo, 'test: drop', agent));
+    const bin = newDir('bin');
+    const trace = path.join(bin, 'failed');
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+case " $* " in *" diff "*) touch "${trace}"; exit 128 ;; esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    const head = git(repo, ['rev-parse', 'HEAD']);
+    passed(head);
+    const tip = head.stdout.trim();
+    const input = `refs/heads/feature/x ${tip} refs/heads/feature/x ${'0'.repeat(tip.length)}\n`;
+    const check = (env) => {
+      const res = spawnSync('sh', [path.join(hooksDir, 'checks', 'pre-push'), 'origin', url], {
+        cwd: repo, input, env: { ...baseEnv, ...env, PATH: `${bin}${path.delimiter}${baseEnv.PATH}` }, encoding: 'utf8',
+      });
+      assert.ok(fs.existsSync(trace), 'the diff failure was not exercised');
+      fs.rmSync(trace);
+      return { ...res, out: res.stdout + res.stderr };
+    };
+    blocked(check(agent), 'tests');
+    noticed(check({}));
+  });
+
+  // Two fixtures made in one second begin with the very same commit: the clone gets another
+  // beginning, the server a commit the clone has never seen.
+  function anotherHistory() {
+    const { url } = workBranch();
+    const repo = newRepo();
+    passed(git(repo, ['commit', '-q', '--amend', '-m', 'chore: another start']));
+    passed(git(repo, ['remote', 'add', 'origin', url]));
+    passed(git(repo, ['checkout', '-q', '-b', 'feature/x']));
+    write(repo, 'a.txt', 'a\n');
+    commitOk(repo, 'feat: a');
+    return repo;
+  }
+
+  test('nothing in common with the server and nothing fetched: an agent session is told to fetch', () => {
+    const repo = anotherHistory();
+    const before = onServer(repo);
+    const res = push(repo);
+    assert.notEqual(res.status, 0, res.out);
+    assert.match(res.stderr, /harness: ЗАПРЕТ/);
+    assert.match(res.stderr, /git fetch/);
+    assert.equal(onServer(repo), before);
+    // the advice helps
+    passed(git(repo, ['fetch', '-q', 'origin'], agent));
+    passed(push(repo));
+  });
+
+  test('the first push to an empty server passes', () => {
+    const remote = newDir('empty-server');
+    passed(git(remote, ['init', '-q', '--bare', '-b', 'main']));
+    const repo = newRepo();
+    passed(git(repo, ['remote', 'add', 'origin', pathToFileURL(remote).href]));
+    passed(git(repo, ['checkout', '-q', '-b', 'feature/x']));
+    write(repo, 'src/math.test.ts', twoTests);
+    commitOk(repo, 'test: math');
+    passed(push(repo));
+  });
+
+  test('a branch without a common history removes nothing from the server, a test switched off in it is caught', () => {
+    const { repo } = workBranch();
+    passed(git(repo, ['checkout', '-q', '--orphan', 'pages']));
+    passed(git(repo, ['rm', '-rf', '-q', '.']));
+    write(repo, 'index.html', '<p>docs</p>\n');
+    passed(commit(repo, 'docs: pages', agent));
+    passed(push(repo));
+    passed(git(repo, ['checkout', '-q', '--orphan', 'drafts']));
+    write(repo, 'src/new.test.ts', `${twoTests}${call('test', 'skip')}'later', () => {});\n`);
+    passed(commit(repo, 'test: drafts', agent));
+    refused(repo, 'tests');
+  });
+
+  test('a tag is checked as a branch is: on a commit of the server it passes, with a removed test it does not', () => {
+    const { repo } = workBranch();
+    passed(git(repo, ['tag', '-a', '-m', 'v1', 'v1', 'main']));
+    passed(push(repo, agent, 'v1'));
+    write(repo, 'src/math.test.ts', oneTest);
+    passed(commit(repo, 'feat: change', agent));
+    passed(git(repo, ['tag', '-a', '-m', 'v2', 'v2']));
+    refused(repo, 'tests', { refs: ['v2'] });
+    passed(git(repo, ['tag', 'v3']));
+    refused(repo, 'tests', { refs: ['v3'] });
+  });
+});
+
+describe('pre-push --report', () => {
+  const report = (repo, env = {}) => {
+    const res = spawnSync('sh', [path.join(hooksDir, 'checks', 'pre-push'), '--report'], { cwd: repo, env: { ...baseEnv, ...env }, encoding: 'utf8' });
+    return { status: res.status, stderr: res.stderr, out: `${res.stdout}${res.stderr}` };
+  };
+  const state = (repo) => git(repo, ['status', '--porcelain']).stdout + git(repo, ['ls-files', '-s']).stdout;
+
+  test('the report leaves no objects, index changes or temporary files, and keeps untracked secrets out of filters', () => {
+    const { repo } = workBranch();
+    const tmp = newDir('report space');
+    const trace = path.join(newDir(), 'filtered');
+    // Both paths use the same filter. A normal untracked change must go through it.
+    write(repo, '.gitattributes', '*.secret filter=trace\n*.yaml filter=trace\n');
+    passed(git(repo, ['config', 'filter.trace.clean', `echo %f >> "${trace}"; cat`]));
+    write(repo, 'draft.secret', 'fixture only\n');
+    write(repo, 'deploy/app.yaml', 'replicas: 2\n');
+    remove(repo, 'src/math.test.ts');
+    const dir = path.join(repo, '.git');
+    const files = () => fs.readdirSync(dir, { recursive: true }).sort();
+    const index = () => fs.readFileSync(path.join(dir, 'index'));
+    const [before, original] = [files(), index()];
+    const res = report(repo, { ...agent, TMPDIR: tmp });
+    noticed(res);
+    assert.match(res.stderr, /deploy\/app\.yaml/);
+    assert.doesNotMatch(res.stderr, /draft\.secret|fixture only/);
+    const filtered = fs.readFileSync(trace, 'utf8');
+    assert.match(filtered, /deploy\/app\.yaml/);
+    assert.doesNotMatch(filtered, /draft\.secret/);
+    assert.deepEqual(files(), before);
+    assert.deepEqual(index(), original);
+    assert.deepEqual(fs.readdirSync(tmp), []);
+  });
+
+  test('a read-only .git still allows an offline report on a conflicted merge', () => {
+    const { repo } = workBranch({ 'src/math.test.ts': oneTest });
+    write(repo, 'src/math.test.ts', `${oneTest}// ours\n`);
+    commitOk(repo, 'test: note');
+    passed(push(repo));
+    mainMovesOn(repo, () => write(repo, 'src/math.test.ts', twoTests));
+    assert.equal(git(repo, ['merge', '-q', 'main'], agent).status, 1);
+    write(repo, 'src/math.test.ts', `${oneTest}// ours\n`);
+    passed(commit(repo, 'merge: main', agent));
+    write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
+    const dir = path.join(repo, '.git');
+    const tmp = newDir('report');
+    const dirs = [dir, path.join(dir, 'objects')];
+    const modes = dirs.map((name) => fs.statSync(name).mode);
+    try {
+      for (const name of dirs) fs.chmodSync(name, 0o555);
+      const res = report(repo, { ...agent, TMPDIR: tmp });
+      noticed(res);
+      assert.match(res.stderr, /src\/math\.test\.ts/);
+      assert.match(res.stderr, /\.gitlab-ci\.yml/);
+      assert.deepEqual(fs.readdirSync(tmp), []);
+    } finally {
+      dirs.forEach((name, index) => fs.chmodSync(name, modes[index]));
+    }
+  });
+
+  test('a failed report cleans up the temporary index and objects', () => {
+    const { repo } = workBranch();
+    const tmp = newDir('report');
+    write(repo, '.gitattributes', '*.yaml filter=broken\n');
+    passed(git(repo, ['config', 'filter.broken.clean', 'exit 1']));
+    passed(git(repo, ['config', 'filter.broken.required', 'true']));
+    write(repo, 'deploy/app.yaml', 'replicas: 2\n');
+    const res = report(repo, { ...agent, TMPDIR: tmp });
+    passed(res);
+    assert.match(res.stderr, /не удалось проверить/);
+    assert.deepEqual(fs.readdirSync(tmp), []);
+  });
+
+  test('report uses the selected push remote and lists tests, CI and deploy together', () => {
+    const { repo } = workBranch();
+    const mirror = newDir('mirror');
+    passed(git(mirror, ['init', '-q', '--bare', '-b', 'main']));
+    passed(git(repo, ['remote', 'add', 'mirror', mirror]));
+    remove(repo, 'src/math.test.ts');
+    write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
+    passed(commit(repo, 'ci: tests', agent));
+    passed(git(repo, ['push', '-q', 'mirror', 'feature/x'], agent));
+    passed(git(repo, ['config', 'remote.pushDefault', 'mirror']));
+    const clean = report(repo);
+    passed(clean);
+    assert.equal(clean.out, '');
+    passed(git(repo, ['config', 'branch.feature/x.pushRemote', 'origin']));
+    write(repo, 'deploy/app.yaml', 'replicas: 2\n');
+    const before = state(repo);
+    const res = report(repo, agent);
+    noticed(res);
+    assert.match(res.stderr, /harness: внимание \[protected\]/);
+    for (const file of ['src/math.test.ts', '.gitlab-ci.yml', 'deploy/app.yaml']) assert.ok(res.stderr.includes(file), res.out);
+    assert.equal(state(repo), before);
+  });
+
+  const cases = {
+    'a test removed in a commit of the branch': [(repo) => {
+      write(repo, 'src/math.test.ts', oneTest);
+      passed(commit(repo));
+    }, /src\/math\.test\.ts/],
+    'a test file deleted and not committed': [(repo) => remove(repo, 'src/math.test.ts'), /src\/math\.test\.ts/],
+    'a test switched off in an untracked file': [(repo) => write(repo, 'src/new.test.ts', `${twoTests}${call('test', 'skip')}'later', () => {});\n`), /src\/new\.test\.ts/],
+  };
+  for (const [name, [change, where]] of Object.entries(cases)) {
+    test(`${name} is listed, the exit code is 0 and the index stays as it was`, () => {
+      const { repo } = workBranch();
+      write(repo, 'staged.txt', 'staged\n');
+      git(repo, ['add', 'staged.txt']);
+      change(repo);
+      const before = state(repo);
+      for (const env of [agent, {}]) {
+        const res = report(repo, env);
+        noticed(res);
+        assert.match(res.out, where);
+      }
+      assert.equal(state(repo), before);
+    });
+  }
+
+  test('the server is not contacted', () => {
+    const { repo } = workBranch();
+    remove(repo, 'src/math.test.ts');
+    const trace = path.join(repo, '.git', 'contacted');
+    const spy = path.join(repo, '.git', 'upload-pack');
+    fs.writeFileSync(spy, `#!/bin/sh\n: > '${trace}'\nexec git-upload-pack "$@"\n`, { mode: 0o755 });
+    git(repo, ['config', 'remote.origin.uploadpack', spy]);
+    // nothing recorded about the default branch: the reason a hook would ask the server
+    git(repo, ['symbolic-ref', '-d', 'refs/remotes/origin/HEAD']);
+    noticed(report(repo, agent));
+    assert.ok(!fs.existsSync(trace), 'the report went to the server');
+    passed(git(repo, ['ls-remote', 'origin']));
+    assert.ok(fs.existsSync(trace), 'the spy does not see the contact');
+  });
+
+  test('nothing to say: an untouched branch, or a repository without a remote', () => {
+    const { repo } = workBranch();
+    write(repo, 'a.txt', 'a\n');
+    const clean = report(repo, agent);
+    passed(clean);
+    assert.equal(clean.out, '');
+    const alone = newRepo();
+    write(alone, 'src/math.test.ts', twoTests);
+    commitOk(alone, 'test: math');
+    remove(alone, 'src/math.test.ts');
+    const silent = report(alone, agent);
+    passed(silent);
+    assert.equal(silent.out, '');
   });
 });
 
@@ -296,11 +849,51 @@ describe('deps rule', () => {
 });
 
 describe('protected rule', () => {
-  test('CI workflow changes are blocked', () => {
-    const repo = newRepo();
-    write(repo, '.github/workflows/ci.yml', 'name: ci\n');
-    blocked(commit(repo), 'protected');
+  const extra = (repo) => git(repo, ['config', '--add', 'harness.protected', 'infra/*']);
+
+  for (const [name, file] of [['a CI workflow', '.github/workflows/ci.yml'], ['a path from git config', 'infra/stack.yaml'], ['a deploy file', 'deploy/app.yaml'], ['a quality gate', '.husky/pre-commit']]) {
+    test(`${name}: the commit is free, the push of an agent session is blocked, of a person is not`, () => {
+      const { repo } = workBranch();
+      extra(repo);
+      write(repo, file, 'x: 1\n');
+      passed(commit(repo, 'chore: one', agent));
+      write(repo, file, 'x: 2\n');
+      passed(commit(repo, 'chore: two'));
+      const facts = (res) => res.stderr.split('\n').filter((line) => line.includes(file)).map((line) => line.trim());
+      const denied = facts(refused(repo, 'protected'));
+      assert.ok(denied.length > 0);
+      const res = push(repo, {});
+      passed(res);
+      assert.match(res.stderr, /harness: внимание \[protected\]/);
+      assert.doesNotMatch(res.stderr, /ЗАПРЕТ/);
+      assert.deepEqual(facts(res), denied);
+    });
+  }
+
+  test('a push to a directory of this machine is free', () => {
+    const { repo, remote } = workBranch();
+    extra(repo);
+    git(repo, ['remote', 'set-url', 'origin', remote]);
+    write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
+    write(repo, 'infra/stack.yaml', 'x: 1\n');
+    passed(commit(repo, 'chore: change', agent));
+    passed(push(repo));
   });
+
+  for (const pushed of [false, true]) {
+    test(`CI changes from the merged main branch are not the pusher's (${pushed ? 'pushed' : 'new'} branch)`, () => {
+      const { repo } = workBranch({ '.gitlab-ci.yml': 'stages: [test]\n' }, { pushed });
+      write(repo, 'a.txt', 'a\n');
+      commitOk(repo, 'feat: a');
+      mainMovesOn(repo, () => write(repo, '.gitlab-ci.yml', 'stages: [test, deploy]\n'));
+      passed(git(repo, ['merge', '-q', '--no-edit', 'main'], agent));
+      passed(push(repo));
+      // the check is on: a CI change of its own on top is caught
+      write(repo, '.gitlab-ci.yml', 'stages: []\n');
+      passed(commit(repo, 'ci: change', agent));
+      refused(repo, 'protected');
+    });
+  }
 
   test('.env is blocked, .env.example is not', () => {
     const repo = newRepo();
@@ -310,17 +903,39 @@ describe('protected rule', () => {
     blocked(commit(repo), 'protected');
   });
 
-  test('extra globs come from git config', () => {
+  test('of the protected paths only the files with secrets stop the commit', () => {
     const repo = newRepo();
-    git(repo, ['config', '--add', 'harness.protected', 'infra/*']);
-    write(repo, 'infra/stack.yaml', 'x: 1\n');
-    blocked(commit(repo), 'protected');
+    for (const file of ['Jenkinsfile', 'lefthook.yml', 'terraform/main.tf', '.goreleaser.yml']) write(repo, file, 'x\n');
+    passed(commit(repo, 'chore: infrastructure', agent));
+    for (const file of ['.env', 'certs/server.pem', 'app/.npmrc', 'app.secret']) {
+      write(repo, file, 'x\n');
+      const res = commit(repo, 'chore: secret', agent);
+      blocked(res, 'protected');
+      assert.ok(res.stderr.includes(file));
+      git(repo, ['rm', '-q', '--cached', file]);
+      remove(repo, file);
+    }
+  });
+
+  test('an exception from git config opens a path both to the commit and to the push', () => {
+    const { repo } = workBranch();
+    for (const glob of ['!fixtures/.env', '!deploy/notes.md']) git(repo, ['config', '--add', 'harness.protected', glob]);
+    write(repo, 'fixtures/.env', 'API_URL=\n');
+    write(repo, 'deploy/notes.md', 'notes\n');
+    passed(commit(repo, 'docs: notes', agent));
+    passed(push(repo));
+    write(repo, 'deploy/app.yaml', 'x: 1\n');
+    passed(commit(repo, 'chore: deploy', agent));
+    const { stderr } = refused(repo, 'protected');
+    assert.match(stderr, /deploy\/app\.yaml/);
+    assert.doesNotMatch(stderr, /notes\.md/);
   });
 
   test('ordinary source files pass', () => {
-    const repo = newRepo();
+    const { repo } = workBranch();
     write(repo, 'src/deploy-button.tsx', 'export const DeployButton = () => null;\n');
     passed(commit(repo));
+    passed(push(repo));
   });
 });
 
@@ -337,14 +952,12 @@ describe('secrets rule', () => {
 
   test('several broken rules are named together in the hint for a human', () => {
     const repo = newRepo();
-    write(repo, 'src/math.test.ts', twoTests);
-    commitOk(repo, 'test: math');
-    remove(repo, 'src/math.test.ts');
+    write(repo, 'package.json', '{"name":"x","dependencies":{"left-pad":"^1.3.0"}}\n');
     write(repo, 'src/config.ts', `export const key = '${awsKey}';\n`);
     const res = commit(repo);
-    blocked(res, 'tests');
+    blocked(res, 'deps');
     blocked(res, 'secrets');
-    assert.match(res.stderr, /^ {2}HARNESS_ALLOW=tests,secrets <та же команда>$/m);
+    assert.match(res.stderr, /^ {2}HARNESS_ALLOW=deps,secrets <та же команда>$/m);
     assert.doesNotMatch(res.stderr, /git config --add harness\.allow/);
   });
 
@@ -424,7 +1037,6 @@ describe('ai-signature rule', () => {
 
 describe('pre-push', () => {
   // Where to push is a person's own business: these rules bind agent sessions only.
-  const agent = { CLAUDECODE: '1' };
 
   test('an agent session pushes a working branch, not the default one', () => {
     const { repo } = newRemotePair('main');
@@ -599,8 +1211,6 @@ describe('pre-push', () => {
 });
 
 describe('post-rewrite', () => {
-  const agent = { CLAUDECODE: '1' };
-
   test('an agent session is told which commits changed while being replayed', () => {
     const res = rebaseFeature(agent, { 10: 'TEN' });
     passed(res);
@@ -691,7 +1301,7 @@ describe('throwaway repositories of project tests', () => {
     const repo = tempRepo();
     write(repo, '.env', 'A=1\n');
     blocked(commit(repo, 'feat: fixture', { ...inTemp, HARNESS_HOOKS_IN_TEMP: '1' }), 'protected');
-    git(repo, ['remote', 'add', 'origin', 'https://example.com/x.git']);
+    passed(git(repo, ['remote', 'add', 'origin', newRemotePair().url]));
     blocked(commit(repo, 'feat: fixture', inTemp), 'protected');
     const outside = newRepo();
     write(outside, '.env', 'A=1\n');

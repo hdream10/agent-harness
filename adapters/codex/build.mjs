@@ -7,6 +7,7 @@
 //   node adapters/codex/build.mjs                  preview into dist/codex (nothing is installed)
 //   node adapters/codex/build.mjs --install        install for the current user
 //   node adapters/codex/build.mjs --project DIR    install into one project (tests, benchmarks)
+//   node adapters/codex/build.mjs --status [--project DIR]
 //   node adapters/codex/build.mjs --uninstall [--project DIR]
 //
 // What goes where (user scope):
@@ -16,9 +17,11 @@
 //   rules    -> ~/.codex/AGENTS.md             (managed block between harness markers)
 //   runtime  -> ~/.harness/codex/              (hook and helper scripts the texts point to)
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -72,43 +75,43 @@ function names(dir, filter) {
 }
 
 const SKILLS = names('skills', (entry) => entry.isDirectory());
-const ROLES = names('agents', (entry) => entry.name.endsWith('.md'));
+const ROLES = names('agents', (entry) => entry.name.endsWith('.md')).filter((name) => !MAIN_SESSION_ROLES.has(name));
 
 // harness:<name> is the Claude Code plugin namespace; Codex names are flat. A skill's own
 // files are installed next to the skill, everything else the texts point to is in the runtime.
 function rewrite(text, target) {
   const known = [...SKILLS, ...ROLES].sort((a, b) => b.length - a.length).join('|');
   return text
+    .replace(/^## Claude Code\n[\s\S]*?(?=^## Codex$)/m, '')
+    .replaceAll('/harness:epic', '$harness-epic')
     .replace(new RegExp(`harness:(${known})\\b`, 'g'), `${PREFIX}$1`)
     .replace(new RegExp(`\\$\\{CLAUDE_PLUGIN_ROOT\\}/skills/(${SKILLS.join('|')})/`, 'g'), (_, skill) => `${path.join(target.skills, PREFIX + skill)}/`)
-    .replaceAll('${CLAUDE_PLUGIN_ROOT}', target.runtime);
+    .replaceAll('${CLAUDE_PLUGIN_ROOT}', () => target.runtime)
+    .replaceAll('{{VERIFY}}', () => `node "${path.join(target.runtime, 'scripts', 'verify.mjs')}"`);
 }
 
-function writeFile(file, content) {
+function writeFile(file, content, source) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, content);
+  if (source) fs.copyFileSync(source, file);
+  else fs.writeFileSync(file, content);
 }
 
-export function copyTree(src, dest, transform) {
+export function copyTree(src, dest, transform, emit = writeFile) {
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     const from = path.join(src, entry.name);
     const to = path.join(dest, entry.name);
-    if (entry.isDirectory()) copyTree(from, to, transform);
-    else if (entry.name.endsWith('.md')) writeFile(to, transform(fs.readFileSync(from, 'utf8'), from));
-    else {
-      fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.copyFileSync(from, to);
-    }
+    if (entry.isDirectory()) copyTree(from, to, transform, emit);
+    else if (entry.name.endsWith('.md')) emit(to, transform(fs.readFileSync(from, 'utf8'), from));
+    else emit(to, null, from);
   }
 }
 
 // --- generators --------------------------------------------------------------------
 
-function buildSkills(target) {
+function buildSkills(target, emit) {
   const bodies = {};
   for (const skill of SKILLS) {
     const dest = path.join(target.skills, PREFIX + skill);
-    fs.rmSync(dest, { recursive: true, force: true });
     let implicit = true;
     copyTree(path.join(PLUGIN, 'skills', skill), dest, (text, from) => {
       if (path.basename(from) !== 'SKILL.md' || path.dirname(from) !== path.join(PLUGIN, 'skills', skill)) return rewrite(text, target);
@@ -117,18 +120,14 @@ function buildSkills(target) {
       bodies[skill] = rewrite(body, target).trim();
       const header = `---\nname: ${PREFIX}${skill}\ndescription: ${rewrite(meta.description, target)}\n---\n`;
       return `${header}${rewrite(body, target)}`;
-    });
-    if (!implicit) writeFile(path.join(dest, 'agents', 'openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n');
+    }, emit);
+    if (!implicit) emit(path.join(dest, 'agents', 'openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n');
   }
   return bodies;
 }
 
-function buildAgents(target, skillBodies, models) {
-  fs.mkdirSync(target.agents, { recursive: true });
-  for (const file of fs.readdirSync(target.agents)) {
-    if (file.startsWith(PREFIX) && file.endsWith('.toml')) fs.rmSync(path.join(target.agents, file));
-  }
-  for (const role of ROLES.filter((name) => !MAIN_SESSION_ROLES.has(name))) {
+function buildAgents(target, skillBodies, models, emit) {
+  for (const role of ROLES) {
     const { meta, body } = parseFrontmatter(fs.readFileSync(path.join(PLUGIN, 'agents', `${role}.md`), 'utf8'));
     let instructions = rewrite(body, target).trim();
     // Codex cannot preload a skill into a role, so the skill text travels with the role.
@@ -144,13 +143,16 @@ function buildAgents(target, skillBodies, models) {
     const model = models[meta.model];
     if (model) lines.push(`model = ${tomlString(model)}`);
     lines.push(`developer_instructions = ${tomlMultiline(`${instructions}\n`)}`);
-    writeFile(path.join(target.agents, `${PREFIX}${role}.toml`), `${lines.join('\n')}\n`);
+    emit(path.join(target.agents, `${PREFIX}${role}.toml`), `${lines.join('\n')}\n`);
   }
 }
 
-function buildRuntime(target) {
-  fs.rmSync(target.runtime, { recursive: true, force: true });
-  for (const part of RUNTIME_PARTS) fs.cpSync(path.join(PLUGIN, part), path.join(target.runtime, part), { recursive: true });
+function buildRuntime(target, emit) {
+  for (const part of RUNTIME_PARTS) {
+    copyTree(path.join(PLUGIN, part), path.join(target.runtime, part), (text) => rewrite(text, target)
+      .replaceAll('node epic.mjs ', () => `node "${path.join(target.runtime, 'scripts', 'epic', 'epic.mjs')}" `)
+      .replaceAll('node ../diff.mjs ', () => `node "${path.join(target.runtime, 'scripts', 'diff.mjs')}" `), emit);
+  }
 }
 
 function codexHooks(target) {
@@ -159,7 +161,7 @@ function codexHooks(target) {
   for (const [event, groups] of Object.entries(source)) {
     result[event] = groups.map((group) => {
       const converted = {
-        hooks: group.hooks.map((hook) => ({ ...hook, command: `${hook.command.replaceAll('${CLAUDE_PLUGIN_ROOT}', target.runtime)} --host codex` })),
+        hooks: group.hooks.map((hook) => ({ ...hook, command: `${hook.command.replaceAll('${CLAUDE_PLUGIN_ROOT}', () => target.runtime)} --host codex` })),
       };
       // Codex reports shell calls as Bash and every file edit as apply_patch.
       if (event === 'PreToolUse') converted.matcher = 'Bash|apply_patch';
@@ -169,7 +171,21 @@ function codexHooks(target) {
   return result;
 }
 
-const isOurs = (group, runtime) => (group.hooks || []).some((hook) => typeof hook.command === 'string' && hook.command.includes(runtime));
+// A matcher can apply to both the adapter's commands and the user's commands.
+function selectHooks(hooks, expected, managed) {
+  const commands = new Set(Object.values(expected).flat().flatMap((group) => group.hooks.map((hook) => hook.command)));
+  const selected = {};
+  for (const [event, groups] of Object.entries(hooks)) {
+    const kept = [];
+    for (const group of groups) {
+      const items = (group.hooks || []).filter((hook) => commands.has(hook.command) === managed);
+      if (items.length) kept.push({ ...group, hooks: items });
+      else if (!managed && !group.hooks?.length) kept.push(group);
+    }
+    if (kept.length) selected[event] = kept;
+  }
+  return selected;
+}
 
 function mergeHooks(target, remove = false) {
   let config = { hooks: {} };
@@ -177,12 +193,10 @@ function mergeHooks(target, remove = false) {
     config = JSON.parse(fs.readFileSync(target.hooksFile, 'utf8'));
     config.hooks ||= {};
   }
-  for (const event of Object.keys(config.hooks)) {
-    config.hooks[event] = config.hooks[event].filter((group) => !isOurs(group, target.runtime));
-    if (!config.hooks[event].length) delete config.hooks[event];
-  }
+  const expected = codexHooks(target);
+  config.hooks = selectHooks(config.hooks, expected, false);
   if (!remove) {
-    for (const [event, groups] of Object.entries(codexHooks(target))) config.hooks[event] = [...(config.hooks[event] || []), ...groups];
+    for (const [event, groups] of Object.entries(expected)) config.hooks[event] = [...(config.hooks[event] || []), ...groups];
   }
   if (remove && !Object.keys(config.hooks).length && Object.keys(config).length === 1) fs.rmSync(target.hooksFile, { force: true });
   else writeFile(target.hooksFile, `${JSON.stringify(config, null, 2)}\n`);
@@ -201,8 +215,8 @@ function managedBlock(file, begin, end, content) {
 }
 
 function rulesBlock(target) {
-  const core = fs.readFileSync(path.join(PLUGIN, 'hooks', 'core-rules.md'), 'utf8').replaceAll('{{VERIFY}}', `node "${path.join(target.runtime, 'scripts', 'verify.mjs')}"`);
-  const roles = ROLES.filter((name) => !MAIN_SESSION_ROLES.has(name)).map((name) => `\`${PREFIX}${name}\``).join(', ');
+  const core = fs.readFileSync(path.join(PLUGIN, 'hooks', 'core-rules.md'), 'utf8');
+  const roles = ROLES.map((name) => `\`${PREFIX}${name}\``).join(', ');
   return [
     rewrite(core, target).trim(),
     '',
@@ -217,37 +231,52 @@ function rulesBlock(target) {
 // --- targets -----------------------------------------------------------------------
 
 export function userTarget(env = process.env) {
-  const home = env.HOME || os.homedir();
-  const codex = env.CODEX_HOME || path.join(home, '.codex');
+  const home = path.resolve(env.HOME || os.homedir());
+  const codex = path.resolve(env.CODEX_HOME || path.join(home, '.codex'));
+  const harness = path.resolve(env.HARNESS_HOME || path.join(home, '.harness'));
   return {
+    root: home,
     agents: path.join(codex, 'agents'),
     skills: path.join(home, '.agents', 'skills'),
     hooksFile: path.join(codex, 'hooks.json'),
     rulesFile: path.join(codex, 'AGENTS.md'),
-    runtime: path.join(env.HARNESS_HOME || path.join(home, '.harness'), 'codex'),
+    runtime: path.join(harness, 'codex'),
     // The usage journal reads the sessions of every profile listed here.
     codexHome: codex,
-    homesFile: path.join(env.HARNESS_HOME || path.join(home, '.harness'), 'journal', 'codex-homes.json'),
+    homesFile: path.join(harness, 'journal', 'codex-homes.json'),
   };
 }
 
-function listProfile(target, listed) {
-  if (!target.homesFile) return;
-  let homes = [];
+function profiles(file) {
   try {
-    homes = JSON.parse(fs.readFileSync(target.homesFile, 'utf8'));
+    const homes = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Array.isArray(homes) && homes.every((entry) => typeof entry === 'string' && path.isAbsolute(entry))) return homes;
   } catch {
-    // no list yet
+    // Missing or damaged journal. Installation can recreate it.
   }
+  return null;
+}
+
+function listProfile(target, listed, hadRuntime) {
+  if (!target.homesFile) return true;
+  const homes = profiles(target.homesFile);
+  const incomplete = `${target.homesFile}.incomplete`;
   const home = path.resolve(target.codexHome);
-  const next = (Array.isArray(homes) ? homes : []).filter((entry) => entry !== home);
+  if (!listed && !homes?.includes(home)) return false;
+  // Reinstalling this profile can repair its entry, but cannot recover other owners.
+  if (!homes && (hadRuntime || fs.existsSync(target.homesFile))) {
+    writeFile(incomplete, 'Восстанови список профилей Codex в codex-homes.json и удали этот файл. До этого общие файлы сохраняются.\n');
+  }
+  const next = (homes || []).filter((entry) => entry !== home);
   if (listed) next.push(home);
   writeFile(target.homesFile, `${JSON.stringify(next, null, 2)}\n`);
+  return !next.length && !fs.existsSync(incomplete);
 }
 
 export function projectTarget(dir) {
   const root = path.resolve(dir);
   return {
+    root,
     agents: path.join(root, '.codex', 'agents'),
     skills: path.join(root, '.agents', 'skills'),
     hooksFile: path.join(root, '.codex', 'hooks.json'),
@@ -257,41 +286,164 @@ export function projectTarget(dir) {
 }
 
 // models.json maps a role's Claude model to a Codex model; an empty value keeps the Codex default.
-export function install(target, models = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'adapters', 'codex', 'models.json'), 'utf8'))) {
-  buildRuntime(target);
-  const skillBodies = buildSkills(target);
-  buildAgents(target, skillBodies, models);
+function roleModels() {
+  return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'adapters', 'codex', 'models.json'), 'utf8'));
+}
+
+function removeShared(target) {
+  for (const skill of SKILLS) fs.rmSync(path.join(target.skills, PREFIX + skill), { recursive: true, force: true });
+  fs.rmSync(target.runtime, { recursive: true, force: true });
+}
+
+// Check each component before descending. CODEX_HOME and HARNESS_HOME can be outside HOME.
+export function safePath(target, file) {
+  const roots = [target.root, path.dirname(target.hooksFile), path.dirname(target.runtime)];
+  let dir = roots.find((root) => file.startsWith(root + path.sep));
+  if (!dir || path.normalize(file) !== file) return false;
+  for (const part of ['', ...path.relative(dir, file).split(path.sep)]) {
+    dir = path.join(dir, part);
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+  }
+  return true;
+}
+
+function checkDestinations(target) {
+  const paths = [target.hooksFile, target.rulesFile, path.join(target.runtime, '.harness-files.json')];
+  if (target.homesFile) paths.push(target.homesFile, `${target.homesFile}.incomplete`);
+  for (const role of ROLES) paths.push(path.join(target.agents, `${PREFIX}${role}.toml`));
+  for (const skill of SKILLS) paths.push(path.join(target.skills, PREFIX + skill));
+  for (const file of paths) {
+    if (!safePath(target, file)) throw new Error(`Небезопасный путь: ${file}`);
+  }
+}
+
+// Never clear a working installation before rebuilding it. Retire only files we wrote
+// ourselves, still at their original paths and unchanged since the previous build.
+function updateShared(target) {
+  const manifest = path.join(target.runtime, '.harness-files.json');
+  const previous = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, 'utf8')) : {};
+  const current = {};
+  const pending = [];
+  const digest = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  function emit(file, content, source) {
+    if (!safePath(target, file)) throw new Error(`Небезопасный путь: ${file}`);
+    pending.push({ file, content, source });
+  }
+  buildRuntime(target, emit);
+  const bodies = buildSkills(target, emit);
+  for (const { file, content, source } of pending) {
+    writeFile(file, content, source);
+    current[file] = digest(file);
+  }
+  for (const [file, hash] of Object.entries(previous)) {
+    if (!file.startsWith(target.runtime + path.sep) && !file.startsWith(target.skills + path.sep + PREFIX)) continue;
+    if (Object.hasOwn(current, file) || !safePath(target, file)) continue;
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+    if (digest(file) === hash) fs.unlinkSync(file);
+  }
+  writeFile(manifest, `${JSON.stringify(current, null, 2)}\n`);
+  return bodies;
+}
+
+export function install(target, models = roleModels()) {
+  checkDestinations(target);
+  const hadRuntime = fs.existsSync(target.runtime);
+  const skillBodies = updateShared(target);
+  buildAgents(target, skillBodies, models, writeFile);
   mergeHooks(target);
   managedBlock(target.rulesFile, BEGIN, END, rulesBlock(target));
-  listProfile(target, true);
-  return { roles: ROLES.filter((name) => !MAIN_SESSION_ROLES.has(name)), skills: SKILLS };
+  listProfile(target, true, hadRuntime);
+  return { roles: [...ROLES], skills: [...SKILLS] };
 }
 
 export function uninstall(target) {
-  for (const skill of SKILLS) fs.rmSync(path.join(target.skills, PREFIX + skill), { recursive: true, force: true });
-  if (fs.existsSync(target.agents)) {
-    for (const file of fs.readdirSync(target.agents)) {
-      if (file.startsWith(PREFIX) && file.endsWith('.toml')) fs.rmSync(path.join(target.agents, file));
-    }
-  }
+  checkDestinations(target);
+  for (const role of ROLES) fs.rmSync(path.join(target.agents, `${PREFIX}${role}.toml`), { force: true });
   if (fs.existsSync(target.hooksFile)) mergeHooks(target, true);
   if (fs.existsSync(target.rulesFile)) managedBlock(target.rulesFile, BEGIN, END, null);
-  fs.rmSync(target.runtime, { recursive: true, force: true });
-  listProfile(target, false);
+  if (listProfile(target, false)) removeShared(target);
+}
+
+function checkHooks(target) {
+  try {
+    const expected = codexHooks(target);
+    const config = JSON.parse(fs.readFileSync(target.hooksFile, 'utf8'));
+    return isDeepStrictEqual(selectHooks(config.hooks, expected, true), expected);
+  } catch {
+    return false;
+  }
+}
+
+function checkRules(target) {
+  try {
+    const rules = fs.readFileSync(target.rulesFile, 'utf8');
+    return rules.includes(`${BEGIN}\n${rulesBlock(target)}\n${END}`) && rules.split(BEGIN).length === 2 && rules.split(END).length === 2;
+  } catch {
+    return false;
+  }
+}
+
+function status(target) {
+  checkDestinations(target);
+  let failed = false;
+  function report(component, root, count, issues) {
+    if (!issues.length) return console.log(`${component}: OK, файлов проверено — ${count} (${root})`);
+    failed = true;
+    console.log(`${component}: не установлено или устарело, ошибок — ${issues.length} из ${count}`);
+    console.log(issues.length === count ? `  ${issues[0]}` : issues.map((file) => `  ${file}`).join('\n'));
+  }
+
+  // Use exactly the same generators as install, comparing their output in memory.
+  function compare(component, root, build) {
+    const issues = [];
+    let count = 0;
+    const result = build((file, content, source) => {
+      count += 1;
+      const expected = source ? fs.readFileSync(source) : Buffer.from(content);
+      try {
+        if (safePath(target, file) && fs.readFileSync(file).equals(expected)) return;
+      } catch {
+        // Also report the remaining components of a partial installation.
+      }
+      issues.push(file);
+    });
+    report(component, root, count, issues);
+    return result;
+  }
+  function check(component, file, valid) {
+    report(component, file, 1, valid ? [] : [file]);
+  }
+  const bodies = compare('Скиллы', target.skills, (emit) => buildSkills(target, emit));
+  compare('Роли', target.agents, (emit) => buildAgents(target, bodies, roleModels(), emit));
+  compare('Runtime', target.runtime, (emit) => buildRuntime(target, emit));
+  check('Хуки', target.hooksFile, checkHooks(target));
+  check('Правила', target.rulesFile, checkRules(target));
+  if (target.homesFile) {
+    const incomplete = `${target.homesFile}.incomplete`;
+    if (fs.existsSync(incomplete)) check('Неполный список профилей', incomplete, false);
+    else check('Профили', target.homesFile, profiles(target.homesFile)?.includes(path.resolve(target.codexHome)));
+  }
+  return failed ? 1 : 0;
 }
 
 function main(argv) {
   const projectFlag = argv.indexOf('--project');
   const projectDir = projectFlag !== -1 ? argv[projectFlag + 1] : null;
-  const preview = !argv.includes('--install') && !argv.includes('--uninstall') && !projectDir;
+  if (projectFlag !== -1 && (!projectDir || projectDir.startsWith('--'))) {
+    console.error('Укажи папку проекта после --project');
+    return 1;
+  }
+  const preview = !argv.includes('--install') && !argv.includes('--uninstall') && !argv.includes('--status') && !projectDir;
   const target = projectDir ? projectTarget(projectDir) : preview ? projectTarget(path.join(REPO_ROOT, 'dist', 'codex')) : userTarget();
+  // For preview, dist itself is part of the path to validate.
+  if (preview) target.root = REPO_ROOT;
 
+  if (argv.includes('--status')) return status(target);
   if (argv.includes('--uninstall')) {
     uninstall(target);
     console.log('harness убран из Codex. git-хуки снимаются отдельно: node plugin/scripts/install.mjs --uninstall');
     return 0;
   }
-  if (preview) fs.rmSync(path.join(REPO_ROOT, 'dist', 'codex'), { recursive: true, force: true });
   const result = install(target);
   console.log(preview ? `Предпросмотр собран в ${path.join(REPO_ROOT, 'dist', 'codex')}, ничего не установлено.` : 'harness разложен для Codex.');
   console.log(`  роли:    ${target.agents} (${result.roles.map((name) => PREFIX + name).join(', ')})`);
@@ -301,7 +453,7 @@ function main(argv) {
   if (!preview) {
     console.log('\nОсталось руками:');
     console.log('  1. Открой Codex и подтверди хуки командой /hooks: без этого они не запускаются.');
-    console.log('  2. Поставь git-хуки, если ещё не стоят: node plugin/scripts/install.mjs');
+    console.log('  2. Поставь git-хуки, если ещё не стоят: node plugin/scripts/install.mjs --no-claude-settings');
     console.log('  3. Подпись ИИ в Codex настройкой не отключается (её включает политика аккаунта). Её держит git-хук commit-msg.');
   }
   return 0;

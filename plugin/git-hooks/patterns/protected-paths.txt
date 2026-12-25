@@ -1,6 +1,8 @@
-# Paths an agent must not change without a human: CI, quality gates, deploy, secrets.
-# One shell glob per line ("*" also matches "/"). A leading "!" marks an exception.
-# Extend per machine or per repository: git config --add harness.protected '<glob>'
+# Paths an agent does not change on the server by itself.
+# Above the [secrets] line - CI, quality gates, deploy: free to commit, a push of an agent
+# session is stopped. Below it - files with secrets: nobody commits them, an agent does not push them.
+# One shell glob per line ("*" also matches "/"). A leading "!" marks an exception, for both parts.
+# Extend the first part per machine or per repository: git config --add harness.protected '<glob>'
 
 # CI
 .github/workflows/*
@@ -49,7 +51,7 @@ fastlane/*
 release.config.*
 .goreleaser*
 
-# secrets
+# [secrets]
 .env
 .env.*
 */.env

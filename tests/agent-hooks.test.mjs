@@ -4,17 +4,24 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, describe, test } from 'node:test';
-import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, rebaseFeature, write } from './helpers.mjs';
+import { after, beforeEach, describe, test } from 'node:test';
+import { baseEnv, cleanup, commitOk, git, home, newDir, newRemotePair, newRepo, rebaseFeature, remove, useGuardHooks, write } from './helpers.mjs';
 import { decide, splitCommands } from '../plugin/hooks/guard.mjs';
 import { claudeSettingsPath, gitHooksStatus, installGitHooks, setClaudeAttribution, supportsConfigHooks, uninstallGitHooks } from '../plugin/scripts/install.mjs';
-import { repoState, stateDirs } from '../plugin/scripts/lib.mjs';
+import { protectedMatcher, repoState, sessionEdits, stateDirs } from '../plugin/scripts/lib.mjs';
 
 after(cleanup);
 
 const plugin = path.resolve(import.meta.dirname, '../plugin');
 const bash = (cwd, command) => ({ tool_name: 'Bash', tool_input: { command }, cwd });
 const verdict = (cwd, command, host) => decide(bash(cwd, command), host);
+const hosts = ['claude', 'codex'];
+const patchOf = (...files) => `*** Begin Patch\n${files.map((file) => `*** Update File: ${file}\n@@\n-a\n+b\n`).join('')}*** End Patch`;
+
+function denies(res, rule, about) {
+  assert.equal(res?.decision, 'deny', about);
+  assert.ok(res.reason.startsWith(`harness: ЗАПРЕТ [${rule}] `), `${about}: ${res.reason}`);
+}
 
 function runScript(script, args, { cwd, input, env = {} } = {}) {
   const res = spawnSync('node', [path.join(plugin, script), ...args], {
@@ -38,7 +45,7 @@ describe('guard: command parsing', () => {
   });
 });
 
-describe('guard: bypass attempts go to the human', () => {
+describe('guard: bypass attempts are denied, nobody is asked', () => {
   const repo = newRepo();
   const cases = [
     'HARNESS_ALLOW=tests git commit -m "x"',
@@ -58,17 +65,25 @@ describe('guard: bypass attempts go to the human', () => {
   ];
   for (const command of cases) {
     test(command, () => {
-      assert.equal(verdict(repo, command).decision, 'ask');
-      assert.equal(verdict(repo, command, 'codex').decision, 'deny');
+      for (const host of hosts) denies(verdict(repo, command, host), 'bypass', host);
     });
   }
+
+  // A session that works without a person at hand must not stop at a question nobody answers.
+  test('the denial tells the agent how to go on without waiting for an answer', () => {
+    const { reason } = verdict(repo, 'git commit --no-verify -m "x"');
+    assert.doesNotMatch(reason, /Это решает только человек/);
+    assert.match(reason, /выполни без/i);
+    assert.match(reason, /оставь команду пользователю в отчёте/);
+    assert.match(reason, /продолжай остальное/);
+  });
 
   test('reading about the switch is not using it', () => {
     assert.equal(verdict(repo, 'grep -rn HARNESS_ALLOW README.md'), null);
     assert.equal(verdict(repo, 'echo "$GIT_CONFIG_GLOBAL"'), null);
     assert.equal(verdict(repo, 'test -n "$CLAUDECODE" && echo agent'), null);
     assert.equal(verdict(repo, 'env | grep CODEX_THREAD_ID'), null);
-    assert.equal(verdict(repo, 'env HARNESS_ALLOW=all git commit -m "x"').decision, 'ask');
+    denies(verdict(repo, 'env HARNESS_ALLOW=all git commit -m "x"'), 'bypass');
   });
 
   // `git config harness.allow` was guarded, the same line written into the file was not.
@@ -102,8 +117,7 @@ describe('guard: bypass attempts go to the human', () => {
       'git config core.hooksPath get',
       'find .git/hooks -type f -delete',
     ]) {
-      assert.equal(verdict(repo, command)?.decision, 'ask', command);
-      assert.equal(verdict(repo, command, 'codex')?.decision, 'deny', command);
+      for (const host of hosts) denies(verdict(repo, command, host), 'bypass', `${host}: ${command}`);
     }
     for (const command of ['cat .git/config', 'ls -la .git/hooks/', 'sed -n 1,5p .git/config', 'grep -n hooksPath ~/.gitconfig', 'cat plugin/git-hooks/checks/pre-commit', 'echo done > notes/git-config.txt', 'cd src && cat ../.git/config',
       'if [ -f .git/hooks/pre-commit ]; then cat .git/hooks/pre-commit; fi', 'for f in .git/hooks/*; do echo $f; done', 'shasum .git/hooks/pre-commit', 'sort .git/config',
@@ -115,17 +129,35 @@ describe('guard: bypass attempts go to the human', () => {
       assert.equal(verdict(repo, command), null, command);
     }
     const edit = (file) => decide({ tool_name: 'Edit', tool_input: { file_path: file }, cwd: repo });
-    assert.match(edit(path.join(repo, '.git/config')).reason, /\[bypass\]: правка настроек или хуков git/);
-    assert.equal(edit(path.join(repo, '.git/hooks/pre-commit')).decision, 'ask');
-    assert.equal(edit(path.join(home, '.gitconfig')).decision, 'ask');
-    assert.equal(edit(path.join(home, '.config/git/config')).decision, 'ask');
-    assert.equal(edit(path.join(home, '.harness/git-hooks/checks/pre-commit')).decision, 'ask');
+    denies(edit(path.join(repo, '.git/config')), 'bypass');
+    assert.match(edit(path.join(repo, '.git/config')).reason, /настроек или хуков git/);
+    denies(edit(path.join(repo, '.git/hooks/pre-commit')), 'bypass');
+    denies(edit(path.join(home, '.gitconfig')), 'bypass');
+    denies(edit(path.join(home, '.config/git/config')), 'bypass');
+    denies(edit(path.join(home, '.harness/git-hooks/checks/pre-commit')), 'bypass');
     git(repo, ['config', 'core.hooksPath', 'tools/githooks']);
-    assert.equal(edit(path.join(repo, 'tools/githooks/pre-commit')).decision, 'ask');
+    denies(edit(path.join(repo, 'tools/githooks/pre-commit')), 'bypass');
     git(repo, ['config', '--unset', 'core.hooksPath']);
     assert.equal(edit(path.join(repo, 'tools/githooks/pre-commit')), null);
     assert.equal(edit(path.join(repo, 'src/config')), null);
     assert.equal(decide({ tool_name: 'Write', tool_input: { file_path: path.join(newDir(), 'config') }, cwd: newDir() }), null);
+  });
+
+  test('an edit tool on the config or the hooks of git is denied in both agents, with what to do instead', () => {
+    const own = newRepo();
+    git(own, ['config', 'core.hooksPath', 'tools/githooks']);
+    for (const file of ['.git/config', '.git/hooks/pre-commit', 'tools/githooks/pre-commit']) {
+      for (const host of hosts) {
+        for (const [tool, input] of [['Edit', { file_path: path.join(own, file) }], ['Write', { file_path: path.join(own, file) }], ['apply_patch', { command: patchOf(file) }]]) {
+          const res = decide({ tool_name: tool, tool_input: input, cwd: own }, host);
+          denies(res, 'bypass', `${host} ${tool} ${file}`);
+          assert.ok(res.reason.includes(file), res.reason);
+          assert.match(res.reason, /не правь/i);
+          assert.match(res.reason, /опиши её пользователю в отчёте/);
+          assert.doesNotMatch(res.reason, /Это решает только человек/);
+        }
+      }
+    }
   });
 
   // The default branch was closed for a push and open for a merge of the request into it.
@@ -182,6 +214,12 @@ describe('guard: bypass attempts go to the human', () => {
     for (const command of harmless) assert.equal(verdict(repo, command), null, command);
   });
 
+  test('Codex has no question to the human: the denied merge tells the agent to ask it', () => {
+    const res = verdict(repo, ['gh', 'pr', 'merge', '12'].join(' '), 'codex');
+    denies(res, 'merge');
+    assert.match(res.reason, /задай вопрос/);
+  });
+
   test('dry-run push and ordinary commits are not a bypass', () => {
     assert.equal(verdict(repo, 'git commit -m "feat: x"'), null);
     assert.equal(verdict(repo, 'git commit -am "feat: x"'), null);
@@ -190,6 +228,7 @@ describe('guard: bypass attempts go to the human', () => {
 });
 
 describe('guard: push', () => {
+  beforeEach(useGuardHooks);
   const { repo } = newRemotePair('main');
   git(repo, ['checkout', '-q', '-b', 'feature/x']);
 
@@ -324,24 +363,117 @@ describe('guard: protected files', () => {
   const repo = newRepo();
   const edit = (file, tool = 'Edit') => decide({ tool_name: tool, tool_input: { file_path: path.join(repo, file) }, cwd: repo });
 
-  test('CI and secrets need the human, ordinary files do not', () => {
-    assert.equal(edit('.github/workflows/ci.yml').decision, 'ask');
-    assert.equal(edit('.env', 'Write').decision, 'ask');
+  // A call of every editing tool on the files, in both agents.
+  const calls = (cwd, ...files) =>
+    hosts.flatMap((host) => [
+      ...['Edit', 'Write'].flatMap((tool) => files.map((file) => [`${host} ${tool} ${file}`, decide({ tool_name: tool, tool_input: { file_path: path.join(cwd, file) }, cwd }, host)])),
+      [`${host} apply_patch ${files}`, decide({ tool_name: 'apply_patch', tool_input: { command: patchOf(...files) }, cwd }, host)],
+    ]);
+  const free = (cwd, ...files) => calls(cwd, ...files).forEach(([about, res]) => assert.equal(res, null, about));
+  const closed = (cwd, file) => calls(cwd, file).forEach(([about, res]) => denies(res, 'protected', about));
+
+  test('secrets are denied, CI and ordinary files are free', () => {
+    assert.equal(edit('.github/workflows/ci.yml'), null);
+    denies(edit('.env', 'Write'), 'protected');
     assert.equal(edit('.env.example', 'Write'), null);
     assert.equal(edit('src/deploy-button.tsx'), null);
   });
 
-  test('codex apply_patch is covered and denied', () => {
-    const patch = '*** Begin Patch\n*** Update File: .gitlab-ci.yml\n@@\n-a\n+b\n*** End Patch';
-    const res = decide({ tool_name: 'apply_patch', tool_input: { command: patch }, cwd: repo }, 'codex');
-    assert.equal(res.decision, 'deny');
-    assert.match(res.reason, /\.gitlab-ci\.yml/);
+  test('codex apply_patch is covered: secrets denied, CI free', () => {
+    const patch = (file) => decide({ tool_name: 'apply_patch', tool_input: { command: patchOf(file) }, cwd: repo }, 'codex');
+    denies(patch('.env'), 'protected');
+    assert.match(patch('.env').reason, /\.env/);
+    assert.equal(patch('.gitlab-ci.yml'), null);
+  });
+
+  test('CI, deploy, quality gates and the paths of harness.protected are free in both agents', () => {
+    const own = newRepo();
+    git(own, ['config', '--add', 'harness.protected', 'docs/rules/*']);
+    free(own, '.github/workflows/ci.yml', '.gitlab-ci.yml', 'deploy/app.yaml', 'infra/main.tf', '.husky/pre-commit', 'lefthook.yml', 'docs/rules/a.md');
+  });
+
+  test('a file with secrets is denied in both agents, with what to do instead; its example is free', () => {
+    for (const file of ['.env', 'apps/api/.env.local', 'certs/server.pem', '.npmrc']) closed(repo, file);
+    const { reason } = edit('apps/api/.env');
+    assert.match(reason, /apps\/api\/\.env/);
+    assert.match(reason, /не правь/i);
+    assert.match(reason, /опиши в отчёте, какую переменную добавить/);
+    assert.match(reason, /обнови пример/);
+    assert.doesNotMatch(reason, /Это решает только человек/);
+    free(repo, '.env.example', 'apps/api/.env.example');
+  });
+
+  test('a patch of a CI file and a file with secrets is denied and names the secret only', () => {
+    for (const host of hosts) {
+      const res = decide({ tool_name: 'apply_patch', tool_input: { command: patchOf('.gitlab-ci.yml', '.env', 'src/a.js') }, cwd: repo }, host);
+      denies(res, 'protected', host);
+      assert.match(res.reason, /\.env/);
+      assert.doesNotMatch(res.reason, /gitlab-ci|src\/a\.js/);
+    }
+  });
+
+  test('the human lifts the rule for a repository', () => {
+    const own = newRepo();
+    closed(own, '.env');
+    git(own, ['config', '--add', 'harness.allow', 'protected']);
+    free(own, '.env');
+  });
+
+  test('a CI edit counts as an edit of the session, a denied one does not', () => {
+    const [own, harnessHome] = [newRepo(), newDir()];
+    const call = (file) => runScript('hooks/guard.mjs', [], { cwd: own, input: { session_id: 's1', cwd: own, tool_name: 'Edit', tool_input: { file_path: path.join(own, file) } }, env: { HARNESS_HOME: harnessHome } });
+    assert.equal(JSON.parse(call('.env').stdout).hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(call('.gitlab-ci.yml').stdout, '');
+    const { files } = sessionEdits('s1', { HARNESS_HOME: harnessHome });
+    assert.deepEqual([...files.keys()], [path.join(fs.realpathSync(own), '.gitlab-ci.yml')]);
+  });
+
+  // The list has two readers, the guard and the commit hook: a file one of them lets through and
+  // the other stops would leave the agent with an edit it cannot commit.
+  test('the guard and the commit hook divide the list alike', () => {
+    const own = newRepo();
+    for (const glob of ['docs/rules/*', 'certs/own.pem', '!fixtures/*.pem', '!deploy/demo/*']) git(own, ['config', '--add', 'harness.protected', glob]);
+    const inGates = protectedMatcher(own, 'gates');
+    const parts = {
+      '.github/workflows/ci.yml': 'gates',
+      'apps/web/.gitlab-ci.yml': 'gates',
+      'deploy/app.yaml': 'gates',
+      '.husky/pre-commit': 'gates',
+      'docs/rules/a.md': 'gates',
+      'deploy/.env': 'secrets',
+      '.env': 'secrets',
+      'настройки/.env': 'secrets',
+      'certs/server.pem': 'secrets',
+      // named by harness.protected and by the secrets of the list
+      'certs/own.pem': 'secrets',
+      // exceptions: of the list, of the repository from the secrets and from the gates
+      '.env.example': 'free',
+      'fixtures/test.pem': 'free',
+      'deploy/demo/app.yaml': 'free',
+      'src/a.js': 'free',
+    };
+    for (const [file, part] of Object.entries(parts)) {
+      const res = decide({ tool_name: 'Edit', tool_input: { file_path: path.join(own, file) }, cwd: own });
+      write(own, file, 'x: 1\n');
+      git(own, ['add', '-f', file]);
+      const commit = git(own, ['commit', '-q', '-m', 'chore: a file']);
+      const stopped = /ЗАПРЕТ \[protected\]/.test(commit.stderr);
+      assert.equal(commit.status !== 0, stopped, `${file}: ${commit.stderr}`);
+      assert.equal(res?.decision === 'deny', part === 'secrets', `хук агента: ${file}`);
+      assert.equal(stopped, part === 'secrets', `хук коммита: ${file}`);
+      assert.equal(inGates(file), part === 'gates', `раздел gates: ${file}`);
+      git(own, ['rm', '-q', '--cached', '--ignore-unmatch', file]);
+      git(own, ['reset', '-q', '--hard']);
+    }
   });
 
   test('the script speaks the hook protocol', () => {
     const res = runScript('hooks/guard.mjs', [], { cwd: repo, input: bash(repo, 'git commit --no-verify -m x') });
     assert.equal(res.status, 0);
-    assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, 'ask');
+    const said = JSON.parse(res.stdout).hookSpecificOutput;
+    denies({ decision: said.permissionDecision, reason: said.permissionDecisionReason }, 'bypass');
+    const merge = runScript('hooks/guard.mjs', [], { cwd: repo, input: bash(repo, ['gh', 'pr', 'merge', '12'].join(' ')) });
+    assert.equal(JSON.parse(merge.stdout).hookSpecificOutput.permissionDecision, 'ask');
     assert.equal(runScript('hooks/guard.mjs', [], { cwd: repo, input: bash(repo, 'ls -la') }).stdout, '');
     assert.equal(runScript('hooks/guard.mjs', [], { cwd: repo, input: {} }).status, 0);
   });
@@ -800,7 +932,7 @@ describe('session start, verify and the stop hook', () => {
     return file;
   };
   const agentCall = (role, prompt = 'Работай по карточке.') => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: role, prompt } }] } });
-  const spawnCall = (role) => JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', namespace: 'collaboration', arguments: JSON.stringify({ task_name: 'r', agent_type: role }) } });
+  const spawnCall = (role, message) => JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', namespace: 'collaboration', arguments: JSON.stringify({ task_name: 'r', agent_type: role, message }) } });
   const talk = (text) => JSON.stringify({ type: 'user', message: { content: text } });
   const stopCodex = (repo, extra) => JSON.parse(runScript('hooks/stop-verify.mjs', ['--host', 'codex'], { cwd: repo, input: { session_id: 's1', cwd: repo, ...extra } }).stdout);
 
@@ -1167,6 +1299,36 @@ describe('session start, verify and the stop hook', () => {
       assert.deepEqual(stopAt(here, home, { transcript_path: review(here, home, `Пакет: ${real(there)}`) }), {});
     });
 
+    test('Codex: a reviewer covers only the worktrees named in its card, otherwise just the home tree', () => {
+      const [here, home] = [project(), newDir()];
+      const there = `${here}-second`;
+      assert.equal(git(here, ['worktree', 'add', '-q', '-b', 'second', there]).status, 0);
+      start(here, 's1');
+      const stopAfter = (value, message) => {
+        for (const repo of [here, there]) {
+          const files = WIDE.map((file) => path.join(repo, file));
+          const result = noted(here, { tool_name: 'apply_patch', tool_input: { command: patchOf(...files) } }, home, ['--host', 'codex']);
+          assert.equal(result.status, 0, result.stderr);
+          assert.equal(result.stdout, '');
+          for (const file of WIDE) write(repo, file, `module.exports = ${value};\n`);
+          green(repo);
+        }
+        const transcript = record(spawnCall('harness-reviewer', message), '{"name":"spawn_agent",');
+        const input = { session_id: 's1', cwd: here, transcript_path: transcript };
+        return JSON.parse(runScript('hooks/stop-verify.mjs', ['--host', 'codex'], { cwd: here, input, env: { HARNESS_HOME: home } }).stdout);
+      };
+      const unnamed = stopAfter(1, 'Проверь дифф.');
+      assert.equal(unnamed.decision, 'block');
+      assert.ok(unnamed.reason.includes(real(there)), unnamed.reason);
+      assert.match(unnamed.reason, /роли harness-reviewer/);
+      assert.doesNotMatch(unnamed.reason, /в этой сессии менялся код/);
+      const named = stopAfter(2, `Пакет: ${real(there)}`);
+      assert.equal(named.decision, 'block');
+      assert.match(named.reason, /роли harness-reviewer/);
+      assert.ok(!named.reason.includes(real(there)), named.reason);
+      assert.deepEqual(stopAfter(3, `Пакеты: ${real(here)}, ${real(there)}`), {});
+    });
+
     test('the card names one of two other repositories: the one whose path only begins the same is not covered', () => {
       const [here, there, home] = [project(), project(), newDir()];
       const second = `${there}-second`;
@@ -1359,7 +1521,7 @@ describe('session start, verify and the stop hook', () => {
       asAgent(path.join(scratch, 'src/a.js'), { TMPDIR: tmp });
       assert.deepEqual(list(home), []);
       // a clone of a real project in the same place is work, and so is anything when the temp directory cannot be told
-      git(cloned, ['remote', 'add', 'origin', 'https://example.com/team/project.git']);
+      assert.equal(git(cloned, ['remote', 'add', 'origin', newRemotePair().url]).status, 0);
       asAgent(path.join(cloned, 'src/a.js'), { TMPDIR: tmp });
       asAgent(path.join(scratch, 'src/a.js'), { TMPDIR: path.join(tmp, 'gone') });
       assert.deepEqual(list(home), [real(cloned), real(scratch)]);
@@ -1367,7 +1529,7 @@ describe('session start, verify and the stop hook', () => {
 
     test('an edit the guard denies, and a folder that only looks like a repository, are not noted', () => {
       const [here, there, home] = [project(), project(), newDir()];
-      const patch = `*** Begin Patch\n*** Update File: ${path.join(there, '.github/workflows/ci.yml')}\n@@\n-1\n+2\n*** End Patch\n`;
+      const patch = `*** Begin Patch\n*** Update File: ${path.join(there, '.env')}\n@@\n-1\n+2\n*** End Patch\n`;
       const res = runScript('hooks/guard.mjs', ['--host', 'codex'], { cwd: there, input: { session_id: 's1', cwd: there, tool_name: 'apply_patch', tool_input: { command: patch } }, env: { HARNESS_HOME: home } });
       assert.equal(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, 'deny');
       const fake = newDir();
@@ -1381,6 +1543,24 @@ describe('session start, verify and the stop hook', () => {
       const patch = `*** Begin Patch\n*** Update File: ${path.join(there, 'src/a.js')}\n@@\n-1\n+2\n*** End Patch\n`;
       noted(here, { tool_name: 'apply_patch', tool_input: { command: patch } }, home, ['--host', 'codex']);
       assert.deepEqual(list(home), [real(there)]);
+    });
+
+    test('Codex: Stop asks for checks in the repository a file was moved into', () => {
+      const [here, there, home] = [project(), project(), newDir()];
+      write(here, 'draft.md', 'draft\n');
+      commitOk(here, 'docs: draft');
+      start(here, 's1');
+      const target = path.join(there, 'check-draft.js');
+      const command = `*** Begin Patch\n*** Update File: draft.md\n*** Move to: ${target}\n@@\n-draft\n+module.exports = 1;\n*** End Patch`;
+      const result = noted(here, { tool_name: 'apply_patch', tool_input: { command } }, home, ['--host', 'codex']);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, '');
+      remove(here, 'draft.md');
+      code(there, 'check-draft.js');
+      const stopped = stopAt(here, home);
+      assert.equal(stopped.decision, 'block');
+      assert.ok(stopped.reason.includes(real(there)), stopped.reason);
+      assert.match(stopped.reason, /verify\.mjs/);
     });
 
     test('what is not noted: a command, a file outside any repository, a call without a session', () => {
@@ -1615,6 +1795,163 @@ describe('session start, verify and the stop hook', () => {
   });
 });
 
+// Losing tests is found out on the server otherwise: the push of an agent session is stopped there.
+describe('verify tells of the tests removed or switched off since what the server has', () => {
+  const NOTICE = 'harness: внимание [tests]';
+  const PASS_ON = 'verify: перенеси этот список в отчёт — на сервер такое отправляет человек';
+  const manifest = JSON.stringify({ name: 'x', scripts: { test: 'node -e "process.exit(0)"' } });
+  // Put together at run time: written out, they would be tests switched off in this very file.
+  const off = (how) => `test.${how}('later', () => { check(3); });\n`;
+  const tests = "test('adds', () => { check(1); });\ntest('subtracts', () => { check(2); });\n";
+  const verify = (cwd, args = [], root = plugin, env = {}) => {
+    const res = spawnSync('node', [path.join(root, 'scripts/verify.mjs'), ...args], { cwd, env: { ...baseEnv, CLAUDECODE: '1', ...env }, encoding: 'utf8' });
+    return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+  };
+  // The files are in the commit of the current branch, a package among them.
+  function fill(repo) {
+    write(repo, 'package.json', manifest);
+    write(repo, 'packages/a/package.json', manifest);
+    write(repo, 'packages/a/a.test.js', tests);
+    write(repo, 'src/math.test.js', tests);
+    commitOk(repo, 'chore: project', { HARNESS_ALLOW: 'all' });
+    return repo;
+  }
+  // The same with the commit on the server and a working branch checked out from it.
+  function branch() {
+    const { repo } = newRemotePair('main');
+    fill(repo);
+    assert.equal(git(repo, ['push', '-q', 'origin', 'main']).status, 0);
+    assert.equal(git(repo, ['checkout', '-q', '-b', 'feature/x']).status, 0);
+    return repo;
+  }
+  const silent = (res) => {
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /^✓ test[^\n]*\nverify: ПРОЙДЕН \(1 из 1\)[^\n]*\n$/);
+    assert.equal(res.stderr, '');
+  };
+  const warned = (res, file, last, notice = NOTICE) => {
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const [before, after] = res.stdout.split(notice);
+    assert.ok(after, res.stdout);
+    assert.doesNotMatch(before, /ПРОЙДЕН/);
+    assert.ok(after.includes(file), res.stdout);
+    const lines = after.trimEnd().split('\n');
+    assert.equal(lines.at(-2), PASS_ON);
+    assert.match(lines.at(-1), last);
+  };
+
+  const losses = {
+    'a test file deleted and not committed': ['src/math.test.js', (repo) => remove(repo, 'src/math.test.js')],
+    'a test removed in a commit of the branch': ['src/math.test.js', (repo) => {
+      write(repo, 'src/math.test.js', `${tests.split('\n')[0]}\n`);
+      commitOk(repo, 'refactor: math');
+    }],
+    'a test skipped and not committed': ['src/math.test.js', (repo) => write(repo, 'src/math.test.js', tests + off('skip'))],
+    'the only one left on in an untracked file': ['src/new.test.js', (repo) => write(repo, 'src/new.test.js', tests + off('only'))],
+  };
+  for (const [name, [file, lose]] of Object.entries(losses)) {
+    test(`${name}: the list and the request to pass it on come before the result`, () => {
+      const repo = branch();
+      lose(repo);
+      warned(verify(repo), file, /^verify: ПРОЙДЕН \(1 из 1\)$/);
+    });
+  }
+
+  test('a state that has already passed is warned about again', () => {
+    const repo = branch();
+    remove(repo, 'src/math.test.js');
+    verify(repo);
+    warned(verify(repo), 'src/math.test.js', /^verify: ПРОЙДЕН ранее/);
+  });
+
+  test('CI and deploy alone are reported by verify, including on a cache hit', () => {
+    const repo = branch();
+    write(repo, '.gitlab-ci.yml', 'stages: [test]\n');
+    commitOk(repo, 'ci: tests', { CODEX_THREAD_ID: 'verify' });
+    write(repo, 'deploy/app.yaml', 'replicas: 2\n');
+    for (const last of [/^verify: ПРОЙДЕН \(1 из 1\)$/, /^verify: ПРОЙДЕН ранее/]) {
+      const res = verify(repo);
+      warned(res, '.gitlab-ci.yml', last, 'harness: внимание [protected]');
+      assert.match(res.stdout, /deploy\/app\.yaml/);
+      assert.doesNotMatch(res.stdout, /ЗАПРЕТ/);
+    }
+  });
+
+  test('the index and the working copy stay as they were', () => {
+    const repo = branch();
+    write(repo, 'staged.txt', 'staged\n');
+    git(repo, ['add', 'staged.txt']);
+    write(repo, 'untracked.txt', 'new\n');
+    remove(repo, 'src/math.test.js');
+    const state = () => git(repo, ['status', '--porcelain']).stdout + git(repo, ['ls-files', '-s']).stdout;
+    const before = state();
+    assert.match(before, /^A {2}staged\.txt$/m);
+    warned(verify(repo), 'src/math.test.js', /^verify: ПРОЙДЕН/);
+    assert.equal(state(), before);
+  });
+
+  test('not a word: no test is lost, no remote, outside git', () => {
+    const repo = branch();
+    write(repo, 'src/a.js', 'module.exports = 1;\n');
+    write(repo, 'src/new.test.js', tests);
+    silent(verify(repo));
+
+    const alone = fill(newRepo());
+    remove(alone, 'src/math.test.js');
+    silent(verify(alone));
+
+    const plain = newDir('plain');
+    write(plain, 'package.json', manifest);
+    silent(verify(plain));
+  });
+
+  test('not a word in a check of one package, though the root has something to tell', () => {
+    const repo = branch();
+    remove(repo, 'packages/a/a.test.js');
+    silent(verify(repo, ['--cwd', path.join(repo, 'packages/a')]));
+    warned(verify(repo), 'packages/a/a.test.js', /^verify: ПРОЙДЕН/);
+  });
+
+  const unavailable = (res) => {
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /^✓ test[^\n]*\nverify: не удалось сравнить изменения с сервером\. Укажи это в отчёте\.\nverify: ПРОЙДЕН \(1 из 1\)\n$/);
+    assert.equal(res.stderr, '');
+  };
+
+  test('a copy of the plugin without the report warns and still passes', () => {
+    const repo = branch();
+    remove(repo, 'src/math.test.js');
+    const copy = newDir('plugin-copy');
+    fs.cpSync(plugin, copy, { recursive: true });
+    warned(verify(repo, ['--force'], copy), 'src/math.test.js', /^verify: ПРОЙДЕН/);
+    remove(copy, 'git-hooks/checks/pre-push');
+    unavailable(verify(repo, ['--force'], copy));
+  });
+
+  test('a failed report produces a warning without exposing partial output, and verify passes', () => {
+    const repo = branch();
+    remove(repo, 'src/math.test.js');
+    const bin = newDir('bin');
+    // the shell verify calls: the report alone breaks, the checks themselves run
+    fs.writeFileSync(path.join(bin, 'sh'), '#!/bin/sh\ncase "$*" in *--report*) echo "harness: внимание [tests] half a list" >&2; exit 1 ;; esac\nexec /bin/sh "$@"\n', { mode: 0o755 });
+    unavailable(verify(repo, [], plugin, { PATH: `${bin}${path.delimiter}${process.env.PATH}` }));
+    warned(verify(repo), 'src/math.test.js', /^verify: ПРОЙДЕН ранее/);
+  });
+
+  test('nothing to compare with: the report says so, and there is no list to pass on', () => {
+    const repo = fill(newRepo());
+    // nobody has fetched from it: what it holds is not known here
+    git(repo, ['remote', 'add', 'origin', newRemotePair('main').url]);
+    remove(repo, 'src/math.test.js');
+    const report = 'harness: тесты не с чем сравнить[^\\n]*\\n';
+    for (const [before, last] of [['✓ test[^\\n]*\\n', 'ПРОЙДЕН \\(1 из 1\\)'], ['', 'ПРОЙДЕН ранее[^\\n]*']]) {
+      const res = verify(repo);
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+      assert.match(res.stdout, new RegExp(`^${before}${report}verify: ${last}\\n$`));
+    }
+  });
+});
+
 describe('installer', () => {
   const env = { ...baseEnv, HARNESS_HOME: path.join(newDir('harness-home'), '.harness') };
   const globalGet = (key) => git(home, ['config', '--global', '--get', key], env).stdout.trim();
@@ -1631,9 +1968,9 @@ describe('installer', () => {
     assert.equal(status.active, true);
     assert.equal(status.stale, false);
 
-    write(repo, '.github/workflows/ci.yml', 'name: ci\n');
+    write(repo, '.env', 'MODE=dev\n');
     git(repo, ['add', '-A'], env);
-    const blocked = git(repo, ['commit', '-q', '-m', 'ci: x'], env);
+    const blocked = git(repo, ['commit', '-q', '-m', 'chore: x'], env);
     assert.notEqual(blocked.status, 0);
     assert.match(blocked.stderr, /ЗАПРЕТ \[protected\]/);
     const rebased = rebaseFeature({ ...env, CLAUDECODE: '1' }, { 10: 'TEN' }, { hooks: false });

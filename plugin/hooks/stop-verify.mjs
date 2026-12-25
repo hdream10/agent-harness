@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { kindOf } from '../scripts/diff.mjs';
-import { changedSince, fingerprint, harnessDir, notBrought, onlyDocs, planMatcher, readState, readStdinJson, repoInfo, repoState, sessionEdits, sessionKey, sessionTrees, stamped, verifyCommand, verifyRunning } from '../scripts/lib.mjs';
+import { changedSince, fingerprint, harnessDir, namedTrees, notBrought, onlyDocs, planMatcher, readState, readStdinJson, repoInfo, repoState, sessionEdits, sessionKey, sessionTrees, stamped, verifyCommand, verifyRunning } from '../scripts/lib.mjs';
 
 // The always-on rules send anything wider to the flow, and the flow ends in a review.
 const SMALL_CHANGE = 2;
@@ -31,14 +31,23 @@ const roleName = (role) => `harness${process.argv.includes('codex') ? '-' : ':'}
 // Returns the time of the last start (ms), or null when there was none. Without a readable
 // record there is no telling, and the hook does not guess: Infinity, nothing is later than that.
 let record;
-function lastRun(role, transcript) {
+function lastRun(role, transcript, top, trees) {
   try {
     record ??= fs.readFileSync(String(transcript), 'utf8').split('\n');
   } catch {
     return Infinity;
   }
-  const call = new RegExp(`"subagent_type":"harness:${role}"|"name":"spawn_agent".*\\\\"agent_type\\\\":\\\\"harness-${role}\\\\"`);
-  const line = record.findLast((item) => call.test(item));
+  const line = record.findLast((item) => {
+    if (!item.includes('"name":"spawn_agent"')) return item.includes(`"subagent_type":"harness:${role}"`);
+    try {
+      const card = JSON.parse(JSON.parse(item).payload.arguments);
+      if (card.agent_type !== `harness-${role}`) return false;
+      const named = namedTrees(card.message, trees.filter(Boolean));
+      return named.length ? named.includes(top) : top === trees[0];
+    } catch {
+      return false;
+    }
+  });
   return line === undefined ? null : Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1]) || Infinity;
 }
 
@@ -54,20 +63,20 @@ const OVER = /^(completed|complete|done|failed|error|killed|stopped|cancell?ed)$
 const waitsForAgents = (event) => Array.isArray(event.background_tasks) && event.background_tasks.some((task) => WORKERS.has(task?.type) && !OVER.test(String(task?.status || '')));
 
 // Which of these files changed since the reviewer saw them; null - it saw none of this tree.
-function afterReview(state, session, files, editedAt, reviewSeen, transcript) {
+function afterReview(state, session, files, editedAt, reviewSeen, transcript, trees) {
   const [given] = readState(state, `${session}.reviewed`);
   if (given) {
     const { at, blobs } = JSON.parse(given);
     const before = new Map(blobs);
     return notBrought(state, files.filter((file) => before.get(file) !== state.blobs.get(file)), at);
   }
-  const at = reviewSeen ? null : lastRun('reviewer', transcript);
+  const at = reviewSeen ? null : lastRun('reviewer', transcript, state.top, trees);
   return at === null ? null : files.filter((file) => editedAt(file) > at);
 }
 
 // One repository of the session: what it is asked to do there before handing in, or null.
 // `elsewhere`: not the folder the session runs in, so the message names it.
-function look(cwd, session, transcript, elsewhere, edits) {
+function look(cwd, session, transcript, elsewhere, edits, trees) {
   const state = repoState(cwd);
   if (!state || state.head === 'none') return null;
   const [snapshot] = readState(state, `${session}.json`);
@@ -107,7 +116,7 @@ function look(cwd, session, transcript, elsewhere, edits) {
   }
   const wide = written.filter(isCode);
   if (wide.length > SMALL_CHANGE && !told('review')) {
-    const later = afterReview(state, session, wide, editedAt, edits?.reviewSeen, transcript);
+    const later = afterReview(state, session, wide, editedAt, edits?.reviewSeen, transcript, trees);
     if (!later) {
       remembered.push('review');
       asks.push(
@@ -119,7 +128,7 @@ function look(cwd, session, transcript, elsewhere, edits) {
       asks.push(`После последнего ревью менялся код (файлов: ${later.length}), и ревьюер этих правок не видел: отдай дифф правок роли ${roleName('reviewer')} — круг по правкам — и разбери находки.`);
     }
   }
-  if (plans.length && !told('plan') && lastRun('plan-reviewer', transcript) === null) {
+  if (plans.length && !told('plan') && lastRun('plan-reviewer', transcript, state.top, trees) === null) {
     remembered.push('plan');
     asks.push(`План менялся, а его ревью по коду в этой сессии не запускалось: отдай план и требования роли ${roleName('plan-reviewer')} и разбери находки до передачи плана людям.`);
   }
@@ -146,7 +155,7 @@ try {
   // A repository that cannot be read - a broken note of the hooks, say - does not silence the rest.
   const safe = (dir, index) => {
     try {
-      return look(dir, sessionKey(event.session_id), event.transcript_path, index > 0, edits);
+      return look(dir, sessionKey(event.session_id), event.transcript_path, index > 0, edits, [home, ...others]);
     } catch {
       return null;
     }

@@ -26,12 +26,15 @@
 // its share of the cores, and waits while the machine has no room. When the room does not come
 // (memory stayed short), verify stops with code 75: nothing failed, the run is to be repeated later.
 // With --wait it waits as long as it takes.
+//
+// A passing run at the root reports changes only a person may push (tests, CI and deploy).
+// git-hooks/checks/pre-push --report warns without changing the result.
 
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { harnessDir, markFailed, repoInfo, repoState, stamped, stateDirs, verifyCommand } from './lib.mjs';
+import { harnessDir, markFailed, PLUGIN_ROOT, repoInfo, repoState, stamped, stateDirs, verifyCommand } from './lib.mjs';
 import { BUSY, cpuSeconds, fullHere, lowPriority, noteShare, setPriority, shareEnv, shareOf, take, taskDir } from './queue.mjs';
 
 // By priority: a named check, then the project's own lint:ts, the bare compiler last.
@@ -160,6 +163,18 @@ function tail(text, lines) {
   return (all.length > lines ? ['…', ...all.slice(-lines)] : all).join('\n');
 }
 
+// Changes as the push would see them. The report goes to stderr; it may
+// also say that there is nothing to compare with, and then there is no list to pass on.
+function warnOfPush(cwd) {
+  const res = spawnSync('sh', [path.join(PLUGIN_ROOT, 'git-hooks', 'checks', 'pre-push'), '--report'], { cwd, encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+  if (res.status !== 0) {
+    console.log('verify: не удалось сравнить изменения с сервером. Укажи это в отчёте.');
+    return;
+  }
+  process.stdout.write(res.stderr);
+  if (res.stderr.includes('harness: внимание [')) console.log('verify: перенеси этот список в отчёт — на сервер такое отправляет человек');
+}
+
 function main(argv) {
   const cwdFlag = argv.indexOf('--cwd');
   const cwd = path.resolve(cwdFlag !== -1 && argv[cwdFlag + 1] ? argv[cwdFlag + 1] : process.cwd());
@@ -190,6 +205,7 @@ function main(argv) {
     return Boolean(state) && stamped(state, steps);
   };
   const said = () => {
+    warnOfPush(cwd);
     console.log('verify: ПРОЙДЕН ранее на этом же состоянии кода — повторно не запускаю (правки только в документах проверок не задевают; прогнать заново — --force)');
     return 0;
   };
@@ -336,6 +352,7 @@ function main(argv) {
   if (moved) console.log('verify: за время проверки файлы изменились. Проверено прежнее состояние, отметка не поставлена: запусти проверку ещё раз, когда правки закончены.');
   else if (stampDir) fs.writeFileSync(path.join(stampDir, 'verified'), `${state.code} ${steps}\n`);
   else if (state) console.log('verify: отметку о проверке записать некуда (всё закрыто на запись). Если хук завершения спросит ещё раз, покажи этот результат.');
+  if (state) warnOfPush(cwd);
   console.log(`verify: ПРОЙДЕН (${total} из ${total})${atRoot ? '' : ' — частичная проверка пакета, финальный verify запускается из корня репозитория'}`);
   return 0;
 }

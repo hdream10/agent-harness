@@ -7,7 +7,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitHooksStatus } from '../scripts/install.mjs';
+import { describeGitHooks, gitHooksStatus } from '../scripts/install.mjs';
 import { PLUGIN_ROOT, markStart, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
 
 const event = readStdinJson();
@@ -30,10 +30,11 @@ try {
   }
   const hooks = gitHooksStatus({ cwd });
   if (!hooks.active || hooks.stale) {
-    const why = hooks.stale ? 'git-хуки harness старее плагина' : hooks.reason;
+    const why = hooks.stale ? 'git-хуки harness старее плагина. ' : '';
     parts.push(
-      `Внимание: ${why}. Запреты на уровне git здесь не работают, остаётся только слой хуков агента. ` +
-        `Скажи об этом пользователю один раз за сессию и предложи команду: node "${path.join(PLUGIN_ROOT, 'scripts', 'install.mjs')}"`,
+      `Внимание: ${why}Git-хуки ${describeGitHooks(hooks)}. ` +
+        `Скажи об этом пользователю один раз за сессию и предложи команду: node "${path.join(PLUGIN_ROOT, 'scripts', 'install.mjs')}"` +
+        (host === 'codex' ? ' --no-claude-settings' : ''),
     );
   }
 } catch {
