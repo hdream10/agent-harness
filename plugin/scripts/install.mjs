@@ -144,10 +144,12 @@ export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) 
   }
   const inRepo = git(['rev-parse', '--git-dir'], { env, cwd }).ok;
   const scope = inRepo ? [] : ['--global'];
-  const config = (key) => git(['config', ...scope, '--get', key], { env, cwd }).out;
+  const config = (key, ...options) => git(['config', ...scope, ...options, '--get', key], { env, cwd }).out;
+  const disabled = (name) => config(`hook.${name}.enabled`, '--bool') === 'false';
+  const configHooks = supportsConfigHooks(env);
   const effective = config('core.hooksPath');
   const configured = (name) => config(`hook.harness-${name}.command`) === hookCommand(dir, name) && config(`hook.harness-${name}.event`) === name;
-  if (supportsConfigHooks(env) && configured('pre-push')) {
+  if (configHooks && configured('pre-push')) {
     status.mode = 'config';
   } else if (samePath(effective, dir, home)) {
     status.mode = 'hookspath';
@@ -163,6 +165,12 @@ export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) 
   // the independent check that protects a push.
   for (const name of ['pre-push', ...CHECKS.filter((item) => item !== 'pre-push')]) {
     try {
+      // Git 2.56.1 can still run a hookdir script for a disabled event.
+      // Don't rely on that exception to the documented event-wide switch.
+      if (configHooks && (disabled(name) || (status.mode === 'config' && disabled(`harness-${name}`)))) {
+        status.reason = `в настройках git для ${name} задано enabled=false`;
+        return status;
+      }
       if (status.mode === 'hookspath') {
         fs.accessSync(path.join(dir, name), fs.constants.X_OK);
         if (!matches(name, 'dispatch')) {

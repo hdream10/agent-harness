@@ -343,6 +343,139 @@ describe("the user's own files", () => {
   });
 });
 
+describe('Codex shared file uninstall', () => {
+  for (const scope of ['last profile', 'project']) {
+    test(`${scope} keeps local additions and edits while removing unchanged files`, () => {
+      const target = scope === 'project' ? projectTarget(newDir('project')) : fakeUser().target;
+      install(target);
+      const skill = path.join(target.skills, 'harness-testing');
+      const local = [
+        path.join(target.runtime, 'scripts/mine.mjs'),
+        path.join(skill, 'mine.md'),
+        path.join(target.runtime, 'scripts/verify.mjs'),
+        path.join(skill, 'repro-ladder.md'),
+      ];
+      const managed = [path.join(target.runtime, 'scripts/queue.mjs'), path.join(skill, 'SKILL.md')];
+      for (const file of managed) assert.ok(fs.existsSync(file), file);
+      for (const file of local) fs.writeFileSync(file, 'local content');
+
+      uninstall(target);
+      for (const file of local) assert.equal(read(file), 'local content', file);
+      for (const file of managed) assert.ok(!fs.existsSync(file), file);
+    });
+  }
+
+  for (const [problem, data] of [
+    ['missing', undefined], ['truncated', '{'], ['null', 'null'], ['array', '[]'],
+    ['invalid hash', '{"file":"invalid"}'], ['non-string hash', '{"file":1}'],
+  ]) {
+    test(`manifest problem (${problem}) leaves runtime and skills intact`, () => {
+      const target = projectTarget(newDir('project'));
+      install(target);
+      const manifest = path.join(target.runtime, '.harness-files.json');
+      if (data === undefined) fs.unlinkSync(manifest);
+      else fs.writeFileSync(manifest, data);
+      const snapshot = () => [...allFiles(target.runtime), ...allFiles(target.skills)].sort().map((file) => [file, read(file)]);
+      const before = snapshot();
+
+      uninstall(target);
+      assert.deepEqual(snapshot(), before);
+      assert.ok(!fs.existsSync(target.rulesFile));
+    });
+  }
+
+  test('uninstall reports an unexpected filesystem error when removing an empty directory', (t) => {
+    const target = projectTarget(newDir('project'));
+    install(target);
+    const removeDir = fs.rmdirSync;
+    const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    t.mock.method(fs, 'rmdirSync', (dir, ...args) => {
+      if (dir === target.runtime) throw denied;
+      return removeDir(dir, ...args);
+    });
+
+    assert.throws(() => uninstall(target), denied);
+    assert.deepEqual(fs.readdirSync(target.runtime), []);
+  });
+
+  test('uninstall rejects a symlinked manifest before removing anything', () => {
+    const target = projectTarget(newDir('project'));
+    install(target);
+    const manifest = path.join(target.runtime, '.harness-files.json');
+    const outside = path.join(newDir('external'), 'manifest');
+    fs.renameSync(manifest, outside);
+    fs.symlinkSync(outside, manifest);
+    const before = allFiles(target.root).map((file) => [file, read(file)]);
+
+    assert.throws(() => uninstall(target), /Небезопасный путь/);
+    assert.equal(fs.readlinkSync(manifest), outside);
+    assert.deepEqual(allFiles(target.root).map((file) => [file, read(file)]), before);
+  });
+
+  for (const legacy of [false, true]) {
+    test(`a different HARNESS_HOME cannot take over ${legacy ? 'legacy' : 'current'} skills from another profile`, () => {
+      const { home, target } = fakeUser();
+      install(target);
+      if (legacy) fs.unlinkSync(target.ownerFile);
+      const other = userTarget({ HOME: home, CODEX_HOME: path.join(home, 'other'), HARNESS_HOME: path.join(home, 'separate') });
+      assert.equal(other.skills, target.skills);
+      assert.notEqual(other.runtime, target.runtime);
+      const before = allFiles(home).map((file) => [file, read(file)]);
+
+      for (const action of [install, uninstall]) {
+        assert.throws(() => action(other), /HARNESS_HOME/);
+        assert.deepEqual(allFiles(home).map((file) => [file, read(file)]), before);
+      }
+      install(target);
+      assert.equal(read(target.ownerFile), target.runtime);
+    });
+  }
+
+  test('uninstall preserves links, linked files and a directory replacing an installed file', () => {
+    const target = projectTarget(newDir('project'));
+    install(target);
+    const outside = newDir('external');
+    const links = [path.join(target.runtime, 'scripts/epic'), path.join(target.skills, 'harness-testing/SKILL.md')];
+    for (const link of links) {
+      const dest = path.join(outside, path.basename(link));
+      fs.renameSync(link, dest);
+      fs.symlinkSync(dest, link);
+    }
+    const before = allFiles(outside).map((file) => [file, read(file)]);
+    const replaced = path.join(target.runtime, 'scripts/verify.mjs');
+    fs.unlinkSync(replaced);
+    fs.mkdirSync(replaced);
+    fs.writeFileSync(path.join(replaced, 'mine'), 'mine');
+
+    uninstall(target);
+    for (const link of links) assert.equal(fs.readlinkSync(link), path.join(outside, path.basename(link)));
+    assert.deepEqual(allFiles(outside).map((file) => [file, read(file)]), before);
+    assert.equal(read(path.join(replaced, 'mine')), 'mine');
+  });
+
+  test('matching hashes cannot authorize uninstall outside the runtime and installed skills', () => {
+    const target = projectTarget(newDir('project'));
+    install(target);
+    const manifest = path.join(target.runtime, '.harness-files.json');
+    const entries = JSON.parse(read(manifest));
+    entries[path.join(target.runtime, 'scripts/bad\0path')] = entries[path.join(target.runtime, 'scripts/verify.mjs')];
+    const files = [
+      path.join(target.root, 'mine'),
+      `${target.runtime}/../mine`,
+      path.join(target.skills, 'harness-testing-copy/mine'),
+    ];
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'mine');
+      entries[file] = createHash('sha256').update('mine').digest('hex');
+    }
+    fs.writeFileSync(manifest, JSON.stringify(entries));
+
+    uninstall(target);
+    for (const file of files) assert.equal(read(path.normalize(file)), 'mine');
+  });
+});
+
 describe('Codex rebuild', () => {
   function run(cli, ...args) {
     const result = spawnSync(process.execPath, [cli, ...args], { env: baseEnv, encoding: 'utf8' });

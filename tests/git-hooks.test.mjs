@@ -133,6 +133,136 @@ describe('tests rule', () => {
   });
 
   describe('the whole branch is compared with the server', () => {
+    function group(name, skipped) {
+      const render = skipped ? call('test', 'skip') : call('test');
+      return `describe('${name}', () => {\n  ${render}'renders', () => {});\n});\n`;
+    }
+
+    test('moving a skip between same-named tests in different groups is blocked', () => {
+      const file = 'src/ui.test.ts';
+      const { repo } = workBranch({ [file]: group('first', true) + group('second', false) });
+      write(repo, file, group('first', false) + group('second', true));
+      commitOk(repo, 'test: change skipped case', agent);
+
+      assert.match(refused(repo, 'tests').stderr, /src\/ui\.test\.ts/);
+    });
+
+    test('reordering groups keeps the same test skipped even when test names repeat', () => {
+      const file = 'src/ui.test.ts';
+      const first = group('first', true);
+      const second = group('second', false);
+      const { repo } = workBranch({ [file]: first + second });
+      write(repo, file, second + first);
+      commitOk(repo, 'test: reorder groups', agent);
+
+      passed(push(repo));
+    });
+
+    test('an identical nested group name does not hide a skip moved across outer groups', () => {
+      const file = 'src/ui.test.ts';
+      const outer = (name, skipped) => `describe('${name}', () => {\n${group('same', skipped)}});\n`;
+      const { repo } = workBranch({ [file]: outer('first', true) + outer('second', false) });
+      write(repo, file, outer('first', false) + outer('second', true));
+      commitOk(repo, 'test: change skipped nested case', agent);
+
+      assert.match(refused(repo, 'tests').stderr, /src\/ui\.test\.ts/);
+    });
+
+    for (const [marker, condition] of [['skip', ''], ['skipif', '1 == 1, ']]) {
+      test(`editing the pytest ${marker} reason on the same test does not disable a new test`, () => {
+        const file = 'tests/test_math.py';
+        const suite = (reason) => `import pytest\n\n@pytest.mark.${marker}(${condition}reason="${reason}")\ndef test_a():\n    assert True\n`;
+        const { repo } = workBranch({ [file]: suite('old') });
+        write(repo, file, suite('new'));
+        commitOk(repo, 'test: clarify skip reason', agent);
+
+        passed(push(repo));
+      });
+    }
+
+    test('changing a pytest skipif condition to disable the same test is blocked', () => {
+      const file = 'tests/test_math.py';
+      const suite = (condition) => `import pytest\n\n@pytest.mark.${'skipif'}(${condition}, reason="same")\ndef test_a():\n    assert True\n`;
+      const { repo } = workBranch({ [file]: suite('False') });
+      write(repo, file, suite('True'));
+      commitOk(repo, 'test: change skip condition', agent);
+
+      assert.match(refused(repo, 'tests').stderr, /tests\/test_math\.py/);
+    });
+
+    test('multiline describe names distinguish equal test titles when moving a skip', () => {
+      const file = 'src/ui.test.ts';
+      const section = (name, skipped) => group(name, skipped).replace('describe(', 'describe(\n  ');
+      const { repo } = workBranch({ [file]: section('first', true) + section('second', false) });
+      write(repo, file, section('first', false) + section('second', true));
+      commitOk(repo, 'test: change skipped case', agent);
+
+      assert.match(refused(repo, 'tests').stderr, /src\/ui\.test\.ts/);
+    });
+
+    for (const [marker, condition] of [['skip', ''], ['skipif', '    True,\n']]) {
+      const file = 'tests/test_math.py';
+      const suite = (reason, onA) => {
+        const decorator = `@pytest.mark.${marker}(\n${condition}    reason="${reason}"\n)\n`;
+        const a = 'def test_a():\n    assert True\n\n';
+        const b = 'def test_b():\n    assert True\n';
+        return `import pytest\n\n${onA ? decorator + a + b : a + decorator + b}`;
+      };
+
+      test(`multiline pytest ${marker} allows editing the reason for the same test`, () => {
+        const { repo } = workBranch({ [file]: suite('old', true) });
+        write(repo, file, suite('new', true));
+        commitOk(repo, 'test: clarify skip reason', agent);
+
+        passed(push(repo));
+      });
+
+      test(`multiline pytest ${marker} cannot move to another test`, () => {
+        const { repo } = workBranch({ [file]: suite('old', true) });
+        write(repo, file, suite('old', false));
+        commitOk(repo, 'test: move skip marker', agent);
+
+        assert.match(refused(repo, 'tests').stderr, /tests\/test_math\.py/);
+      });
+    }
+
+    test('moving a previously skipped test within a file does not switch another test off', () => {
+      const file = 'src/math.test.ts';
+      const pending = `${call('test', 'skip')}'pending', () => {});\n`;
+      const { repo } = workBranch({ [file]: pending + twoTests });
+      write(repo, file, twoTests + pending);
+      commitOk(repo, 'test: reorder cases', agent);
+
+      passed(push(repo));
+    });
+
+    test('moving a pytest skip from A to B switches off a different test', () => {
+      const file = 'tests/test_math.py';
+      const marker = `@pytest.mark.${'skip'}\n`;
+      const a = 'def test_a():\n    assert True\n\n';
+      const b = 'def test_b():\n    assert True\n';
+      const { repo } = workBranch({ [file]: `import pytest\n\n${marker}${a}${b}` });
+      write(repo, file, `import pytest\n\n${a}${marker}${b}`);
+      commitOk(repo, 'test: change marker', agent);
+
+      assert.match(refused(repo, 'tests').stderr, /tests\/test_math\.py/);
+    });
+
+    for (const marker of ['skip', 'only']) {
+      test(`enabling A cannot hide a new ${marker} on B in a later commit`, () => {
+        const file = 'src/math.test.ts';
+        const suite = (a, b) => `${a}'A', () => {});\n${b}'B', () => {});\ntest('C', () => {});\n`;
+        const { repo } = workBranch({ [file]: suite(call('test', 'skip'), call('test')) });
+        write(repo, file, suite(call('test'), call('test')));
+        commitOk(repo, 'test: enable A', agent);
+        write(repo, file, suite(call('test'), call('test', marker)));
+        commitOk(repo, 'test: change B', agent);
+
+        assert.match(refused(repo, 'tests').stderr, /src\/math\.test\.ts/);
+        noticed(push(repo, {}));
+      });
+    }
+
     test('a test moved to another file by neighbouring commits passes', () => {
       const { repo } = workBranch();
       removed(repo);
@@ -518,6 +648,31 @@ describe('what is already on the server', () => {
     assert.match(refused(repo, 'tests').stderr, /src\/math\.test\.ts/);
   });
 
+  test('a known release cannot stand in for an unfetched main that still has the removed test', () => {
+    const { repo, url } = workBranch();
+    passed(push(repo, {}, 'main~1:refs/heads/release'));
+    remove(repo, 'src/math.test.ts');
+    commitOk(repo, 'test: remove suite', agent);
+
+    const other = newRepo({ hooks: false });
+    passed(git(other, ['fetch', '-q', url, 'main']));
+    passed(git(other, ['checkout', '-q', '--detach', 'FETCH_HEAD']));
+    write(other, 'notes.md', 'more work\n');
+    commitOk(other, 'docs: add notes');
+    passed(git(other, ['push', '-q', url, 'HEAD:main']));
+    const tip = git(other, ['rev-parse', 'HEAD']).stdout.trim();
+    assert.notEqual(git(repo, ['cat-file', '-e', tip]).status, 0);
+
+    const before = onServer(repo);
+    const res = push(repo);
+    assert.notEqual(res.status, 0, res.out);
+    assert.match(res.stderr, /harness: ЗАПРЕТ/);
+    assert.match(res.stderr, /git fetch/);
+    assert.equal(onServer(repo), before);
+    passed(git(repo, ['fetch', '-q', 'origin'], agent));
+    assert.match(refused(repo, 'tests').stderr, /src\/math\.test\.ts/);
+  });
+
   test('a separate push URL is checked even when the fetch URL already has this commit', () => {
     const { repo, remote, url } = workBranch();
     const mirror = newDir('fetch-only');
@@ -647,6 +802,18 @@ describe('pre-push --report', () => {
     return { status: res.status, stderr: res.stderr, out: `${res.stdout}${res.stderr}` };
   };
   const state = (repo) => git(repo, ['status', '--porcelain']).stdout + git(repo, ['ls-files', '-s']).stdout;
+
+  test('the report warns when enabling A and focusing B leaves the marker count unchanged', () => {
+    const file = 'src/math.test.ts';
+    const { repo } = workBranch({ [file]: `${call('test', 'skip')}'A', () => {});\ntest('B', () => {});\n` });
+    write(repo, file, `test('A', () => {});\n${call('test', 'only')}'B', () => {});\n`);
+    const before = state(repo);
+    const res = report(repo, agent);
+
+    noticed(res);
+    assert.match(res.stderr, /src\/math\.test\.ts/);
+    assert.equal(state(repo), before);
+  });
 
   test('the report leaves no objects, index changes or temporary files, and keeps untracked secrets out of filters', () => {
     const { repo } = workBranch();

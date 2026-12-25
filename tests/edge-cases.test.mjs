@@ -164,6 +164,42 @@ describe('session start edge cases', () => {
   });
 });
 
+describe('configured hook activation', () => {
+  test('a standalone core.hooksPath dispatcher needs the event enabled, regardless of the named config hook', () => {
+    const cwd = newRepo({ hooks: false });
+    const env = { ...baseEnv, PATH: fakeGitPath('git version 2.56.1'), HARNESS_HOME: newDir('hookspath') };
+    const dir = copyGitHooks(path.join(env.HARNESS_HOME, 'git-hooks'));
+    assert.equal(git(cwd, ['config', 'core.hooksPath', dir], env).status, 0);
+    assert.equal(git(cwd, ['config', 'hook.harness-pre-push.enabled', 'false'], env).status, 0);
+    assert.equal(gitHooksStatus({ cwd, env }).pushActive, true);
+    // Git 2.56.1 still runs the hookdir script, but git-config documents that disabling
+    // the event covers hookdir too. The status must not promise protection in this case.
+    assert.equal(git(cwd, ['config', 'hook.pre-push.enabled', 'false'], env).status, 0);
+    assert.equal(gitHooksStatus({ cwd, env }).pushActive, false);
+  });
+
+  for (const key of ['hook.harness-pre-push.enabled', 'hook.pre-push.enabled']) {
+    for (const scope of ['--global', '--local']) {
+      test(`${scope} ${key} controls pre-push even with an intact command and event`, () => {
+        const cwd = newRepo({ hooks: false });
+        const env = {
+          ...baseEnv, PATH: fakeGitPath('git version 2.56.1'), HARNESS_HOME: newDir('config-hooks'),
+          GIT_CONFIG_GLOBAL: path.join(newDir('config'), 'gitconfig'),
+        };
+        assert.equal(installGitHooks({ env }).mode, 'config');
+        assert.equal(gitHooksStatus({ cwd, env }).active, true);
+        assert.equal(git(cwd, ['config', scope, key, 'off'], env).status, 0);
+        const disabled = gitHooksStatus({ cwd, env });
+        assert.equal(disabled.pushActive, false);
+        assert.equal(disabled.active, false);
+
+        assert.equal(git(cwd, ['config', '--local', key, 'yes'], env).status, 0);
+        assert.equal(gitHooksStatus({ cwd, env }).active, true);
+      });
+    }
+  }
+});
+
 describe('installer on old git', () => {
   const oldGit = { ...baseEnv, PATH: fakeGitPath('git version 2.40.1'), HARNESS_HOME: path.join(newDir('old-git-home'), '.harness') };
   const install = (args, env = oldGit, cwd = home) => spawnSync('node', [path.join(plugin, 'scripts/install.mjs'), ...args], { cwd, env, encoding: 'utf8' });

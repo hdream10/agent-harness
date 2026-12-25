@@ -268,9 +268,11 @@ harness_push_base() {
     H_OLD=$1
     return 0
   fi
+  # An unfetched head may have a closer boundary than any known branch,
+  # including the one being updated. An older boundary can hide a lost test.
+  [ "$H_SERVER" != partial ] || return 1
   _pb_tips=$(printf '%s\n' "$_pb_list" | sed -n 's/^-//p')
   if [ -z "$_pb_tips" ]; then
-    [ "$H_SERVER" != partial ] || return 1
     H_OLD=$HARNESS_EMPTY_TREE
     return 0
   fi
@@ -324,6 +326,117 @@ H_TEST_WEAK="$H_TEST_WEAK"'|\[Ignore[](]'
 H_TEST_WEAK="$H_TEST_WEAK"'|(^|[^[:alnum:]_])t\.Skip(f|Now)?\('
 H_TEST_WEAK="$H_TEST_WEAK"'|#\[ignore'
 
+# Match each marker to the test it applies to. A move within the file cancels
+# out, but enabling one test cannot pay for switching off a different one.
+harness_new_test_markers() {
+  _tm_old=$(printf '%s\n' "$_ct_before" | wc -l)
+  printf '%s\n' "$_ct_before" "$_ct_after" | weak="$H_TEST_WEAK" awk -v old="$_tm_old" '
+    function record(key) { delta[groups[depth] SUBSEP key] += side }
+    function flush(declaration) {
+      while (count > 0) record(pending[count--] declaration)
+    }
+    # Quoted strings are one token even if they contain commas or brackets.
+    function scan(text) {
+      return match(text, /[][{},()]|"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047|`([^`\\]|\\.)*`|\/\/|#/)
+    }
+    # Read a JS title or a whole pytest decorator, never crossing into the
+    # next snapshot. Only a top-level reason is explanatory, not a condition.
+    function header(text, open, py,    name, arg, args, token, level) {
+      name = substr(text, 1, open - 1)
+      sub(/[[:space:]]+$/, "", name)
+      text = substr(text, open + 1)
+      for (;;) {
+        if (!scan(text)) {
+          arg = arg text
+          if ((side < 0 && NR >= old) || (getline text) <= 0) return name "(" args arg
+          sub(/^[[:space:]]+/, "", text)
+          continue
+        }
+        arg = arg substr(text, 1, RSTART - 1)
+        token = substr(text, RSTART, RLENGTH)
+        text = substr(text, RSTART + RLENGTH)
+        if (token == (py ? "#" : "//")) {
+          text = ""
+          continue
+        }
+        if (!level && (token == "," || token == ")")) {
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", arg)
+          if (!py) return name "(" arg token text
+          if (arg != "" && name !~ /skip$/ && arg !~ /^reason[[:space:]]*=[^=]/)
+            args = args (args == "" ? "" : ",") arg
+          if (token == ")") return name (args == "" ? "" : "(" args ")")
+          arg = ""
+          continue
+        }
+        if (index("([{", token)) level++
+        if (index(")]}", token)) level--
+        arg = arg token
+      }
+    }
+    function title(line) {
+      if (match(line, /"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047|`([^`\\]|\\.)*`/))
+        return substr(line, 1, RSTART + RLENGTH - 1)
+      return line
+    }
+    # Follow nested suite calls up to each marker, ignoring parentheses in titles.
+    function advance(text,    token, call) {
+      while (scan(text)) {
+        call = substr(text, 1, RSTART - 1)
+        token = substr(text, RSTART, RLENGTH)
+        text = substr(text, RSTART + RLENGTH)
+        if (token == "//") break
+        if (token == "(") {
+          groups[depth + 1] = groups[depth]
+          depth++
+          if (call ~ /(^|[^[:alnum:]_])[xf]?(describe|context|suite)(\.[[:alnum:]_]+)*[[:space:]]*$/)
+            groups[depth] = groups[depth] SUBSEP title(text)
+        } else if (token == ")" && depth) depth--
+      }
+    }
+    BEGIN { side = -1; depth = 0 }
+    NR == old + 1 {
+      flush("")
+      owner = ""
+      depth = 0
+      side = 1
+    }
+    {
+      sub(/^[[:space:]]+/, "")
+      if ($0 == "") next
+      if (match($0, /^@(pytest\.mark\.)?(skip|skipif|xfail)[[:space:]]*\(/))
+        $0 = header($0, RLENGTH, 1)
+      else if (match($0, /^[xf]?(describe|context|suite|it|test|specify)(\.[[:alnum:]_]+)*[[:space:]]*\(/))
+        $0 = header($0, RLENGTH, 0)
+      if (count && !/^(@|#|\[|\/\/)/) flush(title($0))
+      if (/^((async[[:space:]]+)?def[[:space:]]+test_|func[[:space:]]+(Test|Benchmark|Fuzz))/) owner = $0
+      line = $0
+      start = 1
+      while (match(line, ENVIRON["weak"])) {
+        key = substr(line, RSTART)
+        sub(/^[^[:alnum:]_@#\[]/, "", key)
+        line = substr(line, RSTART + RLENGTH - 1)
+        at = length($0) - length(key) + 1
+        advance(substr($0, start, at - start))
+        start = at
+        if (key ~ /^(pytest\.|t\.Skip)/) {
+          record(owner SUBSEP key)
+        } else if (key ~ /^(@|#|\[)/ || key ~ /\([[:space:]]*$/) {
+          # Decorators, attributes and calls with the title on the next line.
+          pending[++count] = key
+        } else {
+          record(title(key))
+        }
+      }
+      advance(substr($0, start))
+    }
+    END {
+      flush("")
+      for (key in delta) if (delta[key] > 0) added += delta[key]
+      print added + 0
+    }
+  '
+}
+
 # What an agent does with a change that only a human sends to the server.
 H_LEAVE_TO_HUMAN='Если так и задумано, на сервер это отправляет человек: закончи работу локально и назови это в отчёте.'
 
@@ -348,11 +461,9 @@ harness_check_tests() {
     _ct_old=$((_ct_old + _ct_o))
     _ct_new=$((_ct_new + _ct_n))
     [ "$_ct_n" -lt "$_ct_o" ] && _ct_shrunk="$_ct_shrunk $_ct_path($_ct_o->$_ct_n)"
-    _ct_diff=$(harness_git_diff -U0 -- ":(literal)$_ct_path") || return 1
-    _ct_wa=$(printf '%s\n' "$_ct_diff" | grep '^+' | grep -v '^+++ ' | harness_count "$H_TEST_WEAK")
-    _ct_wr=$(printf '%s\n' "$_ct_diff" | grep '^-' | grep -v '^--- ' | harness_count "$H_TEST_WEAK")
-    if [ "$_ct_wa" -gt "$_ct_wr" ]; then
-      _ct_weak=$((_ct_weak + _ct_wa - _ct_wr))
+    _ct_added=$(harness_new_test_markers) || return 1
+    if [ "$_ct_added" -gt 0 ]; then
+      _ct_weak=$((_ct_weak + _ct_added))
       _ct_weak_files="$_ct_weak_files $_ct_path"
     fi
   done <<EOF

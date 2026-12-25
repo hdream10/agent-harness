@@ -110,6 +110,7 @@ export function copyTree(src, dest, transform, emit = writeFile) {
 
 function buildSkills(target, emit) {
   const bodies = {};
+  if (target.ownerFile) emit(target.ownerFile, target.runtime);
   for (const skill of SKILLS) {
     const dest = path.join(target.skills, PREFIX + skill);
     let implicit = true;
@@ -238,6 +239,7 @@ export function userTarget(env = process.env) {
     root: home,
     agents: path.join(codex, 'agents'),
     skills: path.join(home, '.agents', 'skills'),
+    ownerFile: path.join(home, '.agents', 'skills', 'harness-verify', '.harness-codex-runtime'),
     hooksFile: path.join(codex, 'hooks.json'),
     rulesFile: path.join(codex, 'AGENTS.md'),
     runtime: path.join(harness, 'codex'),
@@ -290,11 +292,6 @@ function roleModels() {
   return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'adapters', 'codex', 'models.json'), 'utf8'));
 }
 
-function removeShared(target) {
-  for (const skill of SKILLS) fs.rmSync(path.join(target.skills, PREFIX + skill), { recursive: true, force: true });
-  fs.rmSync(target.runtime, { recursive: true, force: true });
-}
-
 // Check each component before descending. CODEX_HOME and HARNESS_HOME can be outside HOME.
 export function safePath(target, file) {
   const roots = [target.root, path.dirname(target.hooksFile), path.dirname(target.runtime)];
@@ -310,21 +307,77 @@ export function safePath(target, file) {
 function checkDestinations(target) {
   const paths = [target.hooksFile, target.rulesFile, path.join(target.runtime, '.harness-files.json')];
   if (target.homesFile) paths.push(target.homesFile, `${target.homesFile}.incomplete`);
+  if (target.ownerFile) paths.push(target.ownerFile);
   for (const role of ROLES) paths.push(path.join(target.agents, `${PREFIX}${role}.toml`));
   for (const skill of SKILLS) paths.push(path.join(target.skills, PREFIX + skill));
   for (const file of paths) {
     if (!safePath(target, file)) throw new Error(`Небезопасный путь: ${file}`);
   }
+  if (!compatibleSkills(target)) throw new Error('Общие навыки Codex используют другой HARNESS_HOME. Укажи тот же HARNESS_HOME для всех профилей.');
 }
 
-// Never clear a working installation before rebuilding it. Retire only files we wrote
-// ourselves, still at their original paths and unchanged since the previous build.
+// All profiles under HOME share skills, even when their HARNESS_HOME registries differ.
+function compatibleSkills(target) {
+  if (!target.ownerFile) return true;
+  if (fs.existsSync(target.ownerFile)) return fs.readFileSync(target.ownerFile, 'utf8') === target.runtime;
+  // Older installations only recorded the runtime in generated commands.
+  const verify = path.join(path.dirname(target.ownerFile), 'SKILL.md');
+  return safePath(target, verify) && (!fs.existsSync(verify)
+    || fs.readFileSync(verify, 'utf8').includes(`node "${path.join(target.runtime, 'scripts', 'verify.mjs')}"`));
+}
+
+function digest(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+// A manifest may contain stale or foreign paths. Only retire unchanged files
+// under the adapter's own directories, never a whole tree.
+function retireShared(target, previous, current = {}) {
+  const roots = [
+    ...RUNTIME_PARTS.map((part) => path.join(target.runtime, part)),
+    ...SKILLS.map((skill) => path.join(target.skills, PREFIX + skill)),
+  ];
+  const dirs = new Set();
+  for (const [file, hash] of Object.entries(previous)) {
+    if (Object.hasOwn(current, file) || file.includes('\0')) continue;
+    const root = roots.find((dir) => file.startsWith(dir + path.sep));
+    if (!root || !safePath(target, file)) continue;
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() || digest(file) !== hash) continue;
+    fs.unlinkSync(file);
+    for (let dir = path.dirname(file); dir !== path.dirname(root); dir = path.dirname(dir)) dirs.add(dir);
+  }
+  return dirs;
+}
+
+function removeShared(target) {
+  const manifest = path.join(target.runtime, '.harness-files.json');
+  if (!fs.lstatSync(manifest, { throwIfNoEntry: false })?.isFile()) return;
+  let previous;
+  try {
+    previous = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!previous || typeof previous !== 'object' || Array.isArray(previous)) return;
+  if (!Object.values(previous).every((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))) return;
+  const dirs = retireShared(target, previous);
+  fs.unlinkSync(manifest);
+  dirs.add(target.runtime);
+  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+    try {
+      fs.rmdirSync(dir);
+    } catch (error) {
+      if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(error.code)) throw error;
+    }
+  }
+}
+
+// Never clear a working installation before rebuilding it.
 function updateShared(target) {
   const manifest = path.join(target.runtime, '.harness-files.json');
   const previous = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, 'utf8')) : {};
   const current = {};
   const pending = [];
-  const digest = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   function emit(file, content, source) {
     if (!safePath(target, file)) throw new Error(`Небезопасный путь: ${file}`);
     pending.push({ file, content, source });
@@ -335,12 +388,7 @@ function updateShared(target) {
     writeFile(file, content, source);
     current[file] = digest(file);
   }
-  for (const [file, hash] of Object.entries(previous)) {
-    if (!file.startsWith(target.runtime + path.sep) && !file.startsWith(target.skills + path.sep + PREFIX)) continue;
-    if (Object.hasOwn(current, file) || !safePath(target, file)) continue;
-    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
-    if (digest(file) === hash) fs.unlinkSync(file);
-  }
+  retireShared(target, previous, current);
   writeFile(manifest, `${JSON.stringify(current, null, 2)}\n`);
   return bodies;
 }
