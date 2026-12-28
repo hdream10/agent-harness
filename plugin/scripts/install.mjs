@@ -135,8 +135,26 @@ export function uninstallGitHooks({ env = process.env } = {}) {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+function hookSettings(scope, configHooks, env, cwd) {
+  const names = CHECKS.join('|');
+  const pattern = configHooks
+    ? `^(core[.]hookspath|hook[.]harness-(${names})[.](command|event)|hook[.](harness-)?(${names})[.]enabled)$`
+    : '^core[.]hookspath$';
+  const result = git(['config', ...scope, '--null', '--get-regexp', pattern], { env, cwd });
+  const settings = new Map();
+  if (result.ok) {
+    // Git terminates records with NUL. Only the first newline separates key and
+    // value, and the last record for each key wins, just like --get.
+    for (const record of result.out.split('\0').slice(0, -1)) {
+      const [key, ...lines] = record.split('\n');
+      settings.set(key, lines.join('\n').trim());
+    }
+  }
+  return settings;
+}
+
 // What protects the repository at `cwd` right now.
-export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) {
+export function gitHooksStatus({ env = process.env, cwd = process.cwd(), inRepo } = {}) {
   const home = env.HOME || os.homedir();
   const dir = path.join(harnessHome(env), 'git-hooks');
   const versionFile = path.join(dir, 'VERSION');
@@ -147,13 +165,15 @@ export function gitHooksStatus({ env = process.env, cwd = process.cwd() } = {}) 
     status.reason = 'git-хуки harness не установлены';
     return status;
   }
-  const inRepo = git(['rev-parse', '--git-dir'], { env, cwd }).ok;
-  const scope = inRepo ? [] : ['--global'];
-  const config = (key, ...options) => git(['config', ...scope, ...options, '--get', key], { env, cwd }).out;
-  const disabled = (name) => config(`hook.${name}.enabled`, '--bool') === 'false';
+  const scope = inRepo === true || git(['rev-parse', '--git-dir'], { env, cwd }).ok ? [] : ['--global'];
   const configHooks = supportsConfigHooks(env);
-  const effective = config('core.hooksPath');
-  const configured = (name) => config(`hook.harness-${name}.command`) === hookCommand(dir, name) && config(`hook.harness-${name}.event`) === name;
+  const settings = hookSettings(scope, configHooks, env, cwd);
+  const disabled = (name) => {
+    const key = `hook.${name}.enabled`;
+    return settings.has(key) && git(['config', ...scope, '--bool', '--get', key], { env, cwd }).out === 'false';
+  };
+  const effective = settings.get('core.hookspath');
+  const configured = (name) => settings.get(`hook.harness-${name}.command`) === hookCommand(dir, name) && settings.get(`hook.harness-${name}.event`) === name;
   if (configHooks && configured('pre-push')) {
     status.mode = 'config';
   } else if (samePath(effective, dir, home)) {

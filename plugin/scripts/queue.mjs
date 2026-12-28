@@ -14,8 +14,9 @@
 // less room it starts on fewer cores; with none it waits. A machine busy with something else is
 // waited out for a few minutes, then the run starts on its least share: a slow run harms nothing.
 // Short memory is never waited out like that: the run gives up with code 75 and says so.
-// The command runs at a low priority and sees only its share of the cores (cores.cjs), so the
-// test runners it starts, however deep, size their worker pools by it. A command queued from
+// The command runs at a low priority and sees only its share of the cores (cores.cjs).
+// For node --test the share limits concurrent files where supported. The tests and their
+// child processes see all cores and the project's own NODE_OPTIONS. A command queued from
 // inside another queued command does not stand in the line again: it runs on the outer share.
 // verify.mjs takes its turn here for every step, and remembers how many cores a step really
 // used: the next time the step holds that many in the budget, and still sees its full share.
@@ -32,11 +33,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { queuedOptions } from './core-options.cjs';
 import { alive, bootTime, repoInfo, sharedTmp } from './lib.mjs';
 import { fromVmStat } from './resources.mjs';
 
-const PRELOAD = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cores.cjs');
 const E2E_CORES = 2;
 // How often a waiting run looks again, how long a busy machine is waited out, and when the run gives up.
 export const WAITS = Object.freeze({ poll: 5000, soft: 5 * 60 * 1000, hard: 20 * 60 * 1000 });
@@ -352,10 +353,10 @@ export function noteShare(key, { cpu, wall, most, cores, held }, env = process.e
   }
 }
 
-// The environment of a queued command: it sees `cores` cores, and so does everything it starts.
 // A command queued from inside another one gets no more than the outer share.
 export function shareEnv(cores, env = process.env) {
-  return { ...env, HARNESS_CORES: String(Math.min(cores, Number(env.HARNESS_CORES) || cores)), NODE_OPTIONS: `${env.NODE_OPTIONS ? `${env.NODE_OPTIONS} ` : ''}--require ${JSON.stringify(PRELOAD)}` };
+  const share = Math.min(cores, Number(env.HARNESS_CORES) || cores);
+  return { ...env, HARNESS_CORES: String(share), NODE_OPTIONS: queuedOptions(env.NODE_OPTIONS) };
 }
 
 // The command at a low priority, so that the person's own work goes first. Its shell leaves its

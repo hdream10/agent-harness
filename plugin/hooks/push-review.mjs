@@ -48,15 +48,18 @@ function snapshots(info, event, host, record, evidence) {
       if (evidence) evidence[role] = JSON.parse(readState(info, file)[0]);
       continue;
     }
-    state ??= repoState(info.top);
+    state ??= repoState(info);
     const seen = new Map(state.blobs);
     // No tool callback when Codex starts a reviewer. A later edit, including a
     // deletion, cannot be attributed to that review just because it is here now.
     for (const [edited, time] of sessionEdits(event.session_id)?.files || []) {
       if (time > at && edited.startsWith(info.top + path.sep)) seen.set(path.relative(info.top, edited), null);
     }
-    const isPlan = planMatcher(info.top);
-    const blobs = role === 'plans' ? [...seen].filter(([name]) => isPlan(name)) : [...seen];
+    let blobs = [...seen];
+    if (role === 'plans') {
+      const isPlan = planMatcher(info.top);
+      blobs = blobs.filter(([name]) => isPlan(name));
+    }
     fs.writeFileSync(path.join(harnessDir(info), file), JSON.stringify(blobs));
     if (evidence) evidence[role] = blobs;
   }

@@ -173,6 +173,40 @@ describe('session start edge cases', () => {
 });
 
 describe('configured hook activation', () => {
+  function installedHooks() {
+    const cwd = newRepo({ hooks: false });
+    const env = {
+      ...baseEnv, PATH: fakeGitPath('git version 2.56.1'), HARNESS_HOME: newDir('config-hooks'),
+      GIT_CONFIG_GLOBAL: path.join(newDir('config'), 'gitconfig'),
+    };
+    assert.equal(installGitHooks({ env }).mode, 'config');
+    return { cwd, env };
+  }
+
+  test('a multiline local command cannot supply a second pre-push command key', () => {
+    const { cwd, env } = installedHooks();
+    const key = 'hook.harness-pre-push.command';
+    const command = git(cwd, ['config', '--global', '--get', key], env);
+    assert.equal(command.status, 0);
+    const multiline = `echo extra\n${key}\n${command.stdout.trim()}`;
+    assert.equal(git(cwd, ['config', '--local', key, multiline], env).status, 0);
+    assert.equal(gitHooksStatus({ cwd, env }).pushActive, false);
+    assert.equal(git(cwd, ['config', '--local', '--add', key, command.stdout.trim()], env).status, 0);
+    assert.equal(gitHooksStatus({ cwd, env }).pushActive, true);
+  });
+
+  test('the last local enabled value wins, including false aliases and a bare true key', () => {
+    const { cwd, env } = installedHooks();
+    const key = 'hook.harness-pre-push.enabled';
+    assert.equal(git(cwd, ['config', '--global', key, 'true'], env).status, 0);
+    for (const value of ['false', 'OFF', 'no', '0', '']) {
+      assert.equal(git(cwd, ['config', '--local', '--add', key, value], env).status, 0);
+      assert.equal(gitHooksStatus({ cwd, env }).pushActive, false, JSON.stringify(value));
+      fs.appendFileSync(path.join(cwd, '.git/config'), '[hook "harness-pre-push"]\n\tenabled\n');
+      assert.equal(gitHooksStatus({ cwd, env }).active, true);
+    }
+  });
+
   test('a standalone core.hooksPath dispatcher needs the event enabled, regardless of the named config hook', () => {
     const cwd = newRepo({ hooks: false });
     const env = { ...baseEnv, PATH: fakeGitPath('git version 2.56.1'), HARNESS_HOME: newDir('hookspath') };
