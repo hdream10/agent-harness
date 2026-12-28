@@ -226,6 +226,11 @@ describe('generated files', () => {
     assert.doesNotMatch(planner + node, /harness:/);
   });
 
+  test('Codex gives both agent hooks 60 seconds', () => {
+    const { hooks } = JSON.parse(read(target.hooksFile));
+    assert.deepEqual([hooks.SessionStart[0].hooks[0].timeout, hooks.PreToolUse[0].hooks[0].timeout], [60, 60]);
+  });
+
   test('hooks point at the runtime, speak codex and cover apply_patch', () => {
     const hooks = JSON.parse(read(target.hooksFile)).hooks;
     assert.deepEqual(Object.keys(hooks).sort(), ['PreToolUse', 'SessionStart']);

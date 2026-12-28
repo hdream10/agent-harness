@@ -33,6 +33,71 @@ function runScript(script, args, { cwd, input, env = {} } = {}) {
   return { status: res.status, stdout: res.stdout, stderr: res.stderr };
 }
 
+describe('Git work in agent hooks', () => {
+  // Count real Git commands rather than timing the hooks on a small fixture.
+  function fixture() {
+    const cwd = newRepo({ hooks: false });
+    const env = { HARNESS_HOME: newDir(), GIT_TRACE2_EVENT: path.join(newDir(), 'git.jsonl') };
+    write(cwd, 'pending.js', 'pending\n');
+    function hook(name, input, host = 'claude') {
+      const res = runScript(`hooks/${name}.mjs`, ['--host', host], { cwd, env, input: { cwd, ...input } });
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stderr, '');
+      return res.stdout;
+    }
+    function commands() {
+      if (!fs.existsSync(env.GIT_TRACE2_EVENT)) return [];
+      return fs.readFileSync(env.GIT_TRACE2_EVENT, 'utf8').trim().split('\n').map(JSON.parse)
+        .filter((entry) => entry.event === 'cmd_name').map((entry) => entry.name);
+    }
+    const startTime = () => JSON.parse(fs.readFileSync(path.join(cwd, '.git/harness/session-s1.json'), 'utf8')).at;
+    return { cwd, env, hook, commands, startTime };
+  }
+
+  function noScan(commands) {
+    assert.ok(commands.length, 'missing Git trace');
+    assert.deepEqual(commands.filter((cmd) => ['ls-files', 'diff', 'hash-object'].includes(cmd)), []);
+  }
+
+  test('startup without an id, startup and resume warn about inactive hooks without scanning the tree', () => {
+    const { hook, commands, startTime } = fixture();
+    const start = (input) => JSON.parse(hook('session-start', input, 'codex')).hookSpecificOutput.additionalContext;
+    assert.match(start({ source: 'startup' }), /git-хуки harness не установлены/);
+    assert.match(start({ source: 'startup', session_id: 's1' }), /git-хуки harness не установлены/);
+    const at = startTime();
+    assert.ok(Number.isFinite(at));
+    assert.match(start({ source: 'resume', session_id: 's1' }), /git-хуки harness не установлены/);
+    assert.equal(startTime(), at);
+    noScan(commands());
+  });
+
+  test('first and repeated edits without review keep the start time and files without scanning the tree', () => {
+    const { cwd, env, hook, commands, startTime } = fixture();
+    const edit = (file) => hook('guard', { session_id: 's1', tool_name: 'Edit', tool_input: { file_path: path.join(cwd, file) } });
+    assert.equal(edit('pending.js'), '');
+    const at = startTime();
+    assert.ok(Number.isFinite(at));
+    assert.equal(edit('other.js'), '');
+    assert.equal(startTime(), at);
+    assert.deepEqual([...sessionEdits('s1', env).files.keys()], ['pending.js', 'other.js'].map((file) => path.join(fs.realpathSync(cwd), file)));
+    noScan(commands());
+  });
+
+  test('ls without a transcript runs no Git commands', () => {
+    const { cwd, hook, commands } = fixture();
+    assert.equal(hook('guard', { ...bash(cwd, 'ls'), session_id: 's1' }, 'codex'), '');
+    assert.deepEqual(commands(), []);
+  });
+
+  test('startup checks a default installation with one git config call', () => {
+    const { env, hook, commands } = fixture();
+    env.GIT_CONFIG_GLOBAL = path.join(newDir(), 'gitconfig');
+    installGitHooks({ env: { ...baseEnv, ...env, GIT_TRACE2_EVENT: undefined } });
+    assert.equal(hook('session-start', { session_id: 's1' }, 'codex'), '');
+    assert.equal(commands().filter((cmd) => cmd === 'config').length, 1);
+  });
+});
+
 describe('guard: command parsing', () => {
   test('quotes and heredocs do not leak commands', () => {
     assert.deepEqual(splitCommands('git commit -m "a; git push --force" && ls'), [['git', 'commit', '-m', 'a; git push --force'], ['ls']]);
@@ -555,6 +620,11 @@ describe('session start, verify and external pushes', () => {
     const repo = project();
     const out = runScript('hooks/session-start.mjs', ['--host', 'codex'], { cwd: repo, input: { session_id: 's1', cwd: repo } }).stdout;
     assert.doesNotMatch(out, /harness:flow/);
+  });
+
+  test('Claude Code gives both agent hooks 60 seconds', () => {
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(plugin, 'hooks/hooks.json'), 'utf8'));
+    assert.deepEqual([hooks.SessionStart[0].hooks[0].timeout, hooks.PreToolUse[0].hooks[0].timeout], [60, 60]);
   });
 
   test('Claude Code does not register a Stop check on replies or pauses', () => {

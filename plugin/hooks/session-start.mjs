@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// SessionStart hook: injects the always-on rules (Claude Code), remembers the state of
-// the working tree for the session, warns when the git hooks are not protecting this
+// SessionStart hook: injects the always-on rules (Claude Code), marks the start of
+// the session in the working tree, warns when the git hooks are not protecting this
 // repository and refreshes the usage journal in the background. In Codex the rules live
 // in AGENTS.md, so `--host codex` skips them.
 
@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describeGitHooks, gitHooksStatus } from '../scripts/install.mjs';
-import { PLUGIN_ROOT, markStart, readStdinJson, repoState, verifyCommand } from '../scripts/lib.mjs';
+import { PLUGIN_ROOT, markStart, readStdinJson, repoInfo, verifyCommand } from '../scripts/lib.mjs';
 
 const event = readStdinJson();
 const cwd = event.cwd || process.cwd();
@@ -20,15 +20,15 @@ if (host === 'claude') {
 }
 
 try {
-  const state = repoState(cwd);
-  const dir = state && event.session_id ? markStart(state, event.session_id) : null;
+  const info = event.session_id && repoInfo(cwd);
+  const dir = info && markStart(info, event.session_id);
   if (dir) {
     const monthAgo = Date.now() - 30 * 24 * 3600 * 1000;
     for (const name of fs.readdirSync(dir)) {
       if (name.startsWith('session-') && fs.statSync(path.join(dir, name)).mtimeMs < monthAgo) fs.rmSync(path.join(dir, name));
     }
   }
-  const hooks = gitHooksStatus({ cwd });
+  const hooks = gitHooksStatus({ cwd, inRepo: info ? true : undefined });
   if (!hooks.active || hooks.stale) {
     const why = hooks.stale ? 'git-хуки harness старее плагина. ' : '';
     parts.push(

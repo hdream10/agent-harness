@@ -364,9 +364,8 @@ function packageNames(words) {
     .map((arg) => arg.replace(/(?!^)@[^/]*$/, ''));
 }
 
-function knownDependencies(cwd) {
+function knownDependencies(cwd, top) {
   const names = new Set();
-  const top = repoInfo(cwd)?.top;
   for (const dir of new Set([cwd, top].filter(Boolean))) {
     try {
       const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
@@ -383,8 +382,9 @@ function knownDependencies(cwd) {
 function checkDeps(commands, cwd) {
   const wanted = commands.flatMap(packageNames);
   if (!wanted.length || isAllowed('deps', cwd)) return null;
-  const known = knownDependencies(cwd);
-  const file = depsFile(cwd);
+  const info = repoInfo(cwd);
+  const known = knownDependencies(cwd, info?.top);
+  const file = depsFile(info);
   const missing = wanted.filter((name) => !known.has(name) && !depHasReason(name, file));
   if (!missing.length) return null;
   const target = file || '.git/harness/deps';
@@ -472,8 +472,8 @@ export function decide(event, host = 'claude') {
       if (hit) return deny(hit.rule, hit.reason);
     }
 
-    const signature = isAllowed('ai-signature', cwd) ? '' : checkSignature(raw, commands, gitCalls);
-    if (signature) {
+    const signature = checkSignature(raw, commands, gitCalls);
+    if (signature && !isAllowed('ai-signature', cwd)) {
       return deny('ai-signature', `В тексте коммита или MR есть подпись ИИ («${signature}»). Убери Co-Authored-By и любые упоминания ИИ как автора и повтори.`);
     }
 

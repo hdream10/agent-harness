@@ -30,6 +30,9 @@ export function repoInfo(cwd) {
   return { top, gitDir, commonDir: path.resolve(cwd, common) };
 }
 
+// Within a hook, callers that already resolved a directory can pass its repoInfo.
+const resolveRepo = (repo) => typeof repo === 'string' ? repoInfo(repo) : repo;
+
 const readPatterns = (name) => fs.readFileSync(path.join(PATTERNS_DIR, name), 'utf8');
 
 const patternLines = (text) =>
@@ -89,8 +92,8 @@ export function aiSignatureRegexes() {
   return loadPatterns('ai-signature.txt').map((pattern) => new RegExp(pattern, 'i'));
 }
 
-export function depsFile(cwd) {
-  const info = repoInfo(cwd);
+export function depsFile(repo) {
+  const info = resolveRepo(repo);
   return info ? path.join(info.commonDir, 'harness', 'deps') : null;
 }
 
@@ -120,10 +123,10 @@ function gitList(args, cwd, input) {
 // already verified state keeps the fingerprint.
 // `code` is the same fingerprint without the documents: the checks are stamped by it, so an
 // edit of a document alone does not ask for them again.
-export function repoState(cwd) {
-  const info = repoInfo(cwd);
+export function repoState(repo) {
+  const info = resolveRepo(repo);
   if (!info) return null;
-  const head = gitOut(['rev-parse', '-q', '--verify', 'HEAD'], cwd) || 'none';
+  const head = gitOut(['rev-parse', '-q', '--verify', 'HEAD'], info.top) || 'none';
   const blobs = new Map();
   for (const record of gitList(['ls-files', '-s', '-z'], info.top)) {
     const tab = record.indexOf('\t');
@@ -253,14 +256,14 @@ export function readState(state, name) {
 // The name a session keeps its state under.
 export const sessionKey = (id) => `session-${String(id || '').replace(/[^A-Za-z0-9_-]/g, '_')}`;
 
-// What the tree was like when the session first met it.
+// When the session first met this tree. Only the timestamp is needed.
 // Returns the folder of the state, or null when there is nowhere to keep it.
-export function markStart(state, session) {
-  const dir = harnessDir(state);
+export function markStart(info, session) {
+  const dir = harnessDir(info);
   /* node:coverage ignore next */ // no state folder is writable: the system refuses, a test cannot arrange it
   if (!dir) return null;
   const file = path.join(dir, `${sessionKey(session)}.json`);
-  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ head: state.head, hash: state.hash, at: Date.now() }));
+  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ at: Date.now() }));
   return dir;
 }
 
@@ -299,8 +302,8 @@ export function nearestRepo(file) {
 
 // A throwaway repository, as the git hooks see it: `.git` in the temp directory and no remote.
 // An agent's scratch repository is not work to be checked. HARNESS_HOOKS_IN_TEMP=1 keeps it.
-function throwaway(top, env) {
-  if (env.HARNESS_HOOKS_IN_TEMP === '1' || gitOut(['remote'], top)) return false;
+function throwaway(info, env) {
+  if (env.HARNESS_HOOKS_IN_TEMP === '1' || gitOut(['remote'], info.top)) return false;
   const real = (dir) => {
     try {
       return fs.realpathSync(dir);
@@ -308,7 +311,7 @@ function throwaway(top, env) {
       return null;
     }
   };
-  const git = real(repoInfo(top).commonDir);
+  const git = real(info.commonDir);
   // The temp directory of the system and `/tmp` as well: an agent is given a scratch folder there.
   return [os.tmpdir(), '/tmp'].map(real).some((tmp) => tmp && `${git}${path.sep}`.startsWith(`${tmp}${path.sep}`));
 }
@@ -321,7 +324,7 @@ export function noteTrees(session, cwd, files, env = process.env) {
       const info = repoInfo(near);
       // A worktree deleted and made again at the same path is known but has lost its start.
       if (!info || (known.includes(info.top) && readState(info, `${sessionKey(session)}.json`).length)) continue;
-      if (throwaway(info.top, env) || !markStart(repoState(info.top), session) || known.includes(info.top)) continue;
+      if (throwaway(info, env) || !markStart(info, session) || known.includes(info.top)) continue;
       rememberTree(session, info.top, env);
       known.push(info.top);
     }
@@ -388,11 +391,13 @@ export function namedTrees(text, trees) {
 export function markReviewed(session, cwd, texts, suffix = 'reviewed', env = process.env) {
   if (!session) return;
   try {
-    const home = [repoInfo(cwd)?.top].filter(Boolean);
+    const info = repoInfo(cwd);
+    const home = [info?.top].filter(Boolean);
     const trees = new Set([...home, ...sessionTrees(session, env)]);
     const named = texts.map((text) => namedTrees(text, trees)).find((list) => list.length) || home;
     noteLines(session, ['review'], env);
-    for (const state of named.map(repoState).filter(Boolean)) {
+    const states = named.map((top) => repoState(top === info?.top ? info : top));
+    for (const state of states.filter(Boolean)) {
       fs.writeFileSync(path.join(harnessDir(state), `${sessionKey(session)}.${suffix}`), JSON.stringify({ at: Date.now(), blobs: [...state.blobs] }));
     }
   } catch {
