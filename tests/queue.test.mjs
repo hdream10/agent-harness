@@ -8,6 +8,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { baseEnv, cleanup, newDir, realCores } from './helpers.mjs';
 import { bootTime, sharedTmp } from '../plugin/scripts/lib.mjs';
+import { runTests, testArgs } from '../plugin/scripts/core-options.cjs';
 import { BUSY, WAITS, budget, cpuSeconds, decide, entries, fullHere, fullShare, idleCores, learned, lowPriority, machine, main, memoryFromLevel, memoryFromPart, noteShare, priorityOf, queueDir, setPriority, shareEnv, shareOf, take, taskDir } from '../plugin/scripts/queue.mjs';
 
 after(cleanup);
@@ -618,6 +619,238 @@ describe('queue: what a run learns', () => {
   });
 });
 
+describe('queue: node --test', () => {
+  const help = spawnSync(process.execPath, ['--help'], { env: baseEnv, encoding: 'utf8' }).stdout;
+  const hasConcurrency = help.includes('--test-concurrency');
+  // Model a package script that starts the built-in runner. A runner nested in this
+  // test process would refuse to start if it inherited NODE_TEST_CONTEXT.
+  function run(cwd, args, options, cores = 2) {
+    const env = { ...baseEnv, NODE_OPTIONS: options };
+    delete env.NODE_TEST_CONTEXT;
+    if (options === undefined) delete env.NODE_OPTIONS;
+    const launch = `const child = require('node:child_process').spawnSync(process.execPath, ${JSON.stringify(args)}, { stdio: 'inherit' });
+      process.exitCode = child.status ?? 1;`;
+    return spawnSync(process.execPath, ['-e', launch], { cwd, env: shareEnv(cores, env), encoding: 'utf8', timeout: 10000 });
+  }
+
+  for (const options of [undefined, '', ' --no-warnings  --require "./user preload.cjs" ']) {
+    test(`runner, test file and its child inherit the original NODE_OPTIONS (${JSON.stringify(options)})`, () => {
+      const cwd = newDir('runner');
+      fs.writeFileSync(path.join(cwd, 'user preload.cjs'), "require('node:fs').appendFileSync('loads', 'x')");
+      fs.writeFileSync(path.join(cwd, 'probe.cjs'), `
+        require('node:fs').appendFileSync('seen', JSON.stringify([process.env.NODE_OPTIONS, process.env.HARNESS_CORES]) + '\\n');
+      `);
+      fs.writeFileSync(path.join(cwd, 'sample.cjs'), `
+        require('node:test')('sample', () => require('node:child_process').execFileSync(process.execPath, ['probe.cjs']));
+      `);
+      const result = run(cwd, ['--test', '--require', './probe.cjs', 'sample.cjs'], options);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      const seen = fs.readFileSync(path.join(cwd, 'seen'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(seen, Array(3).fill([options ?? null, '2']));
+      // Once each for the package script, runner, test file and its child.
+      if (options) assert.equal(fs.readFileSync(path.join(cwd, 'loads'), 'utf8'), 'xxxx');
+    });
+  }
+
+  for (const preload of [
+    '--require ./user.cjs', '--require="./user.cjs"', '"-r" "./user.cjs"',
+    String.raw`"--requ\ire" ./user.cjs`, String.raw`"-\r" ./user.cjs`,
+  ]) {
+    test(`a prepended ${preload} runs once in the runner and once per test file`, () => {
+      const cwd = newDir('runner');
+      fs.writeFileSync(path.join(cwd, 'user.cjs'), `
+        const name = process.execArgv.includes('--test') ? 'runner' : require('node:path').basename(process.argv[1]);
+        require('node:fs').appendFileSync('loads', name + '\\n');
+      `);
+      const files = ['a.cjs', 'b.cjs'];
+      const expected = `${preload} --trace-warnings`;
+      for (const file of files) {
+        fs.writeFileSync(path.join(cwd, file), `
+          require('node:test')('options', () => {
+            require('node:assert/strict').equal(process.env.NODE_OPTIONS, ${JSON.stringify(expected)});
+          });
+        `);
+      }
+      const env = shareEnv(2, { ...baseEnv, NODE_OPTIONS: '--trace-warnings' });
+      delete env.NODE_TEST_CONTEXT;
+      env.NODE_OPTIONS = `${preload} ${env.NODE_OPTIONS}`;
+      const result = spawnSync(process.execPath, ['--test', ...files], { cwd, env, encoding: 'utf8', timeout: 10000 });
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      assert.deepEqual(fs.readFileSync(path.join(cwd, 'loads'), 'utf8').trim().split('\n').sort(), [...files, 'runner']);
+    });
+  }
+
+  test('a script prepending options keeps its flags and receives the supported concurrency limit', () => {
+    const cwd = newDir('runner');
+    fs.writeFileSync(path.join(cwd, 'args.cjs'), `
+      if (process.execArgv.includes('--test')) require('node:fs').writeFileSync('args', JSON.stringify([process.execArgv, process.env.NODE_OPTIONS]));
+    `);
+    fs.writeFileSync(path.join(cwd, 'sample.cjs'), "require('node:test')('sample', () => {})");
+    const env = shareEnv(2, { ...baseEnv, NODE_OPTIONS: '--trace-warnings' });
+    delete env.NODE_TEST_CONTEXT;
+    env.NODE_OPTIONS = `--no-warnings ${env.NODE_OPTIONS}`;
+    const flags = hasConcurrency ? ['--test-concurrency=8'] : [];
+    const result = spawnSync(process.execPath, ['--test', '--require', './args.cjs', ...flags, '--', 'sample.cjs'], { cwd, env, encoding: 'utf8', timeout: 10000 });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const [args, options] = JSON.parse(fs.readFileSync(path.join(cwd, 'args'), 'utf8'));
+    assert.equal(options, '--no-warnings --trace-warnings');
+    assert.equal(args.filter(arg => arg.startsWith('--test-concurrency=')).at(-1), hasConcurrency ? '--test-concurrency=2' : undefined);
+  });
+
+  if (help.includes('--test-isolation=') && help.includes('--permission ')) {
+    test('a runner without process isolation needs no permission to start a child', () => {
+      const cwd = newDir('runner');
+      fs.writeFileSync(path.join(cwd, 'sample.cjs'), "require('node:test')('sample', () => require('node:assert/strict').equal(process.env.NODE_OPTIONS, undefined))");
+      const result = run(cwd, ['--test', '--test-isolation=none', '--permission', '--allow-fs-read=*', 'sample.cjs']);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      assert.match(result.stdout, /sample/);
+    });
+  }
+
+  test('a failing test keeps its exit status and diagnostic', () => {
+    const cwd = newDir('runner');
+    fs.writeFileSync(path.join(cwd, 'bad.cjs'), "require('node:test')('failure', () => { throw Error('deliberate failure') })");
+    const failed = run(cwd, ['--test', 'bad.cjs']);
+    assert.equal(failed.status, 1);
+    assert.match(failed.stdout + failed.stderr, /deliberate failure/);
+  });
+
+  test('invalid arguments keep the exit status and diagnostics of the installed Node', () => {
+    const cwd = newDir('runner');
+    const env = { ...baseEnv };
+    delete env.NODE_TEST_CONTEXT;
+    delete env.NODE_OPTIONS;
+    fs.writeFileSync(path.join(cwd, 'sample.cjs'), "require('node:test')('sample', () => {})");
+    const cases = hasConcurrency ? [['--test', '--test-concurrency=-1', 'sample.cjs'], ['--test', '--test-concurrency']] : [['--test', '--test-name-pattern']];
+    for (const args of cases) {
+      const direct = spawnSync(process.execPath, args, { cwd, env, encoding: 'utf8' });
+      const queued = run(cwd, args);
+      assert.ok(direct.status > 0 && direct.stderr);
+      assert.equal(queued.status, direct.status);
+      assert.equal(queued.stderr, direct.stderr);
+    }
+  });
+
+  test('a script receiving --test as data still sees its share', () => {
+    const cwd = newDir('runner');
+    fs.writeFileSync(path.join(cwd, 'script.cjs'), "console.log(process.argv[2], require('node:os').availableParallelism())");
+    const result = run(cwd, ['script.cjs', '--test'], undefined, 1);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '--test 1');
+  });
+
+  test('nested queues add the preload just once, with or without user options', () => {
+    const preload = shareEnv(1, {}).NODE_OPTIONS;
+    for (const env of [{}, { NODE_OPTIONS: '' }, { NODE_OPTIONS: '--no-warnings' }]) {
+      const outer = shareEnv(2, env);
+      assert.equal(shareEnv(1, outer).NODE_OPTIONS, outer.NODE_OPTIONS);
+      const prepended = { ...outer, NODE_OPTIONS: `--no-warnings ${outer.NODE_OPTIONS}` };
+      const expected = [preload, '--no-warnings', ...Object.values(env)].join(' ');
+      assert.equal(shareEnv(1, prepended).NODE_OPTIONS, expected);
+    }
+  });
+
+  test('only versions that support --test-concurrency receive it', () => {
+    for (const version of ['18.18.0', '19.9.0', '20.9.0']) {
+      assert.deepEqual(testArgs(['--test'], 2, version), ['--test'], version);
+    }
+    for (const version of ['18.19.0', '20.10.0', '21.0.0', '24.0.0']) {
+      assert.deepEqual(testArgs(['--test'], 2, version), ['--test', '--test-concurrency=2'], version);
+    }
+  });
+
+  test('the last concurrency value wins and a stricter limit stays in force', () => {
+    const limit = (...args) => testArgs(['--test', ...args], 2, '24.0.0');
+    assert.deepEqual(limit('--test-concurrency', '1'), ['--test', '--test-concurrency', '1']);
+    assert.deepEqual(limit('--test-concurrency=8', '--test_concurrency=1'), ['--test', '--test-concurrency=8', '--test_concurrency=1']);
+    assert.deepEqual(limit('--test-concurrency=1', '--test-concurrency', '8'), ['--test', '--test-concurrency=1', '--test-concurrency', '8', '--test-concurrency=2']);
+    assert.deepEqual(limit('--test-concurrency=0'), ['--test', '--test-concurrency=0', '--test-concurrency=2']);
+  });
+
+  test('limits that Node accepts as a number or the default are still capped', () => {
+    for (const value of ['+2', '2.5', 'many']) {
+      const args = ['--test', `--test-concurrency=${value}`];
+      assert.deepEqual(testArgs([...args], 1, '24.0.0'), [...args, '--test-concurrency=1']);
+    }
+    const smaller = ['--test', '--test-concurrency=1.5'];
+    assert.deepEqual(testArgs([...smaller], 2, '24.0.0'), smaller);
+  });
+
+  test('an invalid or missing limit is left to Node to diagnose', () => {
+    for (const value of ['-1', '4294967296', '']) {
+      const args = ['--test', `--test-concurrency=${value}`];
+      assert.deepEqual(testArgs([...args], 2, '24.0.0'), args);
+    }
+    const missing = ['--test', '--test-concurrency'];
+    assert.deepEqual(testArgs([...missing], 2, '24.0.0'), missing);
+  });
+
+  // Observe the process boundary on both sides of Node's execve support.
+  const runner = {
+    execPath: '/bin/node', argv0: 'node', platform: 'linux', versions: { node: '24.0.0' },
+    execArgv: ['--test'], argv: ['/bin/node', '--file.cjs'],
+  };
+
+  test('when child processes are forbidden the runner restores its environment in place', () => {
+    const permission = { has: name => name !== 'child' };
+    const forbidden = () => assert.fail('запуск дочернего процесса запрещён');
+    for (const original of [{}, { NODE_OPTIONS: '--no-warnings' }]) {
+      const proc = { ...runner, permission, env: shareEnv(2, original), execve: forbidden };
+      runTests(proc, 2, forbidden);
+      assert.deepEqual(proc.env, { ...original, HARNESS_CORES: '2' });
+    }
+  });
+
+  test('replacing the process preserves argv0, the option separator and the environment', () => {
+    for (const env of [{}, { NODE_OPTIONS: '' }, { NODE_OPTIONS: '--no-warnings' }]) {
+      const calls = [];
+      runTests({ ...runner, env: shareEnv(2, env), execve: (...args) => calls.push(args) }, 2, assert.fail);
+      assert.deepEqual(calls, [['/bin/node', ['node', '--test', '--test-concurrency=2', '--', '--file.cjs'], { ...env, HARNESS_CORES: '2' }]]);
+    }
+  });
+
+  test('a quoted path containing --require still allows the runner to restart with its limit', () => {
+    const prefix = '--no-warnings --diagnostic-dir="logs --require sample"';
+    const env = shareEnv(2, {});
+    env.NODE_OPTIONS = `${prefix} ${env.NODE_OPTIONS}`;
+    const calls = [];
+    runTests({ ...runner, env, execve: (...args) => calls.push(args) }, 2, assert.fail);
+    assert.deepEqual(calls, [['/bin/node', ['node', '--test', '--test-concurrency=2', '--', '--file.cjs'], { NODE_OPTIONS: prefix, HARNESS_CORES: '2' }]]);
+  });
+
+  test('a user preload after another option prevents replaying the runner', () => {
+    const prefix = '--no-warnings --require "./user preload.cjs"';
+    const env = shareEnv(2, {});
+    env.NODE_OPTIONS = `${prefix} ${env.NODE_OPTIONS}`;
+    const forbidden = () => assert.fail('пользовательский preload уже выполнен');
+    runTests({ ...runner, env, execve: forbidden }, 2, forbidden);
+    assert.equal(env.NODE_OPTIONS, prefix);
+  });
+
+  test('without execve the caller inherits the runner exit status, including failure by signal', () => {
+    for (const [platform, status, expected] of [['win32', 7, 7], ['linux', null, 1]]) {
+      const exits = [];
+      const proc = { ...runner, platform, env: shareEnv(2, {}), exit: code => exits.push(code) };
+      runTests(proc, 2, (file, args, options) => {
+        assert.equal(file, '/bin/node');
+        assert.deepEqual(args, ['--test', '--test-concurrency=2', '--', '--file.cjs']);
+        assert.deepEqual(options, { argv0: 'node', env: { HARNESS_CORES: '2' }, stdio: 'inherit' });
+        return { status };
+      });
+      assert.deepEqual(exits, [expected]);
+    }
+  });
+
+  test('a runner with no queue preload is never restarted', () => {
+    for (const env of [{}, { NODE_OPTIONS: '--no-warnings' }]) {
+      const calls = [];
+      const record = (...args) => calls.push(args);
+      runTests({ ...runner, env, execve: record }, 2, record);
+      assert.deepEqual(calls, []);
+    }
+  });
+});
+
 describe('queue: the command', () => {
   test('a queued command and everything it starts see only its share of the cores', () => {
     const count = (env) => spawnSync('node', ['-e', 'console.log(os.cpus().length, os.availableParallelism(), require("child_process").execSync("node -p \\"os.cpus().length\\"").toString().trim())'], { env, encoding: 'utf8' }).stdout.trim();
@@ -629,7 +862,7 @@ describe('queue: the command', () => {
     assert.equal(shareEnv(4, { HARNESS_CORES: '2' }).HARNESS_CORES, '2');
     assert.equal(shareEnv(1, { HARNESS_CORES: '2' }).HARNESS_CORES, '1');
     assert.equal(shareEnv(4, {}).HARNESS_CORES, '4');
-    assert.match(shareEnv(2, { NODE_OPTIONS: '--no-warnings' }).NODE_OPTIONS, /^--no-warnings --require ".*cores\.cjs"$/);
+    assert.match(shareEnv(2, { NODE_OPTIONS: '--no-warnings' }).NODE_OPTIONS, /^--require ".*cores\.cjs" --no-warnings$/);
     assert.deepEqual(lowPriority('make test'), { file: 'nice', args: ['-n', '10', 'sh', '-c', 'make test'] });
     assert.deepEqual(lowPriority('make test', "/tmp/it's/7.run").args.at(-1), "{ echo $$ > '/tmp/it'\\''s/7.run'; } 2>/dev/null\nmake test");
   });
